@@ -210,14 +210,17 @@ def test_heartbeats_keep_an_idle_connection(tmp_path: Path) -> None:
     affinity = WorkspaceAffinityStore(tmp_path / "a.db")
 
     async def scenario() -> None:
-        hub = RunnerRelayHub(shared_token="t" * 32, affinity=affinity, heartbeat_seconds=0.2)
+        heartbeat = 0.075
+        silence = 3 * heartbeat
+        hub = RunnerRelayHub(shared_token="t" * 32, affinity=affinity, heartbeat_seconds=heartbeat)
         host, port = await hub.start()
         agent = RunnerRelayAgent(
-            daemon=daemon, hub_url=f"ws://{host}:{port}/ws/runner", token="t" * 32, min_silence_seconds=0.6
+            daemon=daemon, hub_url=f"ws://{host}:{port}/ws/runner", token="t" * 32, min_silence_seconds=silence
         )
         await agent.start()
         await agent.wait_connected()
-        await asyncio.sleep(1.5)
+        # Stay idle across both the hub's stale-node deadline and two client silence windows.
+        await asyncio.sleep(2.5 * silence)
         assert agent.conn_epoch == 1 and len(hub.registry.list_online()) == 1
         await agent.stop()
         await hub.stop()
