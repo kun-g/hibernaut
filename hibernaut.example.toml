@@ -470,6 +470,7 @@ gh_command = "gh"
 # 设计与写入策略见 docs/architecture.md §14。
 # [memory_hub]
 # gc_interval_seconds = 86400            # 机械清理周期；0 = 关闭
+# tidy_model = "<model-id>"              # 可选。每个清理周期用此模型整理变动的记忆，摘要须审批。需要 [credential_proxy] url
 # max_note_bytes = 16384
 # proposal_ttl_days = 14                 # 未批的提案过期天数
 # progress_archive_days = 7              # 会话已结束的 progress 文件多少天后归档

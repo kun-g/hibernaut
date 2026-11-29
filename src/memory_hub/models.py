@@ -73,6 +73,26 @@ class BaselineBlock:
     sha256: str
     est_tokens: int
     truncated: bool = False
+    omitted_entries: int = 0
+    unlisted_notes: int = 0
+    archived_reports: int = 0
+
+    def prompt_content(self) -> str:
+        notices: list[str] = []
+        if self.omitted_entries:
+            lookup = ("Use memory_search by keyword" if self.uri.startswith("proj://")
+                      else f"Use memory_read on {self.uri}")
+            unit = "entry" if self.omitted_entries == 1 else "entries"
+            notices.append(f"[TRUNCATED] Omitted {self.omitted_entries} {unit}. {lookup}.")
+        if self.unlisted_notes:
+            unit = "note" if self.unlisted_notes == 1 else "notes"
+            notices.append(f"The index omits {self.unlisted_notes} project {unit}. Use memory_search by keyword.")
+        if self.archived_reports:
+            unit = "report" if self.archived_reports == 1 else "reports"
+            notices.append(f"Find {self.archived_reports} archived {unit} using memory_search with include_archived=true.")
+        if not notices:
+            return self.content
+        return "\n".join(part for part in [self.content.rstrip(), *notices] if part)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -82,6 +102,9 @@ class BaselineBlock:
             "sha256": self.sha256,
             "est_tokens": self.est_tokens,
             "truncated": self.truncated,
+            "omitted_entries": self.omitted_entries,
+            "unlisted_notes": self.unlisted_notes,
+            "archived_reports": self.archived_reports,
         }
 
 
@@ -107,7 +130,7 @@ class BaselineBundle:
         }
 
     def to_legacy_dict(self) -> dict[str, str]:
-        by_uri = {b.uri: b.content for b in (*self.stable_prefix, *self.volatile_tail)}
+        by_uri = {b.uri: b.prompt_content() for b in (*self.stable_prefix, *self.volatile_tail)}
         global_txt = by_uri.get("global://instructions.md", "").strip()
         proj_instr = by_uri.get(f"proj://{self.project_key}/instructions.md", "").strip()
         if global_txt and proj_instr:

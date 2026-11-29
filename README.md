@@ -104,6 +104,8 @@ Hibernaut 的配置在 `hibernaut.toml`，带注释的模板是 [`hibernaut.exam
 | `[collaboration]`、`[experts.<role>]` | 个人人机协作（默认关闭）：`chief_inbox` 幕僚长的 Inbox、`[collaboration.taskboard]` 后续任务与简报用的 Taskboard、`[collaboration.hub]` 看板与审批页；`[experts.<role>]` 声明共享专家，项目用 `experts = ["<role>"]` 抽调。见 `docs/architecture.md` §15 |
 | `[switchboard]` | 同进程运行 Switchboard 或经 Relay 连接远程 Switchboard；公网 VPS 容器部署见 [`deploy/switchboard/`](deploy/switchboard/README.md)，与 Taskboard 同域部署见 [`deploy/taskboard/`](deploy/taskboard/README.md) |
 
+要定期整理项目记忆，在 `[memory_hub]` 填入 `tidy_model`，配置支持该模型的 `[credential_proxy]`，保留正数 `gc_interval_seconds` 后重启。每轮有新材料才调用模型。用 `memory_list_proposals` 查看摘要和来源，批准后摘要成为可检索笔记，拒绝则只保留原文。提示词放不下记忆时会列出省略条数和检索方法。
+
 升级 Taskboard 或 Switchboard 前，可用部署指南里的 `scripts/backup_sqlite.py` 在线备份各自的 SQLite 数据库。两端的 HTTP `/mcp` 都在读请求体前校验 Bearer 令牌，读取空闲超时为 10 秒。
 
 并发上限分四级：全局、项目、执行器（驱动）、Agent，后三级不写就不单独限制，大于全局值时以全局为准。满额的一级只让受它限制的 Inbox 按到达顺序排队，其他 Inbox 照常运行。

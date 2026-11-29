@@ -41,7 +41,10 @@
         "content": { "type": "string" },
         "sha256": { "type": "string", "minLength": 1 },
         "est_tokens": { "type": "integer", "minimum": 0 },
-        "truncated": { "type": "boolean" }
+        "truncated": { "type": "boolean" },
+        "omitted_entries": { "type": "integer", "minimum": 0 },
+        "unlisted_notes": { "type": "integer", "minimum": 0 },
+        "archived_reports": { "type": "integer", "minimum": 0 }
       }
     }
   }
