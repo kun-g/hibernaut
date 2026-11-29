@@ -211,7 +211,7 @@ class TestDispatch(_DispatchCase):
                                       correlation_key="task:1")
                 await wait_for(lambda: bool(self.statuses(OPS)))
                 path.write_text(before + binding_table(OPS))
-                await asyncio.sleep(0.3)
+                await wait_for(daemon.reloads.rejection)
                 self.assertEqual(self.statuses(OPS), [("pending", 0)])
             path.write_text(before + binding_table(OPS, self.ops))
             await wait_for(lambda: self.statuses(OPS) == [("done", 1)])
