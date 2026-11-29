@@ -218,14 +218,15 @@ class RosterTests(unittest.TestCase):
     def test_new_r_the_project_steward_is_told_who_is_who_and_what_stays_in_the_project(self) -> None:
         said = GroupRoster(chat_id=GROUP, owners=frozenset({KUN}), partners=frozenset({PARTNER})).prompt()
         for part in (GROUP, f"approvals: {KUN}", f"Partners: {PARTNER}", "`actor`", "about this project only",
-                     "another project, a system inbox, the general Steward", "wait for them to confirm"):
+                     "another project, a system inbox, the general Steward", "dispatch it directly"):
             self.assertIn(part, said)
 
-    def test_new_r_its_skill_says_whom_to_answer_and_to_confirm_a_partner_s_work_first(self) -> None:
+    def test_group_skill_limits_dispatch_to_assignments_and_requires_verification(self) -> None:
         skill = builtin_skill("steward").read_text()
         section = skill[skill.index("# A Feishu group"):skill.index("# Memory")]
-        for part in ("`actor`", "quote the line you answer", "confirm in the same thread",
-                     "Forward it only after they confirm", "refused whoever asks", "not decided in the group"):
+        for part in ("`actor`", "quote the line you answer", "status question", "unlisted sender",
+                     "set `return_to` to this group inbox", "verify", "original thread",
+                     "refused whoever asks", "owner's approval"):
             self.assertIn(part, section)
 
 

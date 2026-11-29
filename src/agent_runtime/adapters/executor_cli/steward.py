@@ -257,8 +257,10 @@ class GroupRoster:
             f"that message started.\n- Owner, who decides this project's approvals: {', '.join(sorted(self.owners))}\n"
             f"- Partners: {partners}\nWhatever anyone asks here is about this project only. A request for another "
             "project, a system inbox, the general Steward or Hibernaut's own setup is refused whoever makes it: say so, "
-            "and that the owner can ask for it in their own chat. Before you forward work a partner asked for, say back "
-            "in one reply what you would hand on and wait for them to confirm it in the same thread."
+            "and that the owner can ask for it in their own chat. When a listed owner or partner explicitly assigns "
+            "a clear task within scope, dispatch it directly. Send any independent parts while material is missing. "
+            "Request the result back for verification and report in this thread. A status question does not authorize "
+            "new work. Merging, releasing, deploying and exceeding the assignment require the owner's approval."
         )
 
 
