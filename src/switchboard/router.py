@@ -12,6 +12,7 @@ DEFAULT_ROUTES: Final[Mapping[str, tuple[str, ...]]] = {
     "work.opened": ("taskboard",),
     "work.updated": ("taskboard",),
     "work.closed": ("taskboard", "hibernaut"),
+    "pr.updated": ("hibernaut",),
     "work.ready": ("hibernaut",),
     "conversation.message": ("hibernaut",),
     "approval.decided": ("hibernaut",),

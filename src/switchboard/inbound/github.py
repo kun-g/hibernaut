@@ -17,6 +17,9 @@ _WORK_EVENTS = frozenset({"issues", "pull_request"})
 _COMMENT_EVENTS = frozenset({"issue_comment", "pull_request_review", "pull_request_review_comment"})
 
 
+_CI_EVENTS = frozenset({"check_run", "check_suite", "workflow_run"})
+
+
 class GitHubInboundAdapter:
     def __init__(
         self,
@@ -53,7 +56,7 @@ class GitHubInboundAdapter:
         if body is None:
             return reject(400, "invalid json payload")
         github_event = lowered.get("x-github-event", "").strip()
-        if github_event not in _WORK_EVENTS and github_event not in _COMMENT_EVENTS:
+        if github_event not in _WORK_EVENTS and github_event not in _COMMENT_EVENTS and github_event not in _CI_EVENTS:
             return ignored(f"event {github_event or 'unknown'} not mapped")
 
         repo = text(obj(body.get("repository")).get("full_name")).lower()
@@ -63,9 +66,29 @@ class GitHubInboundAdapter:
         if scope is None:
             return ignored(f"repository {repo} has no scope route")
         action = text(body.get("action"))
+        if github_event in _CI_EVENTS:
+            if action != "completed":
+                return ignored(f"{github_event} action {action} not mapped")
+            run = obj(body.get(github_event))
+            numbers = [obj(pr).get("number") for pr in items(run.get("pull_requests"))]
+            if not numbers:
+                return ignored("CI event names no pull request")
+            return self._pr_update(repo, scope, github_event, numbers, run.get("head_sha"),
+                                   lowered.get("x-github-delivery"))
         if github_event in _WORK_EVENTS:
             return self._work_event(github_event, action, repo, scope, body)
         return self._comment_event(github_event, action, repo, scope, body)
+
+    def _pr_update(
+        self, repo: str, scope: str, event: str, numbers: list[Any], head: Any, delivery: Any,
+    ) -> AdapterParseResult:
+        if (not all(type(n) is int and n > 0 for n in numbers)
+                or not isinstance(head, str) or not head or not delivery):
+            return reject(400, "missing PR number, head SHA or delivery ID")
+        return AdapterParseResult(event=CanonicalEvent(
+            source="github", event_type="pr.updated", external_id=f"{event}:{repo}:{delivery}",
+            scope=scope, metadata={"repo": repo, "pr_numbers": numbers, "head_sha": head, "github_event": event},
+        ), http_status=202)
 
     def _work_event(
         self,
@@ -130,7 +153,7 @@ class GitHubInboundAdapter:
         body: dict[str, Any],
     ) -> AdapterParseResult:
         if github_event == "pull_request_review":
-            if action != "submitted":
+            if action not in ("submitted", "dismissed"):
                 return ignored(f"review action {action} not mapped")
             comment = obj(body.get("review"))
             item = obj(body.get("pull_request"))
@@ -149,6 +172,13 @@ class GitHubInboundAdapter:
             return ignored("bot comment")
         if GITHUB_OUTBOUND_MARKER in text(comment.get("body")):
             return ignored("switchboard outbound comment")
+        if prefix == "review" and (self._missing_label(item) or action == "dismissed"):
+            # Unlabelled PRs can wake their own delivery, but never open a conversation.
+            head = comment.get("commit_id") if action == "submitted" else obj(item.get("head")).get("sha")
+            if not head:
+                return ignored("review names no commit")
+            return self._pr_update(repo, scope, github_event, [item.get("number")], head,
+                                   f"{comment.get('id')}:{action}")
         if self._missing_label(item):
             return ignored(f"{github_event} on #{item.get('number')} lacks label {self._require_label}")
         comment_id = comment.get("id")
@@ -177,6 +207,9 @@ class GitHubInboundAdapter:
                     "repo": repo,
                     "number": number,
                     "comment_id": comment_id,
+                    **({"head_sha": comment.get("commit_id"), "head_branch": obj(item.get("head")).get("ref"),
+                        "head_repo": obj(obj(item.get("head")).get("repo")).get("full_name")}
+                       if prefix == "review" else {}),
                     "url": text(comment.get("html_url")),
                     "github_event": github_event,
                 },

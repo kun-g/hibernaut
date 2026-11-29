@@ -377,7 +377,7 @@ check_timeout_seconds = 1800.0
 require_review = true           # 合并前要求独立评审 pass
 require_ci = true               # 合并前要求 PR 的 CI 全部通过（gh pr checks）
 ci_timeout_seconds = 1800.0     # 等 CI 的上限；超时则挂起，批准后再查
-ci_poll_seconds = 30.0
+ci_poll_seconds = 30.0          # 兼容同步交付调用；SDE 用 webhook 唤醒，截止时重查
 merge_method = "squash"         # squash | merge | rebase
 max_handbacks = 2               # 合入主干出现版本号以外的冲突、或合入后检查失败时，交回同一 SDE 会话解决（手工解冲突后一律复审两次快照间的变更，检查失败后的修复按增量复审，之后自动续交付）的次数；超过后挂起等人，人批准后重新计数；0 = 直接挂起
 close_terminal = true           # 交付有证据后（PR 头即已推送且检查通过的提交；授权合并时须已合并）自动关闭 SDE 终端，并对 CLI 评审者（terminal = "orca"）每次评审后已关闭的终端再关一次兜底；先记下 SHA、PR 与可恢复会话 ID，worktree 不动

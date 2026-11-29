@@ -16,7 +16,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
 
 from agent_runtime.adapters.storage_sqlite.deliveries import SQLiteDeliveryStore
-from agent_runtime.core.models import DeliveryOutcome, DeliveryState, Event, MergeHold
+from agent_runtime.core.models import DeliveryOutcome, DeliveryState, Event, MergeHold, new_id
 from agent_runtime.core.ports import PermissionPort
 
 ChangeKind = Literal["breaking", "feature", "fix", "test_docs"]
@@ -287,6 +287,9 @@ class DeliveryRequest:
     followups: tuple[str, ...] = ()
     # The developer's comment for the PR, posted once per pushed head; may use COMMENT_PLACEHOLDERS.
     pr_comment: str = ""
+    inbox_id: str = ""
+    session_id: str = ""
+    resume_wait: bool = False
 
 
 def _strs() -> list[str]:
@@ -318,6 +321,12 @@ class DeliveryRecord:
     verified_sha: str = ""
     pr_number: int = 0
     pr_url: str = ""
+    wait_repo: str = ""
+    wait_inbox: str = ""
+    wait_session: str = ""
+    wait_id: str = ""
+    base_moves: int = 0
+    review_decision: str = ""
     ci: str = ""
     # When the wait for CI on ci_head began (epoch seconds), so a wait resumed after a restart keeps its deadline.
     ci_head: str = ""
@@ -402,6 +411,13 @@ class DeliveryRecord:
         if self.problem:
             lines.append(f"Problem: {self.problem}")
         return lines
+
+
+class DeliveryWaiting(Exception):
+    def __init__(self, request_id: str, remaining: float, reason: str) -> None:
+        super().__init__(reason)
+        self.request_id = request_id
+        self.remaining = remaining
 
 
 class DeliveryInterrupted(Exception):
@@ -641,7 +657,9 @@ class PRDelivery:
             # _publish moves rec.state on; the narrowing from the early return above no longer holds.
             if cast(str, rec.state) == "merged":
                 self._delete_remote_branch(req, rec)
+            rec.wait_id = ""
         except _Problem as exc:
+            rec.wait_id = ""
             rec.problem = str(exc)
             rec.problem_summary = exc.summary
             rec.transient = isinstance(exc, _TransientRemoteError)
@@ -669,9 +687,15 @@ class PRDelivery:
             return False
         if rec.pushed_sha and self._merged_elsewhere(req, rec):
             return True
-        self._prepare(req, rec, is_interrupted)
-        self._push(req, rec)
-        self._open_pr(req, rec)
+        resuming = req.resume_wait and rec.wait_id and rec.wait_session == req.session_id
+        if resuming:
+            if self._git(req.workdir, "rev-parse", "HEAD").stdout.strip() != rec.head_sha:
+                raise _Problem("worktree HEAD changed while waiting for the PR", "等待 PR 时工作区提交已变化")
+        else:
+            rec.wait_id, rec.base_moves = "", 0
+            self._prepare(req, rec, is_interrupted)
+            self._push(req, rec)
+            self._open_pr(req, rec)
         self._confirm(req, rec)
         if rec.state != "pr_open":
             return True
@@ -1043,6 +1067,14 @@ class PRDelivery:
 
     def _open_pr(self, req: DeliveryRequest, rec: DeliveryRecord) -> None:
         cwd = req.workdir
+        if req.session_id and self._config.auto_merge:
+            # A labelled review can arrive as soon as GitHub creates the PR, before create returns its number.
+            rec.wait_repo = (self._config.repo or self._gh(
+                cwd, "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"
+            ).stdout.strip()).lower()
+            rec.wait_inbox, rec.wait_session = req.inbox_id, req.session_id
+            rec.wait_id = ""
+            self._store.save(req.work_key, rec.to_dict())
         prs = self._list_prs(cwd, rec.branch)
         if self._adopt_merged(rec, prs, rec.head_sha):
             return
@@ -1070,12 +1102,23 @@ class PRDelivery:
             return
         listed = self._git(req.workdir, "ls-remote", self._config.remote, f"refs/heads/{rec.branch}").stdout.split()
         remote = listed[0] if listed else ""
-        view = self._gh(req.workdir, "pr", "view", str(rec.pr_number), "--json", "headRefOid,state,url")
+        if req.session_id and self._config.auto_merge and rec.state == "pr_open":
+            # Register before reading GitHub: an earlier update is reflected in the read; a later one
+            # queues against this request even before the worker commits its Suspend and releases the lease.
+            if not rec.wait_id or rec.wait_session != req.session_id or rec.ci_head != rec.head_sha:
+                rec.wait_id = new_id("req")
+            rec.wait_inbox, rec.wait_session = req.inbox_id, req.session_id
+            self._store.save(req.work_key, rec.to_dict())
+        view = self._gh(req.workdir, "pr", "view", str(rec.pr_number), "--json", "headRefOid,state,url,reviewDecision")
         try:
             data = cast(dict[str, Any], json.loads(view.stdout))
         except (json.JSONDecodeError, TypeError):
             raise _Problem(f"gh pr view returned no JSON: {_tail(view.stdout, 300)}",
                            "核对 PR 时无法读取 GitHub 返回的状态") from None
+        rec.review_decision = str(data.get("reviewDecision") or "")
+        if rec.state == "pr_open" and data.get("state") != "OPEN":
+            raise _Problem(f"PR #{rec.pr_number} is {data.get('state')}; retry to confirm its state",
+                           "等待的 PR 已关闭或合并，需要重新核对")
         head = str(data.get("headRefOid") or "")
         if rec.state == "merged":
             head = head or rec.pushed_sha
@@ -1100,8 +1143,15 @@ class PRDelivery:
             return
         if not self._gate(MERGE_TOOL, req, rec, permissions, approved):
             return
-        for _ in range(_MAX_MAIN_MOVES):
+        while rec.base_moves < _MAX_MAIN_MOVES:
             ci = self._wait_for_ci(req, rec, cwd, is_interrupted)
+            if rec.wait_id and ci == "passed" and rec.review_decision in ("REVIEW_REQUIRED", "CHANGES_REQUESTED"):
+                remaining = self._deadline(req, rec) - self._clock()
+                reason = f"PR #{rec.pr_number} review: {rec.review_decision}"
+                if remaining <= 0:
+                    rec.ci_since = 0.0
+                    raise _Problem(reason, "等待合并时，GitHub 评审未在规定时间内通过")
+                raise DeliveryWaiting(rec.wait_id, remaining, reason)
             with self._repo_lock(cwd):
                 base_sha = self._fetch_base(cwd)
                 moved = ci == "stale" or (
@@ -1126,6 +1176,7 @@ class PRDelivery:
                     return
             # The base's version changed after this PR computed its own (a concurrent PR merged first), or the PR
             # conflicts with the base and GitHub will not run CI for it.
+            rec.base_moves += 1
             self._prepare(req, rec, is_interrupted)
             self._push(req, rec)
             self._open_pr(req, rec)
@@ -1283,7 +1334,9 @@ class PRDelivery:
             rec.ci_rerun_links = []
         elif self._rerun_runs(rec, cwd, failed):
             rec.ci_rerun = f"re-ran the failed jobs of run {', '.join(rec.ci_rerun_runs)} once on {rec.head_sha[:12]}"
-            # The re-run gets a full wait of its own.
+            # The re-run gets a full wait and deadline timer of its own.
+            if rec.wait_id:
+                rec.wait_id = new_id("req")
             rec.ci_since = self._clock()
         rec.history.append(rec.ci_rerun)
         self._store.save(req.work_key, rec.to_dict())
@@ -1331,6 +1384,12 @@ class PRDelivery:
                 "tests": tests[:_MAX_TESTS], "rerun": "done" if rec.ci_rerun_links else "skipped",
                 "rerun_note": rec.ci_rerun, "failed": "\n\n".join(excerpts)}
 
+    def _deadline(self, req: DeliveryRequest, rec: DeliveryRecord) -> float:
+        if rec.ci_head != rec.head_sha or not rec.ci_since:
+            rec.ci_head, rec.ci_since = rec.head_sha, self._clock()
+            self._store.save(req.work_key, rec.to_dict())
+        return rec.ci_since + self._config.ci_timeout_seconds
+
     def _wait_for_ci(
         self, req: DeliveryRequest, rec: DeliveryRecord, cwd: Path, is_interrupted: Callable[[], bool]
     ) -> CIResult:
@@ -1339,12 +1398,8 @@ class PRDelivery:
             rec.ci = "not required"
             return "passed"
         label = f"{cfg.remote}/{cfg.base_branch}"
-        if rec.ci_head != rec.head_sha or not rec.ci_since:
-            # A new head starts a new wait; the same head keeps the wait (and deadline) it began before a restart.
-            rec.ci_head, rec.ci_since = rec.head_sha, self._clock()
-            self._store.save(req.work_key, rec.to_dict())
+        deadline = self._deadline(req, rec)
         start = rec.ci_since
-        deadline = start + cfg.ci_timeout_seconds
         grace = min(_EMPTY_CHECKS_GRACE, cfg.ci_timeout_seconds / 2)
         while True:
             self._checkpoint(is_interrupted)
@@ -1385,6 +1440,9 @@ class PRDelivery:
                 raise _Problem(f"CI has not finished for PR #{rec.pr_number} after {cfg.ci_timeout_seconds:g}s "
                                f"({waiting}); approve to check again",
                                "等待合并时，CI 未在规定时间内给出结果")
+            if rec.wait_id:
+                rec.ci = f"waiting on {rec.head_sha[:12]} ({', '.join(pending) or 'no checks reported'})"
+                raise DeliveryWaiting(rec.wait_id, remaining, rec.ci)
             # In slices of at most a second, each a checkpoint, so a stop does not wait out a whole poll interval.
             left = min(cfg.ci_poll_seconds, remaining)
             while left > 0:

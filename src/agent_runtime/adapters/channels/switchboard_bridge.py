@@ -13,7 +13,7 @@ from switchboard.addressing import address_target, reply_target
 from switchboard.envelope import CanonicalEvent
 from switchboard.ports import DeliverStatus
 
-from agent_runtime.core.models import CLOSEOUT_SOURCE, TASK_CONTEXT_KEY, TASK_SYNC_KIND, delivery_chat_reply
+from agent_runtime.core.models import Event, PR_WAKE_SOURCE, CLOSEOUT_SOURCE, TASK_CONTEXT_KEY, TASK_SYNC_KIND, delivery_chat_reply
 from agent_runtime.core.ports import ChannelPort
 from agent_runtime.engine.handler import ApprovalRefused
 
@@ -143,9 +143,43 @@ class InboxChoice(Protocol):
 
 
 class SwitchboardInboundBridge:
-    def __init__(self, handler: IngestSink, *, groups: InboxChoice | None = None) -> None:
+    def __init__(
+        self, handler: IngestSink, *, groups: InboxChoice | None = None,
+        pr_wait: Callable[[str, int, str, str], dict[str, Any] | None] | None = None,
+        queue: Callable[[Event], object] | None = None,
+    ) -> None:
         self._handler = handler
         self._groups = groups
+        self._pr_wait = pr_wait
+        self._queue = queue
+
+    def _wake_pr(self, event: CanonicalEvent) -> bool:
+        signal = event.event_type == "pr.updated"
+        review = event.event_type == "conversation.message" and event.metadata.get("github_event") == "pull_request_review"
+        if event.source != "github" or not (signal or review):
+            return False
+        if self._pr_wait is None or self._queue is None:
+            return signal
+        meta = event.metadata
+        numbers = meta.get("pr_numbers") if signal else [meta.get("number")]
+        repo = meta.get("repo")
+        matched = False
+        if isinstance(repo, str) and isinstance(numbers, list):
+            for number in cast(list[object], numbers):
+                if type(number) is not int or number <= 0:
+                    continue
+                branch = str(meta.get("head_branch") or "") if str(meta.get("head_repo")).lower() == repo.lower() else ""
+                record = self._pr_wait(repo, number, branch, str(meta.get("head_sha") or ""))
+                if record is None:
+                    continue
+                matched = True
+                if record.get("wait_id") and meta.get("head_sha") == record["pushed_sha"]:
+                    self._queue(Event(
+                        inbox_id=record["wait_inbox"], session_id=record["wait_session"], source=PR_WAKE_SOURCE,
+                        external_id=f"{event.event_id}:{number}",
+                        payload={"approval_request_id": record["wait_id"]},
+                    ))
+        return matched or signal
 
     def handle_canonical_event(self, event: CanonicalEvent) -> DeliverStatus:
         inbox_id = self._groups.inbox_for(event) if self._groups is not None else event.scope
@@ -156,6 +190,8 @@ class SwitchboardInboundBridge:
             return "acked"
         session_id = event.metadata.get("session_id")
         try:
+            if self._wake_pr(event):
+                return "acked"
             # event_id is Switchboard's global fingerprint, so an at-least-once redelivery lands on the
             # inbox dedup key and is recorded as dropped.
             self._handler.ingest(

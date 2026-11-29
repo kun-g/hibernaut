@@ -15,6 +15,7 @@ from agent_runtime.core.models import (
     CLOSE_SOURCE,
     FORWARD_SOURCE,
     INTERNAL_SOURCES,
+    PR_WAKE_SOURCE,
     MCP_APPROVAL_SOURCE,
     RETURN_CANCELLED_SOURCE,
     AgentNotAllowed,
@@ -491,10 +492,13 @@ class AgentWorker:
                 if with_parent:
                     reports += [r for event in with_parent if (r := self._close_with_parent(inbox_id, event)) is not None]
                     claimed = [e for e in claimed if e not in with_parent]
-                invalid = [e.event_id for e in claimed if not self._matches_pending_approval(e)]
+                invalid = [e for e in claimed if not self._matches_pending_approval(e)]
                 if invalid:
-                    self._inbox.mark_failed(invalid, _STALE_APPROVAL)
-                    rejected = set(invalid)
+                    # A PR event and its deadline race by design. The losing wake has done its job.
+                    spent = {e.event_id for e in invalid if e.source == PR_WAKE_SOURCE or is_timed_resume(e)}
+                    self._inbox.mark_done(list(spent))
+                    rejected = {e.event_id for e in invalid}
+                    self._inbox.mark_failed(list(rejected - spent), _STALE_APPROVAL)
                     claimed = [e for e in claimed if e.event_id not in rejected]
                 # Before any batch: the last return may be in this claim too, and its Run then ends the task.
                 cancelled = [e for e in claimed if e.source == RETURN_CANCELLED_SOURCE]
@@ -1821,7 +1825,7 @@ class AgentWorker:
     ) -> None:
         while not exec_task.done():
             has_new = self._interruptible and any(
-                evt.event_id not in known_ids and evt.source not in (RETURN_CANCELLED_SOURCE, CLOSE_SOURCE, QUESTION_SOURCE)
+                evt.event_id not in known_ids and evt.source not in (RETURN_CANCELLED_SOURCE, CLOSE_SOURCE, QUESTION_SOURCE, PR_WAKE_SOURCE)
                 for evt in self._runnable(self._inbox.fetch_pending(inbox_id))
             )
             if has_new:
@@ -2043,7 +2047,7 @@ class AgentWorker:
         return isinstance(request_id, str) and bool(request_id)
 
     def _matches_pending_approval(self, event: Event) -> bool:
-        if (event.payload.get("event_type") != "approval.decided" and event.source not in (MCP_APPROVAL_SOURCE, ADVICE_SOURCE)
+        if (event.payload.get("event_type") != "approval.decided" and event.source not in (MCP_APPROVAL_SOURCE, ADVICE_SOURCE, PR_WAKE_SOURCE)
                 and not is_timed_resume(event)):
             return True
         request_id = event.payload.get("approval_request_id")
