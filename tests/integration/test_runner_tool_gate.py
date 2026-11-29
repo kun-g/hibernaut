@@ -27,6 +27,7 @@ from tests.support.runner_tool_gate import (
     TOOL_HOOK,
     answer,
     bridge_to,
+    observe_offline_attempt,
     event,
     execute,
     plan,
@@ -204,7 +205,7 @@ def test_relay_answers_a_call_only_on_the_connection_its_run_was_sent_on(tmp_pat
     assert asked == []
 
 
-def test_bridge_waits_for_a_node_to_come_online(tmp_path: Path) -> None:
+def test_bridge_waits_for_a_node_to_come_online(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     node = Node(tmp_path)
 
     async def scenario() -> Any:
@@ -212,9 +213,11 @@ def test_bridge_waits_for_a_node_to_come_online(tmp_path: Path) -> None:
         hub = RunnerRelayHub(shared_token="t0k", affinity=affinity)
         host, port = await hub.start()
         agent = RunnerRelayAgent(daemon=node.daemon, hub_url=f"ws://{host}:{port}/ws/runner", token="t0k")
+        offline = observe_offline_attempt(hub, monkeypatch)
+        monkeypatch.setattr("agent_runtime.adapters.runner_bridge._NODE_POLL_SECONDS", 0.02)
         bridge = bridge_to(hub, node_wait_seconds=20.0)
         run = asyncio.create_task(bridge.execute([event(plan(("Bash", CLEANUP)))], session(), Caps(Policy())))  # type: ignore[arg-type]
-        await asyncio.sleep(0.3)
+        await asyncio.wait_for(offline.wait(), 5)
         assert not run.done()
         await agent.start()
         try:

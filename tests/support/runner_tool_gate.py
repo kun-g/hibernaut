@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
 
+import pytest
+
 from agent_runtime.adapters.runner_bridge import RunnerExecutorBridge
 from agent_runtime.core.models import Event, PermissionDecision, SessionRef, Suspend
 from runner.cli_drivers import TemplateCLIDriver
@@ -13,7 +15,7 @@ from runner.config import RunnerConfig
 from runner.daemon import RunnerDaemon
 from runner import tool_hook
 from runner.protocol import RunRequest, ToolCall, ToolDecision, WorktreeRef
-from runner.registry import WorkspaceAffinityStore
+from runner.registry import NoEligibleRunnerError, WorkspaceAffinityStore
 from runner.tool_gate import ToolGate
 from runner.transport.in_process import InProcessRunnerClient
 from runner.transport.relay_client import RunnerRelayAgent
@@ -103,6 +105,21 @@ def event(body: str, **payload: Any) -> Event:
 
 def session(**kw: Any) -> SessionRef:
     return SessionRef(session_id="sess_1", inbox_id=INBOX, correlation_key="github:kun-g/hibernaut#7", **kw)
+
+
+def observe_offline_attempt(hub: RunnerRelayHub, monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    offline = asyncio.Event()
+    run = hub.run
+
+    async def observed(*args: Any, **kwargs: Any):
+        try:
+            return await run(*args, **kwargs)
+        except NoEligibleRunnerError:
+            offline.set()
+            raise
+
+    monkeypatch.setattr(hub, "run", observed)
+    return offline
 
 
 def bridge_to(runner: Any, **kw: Any) -> RunnerExecutorBridge:
