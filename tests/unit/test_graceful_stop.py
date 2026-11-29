@@ -115,7 +115,11 @@ class TestDrainUnderInterruptPolicy(TestDaemonRunDrains):
         await asyncio.wait_for(self.drained.wait(), 10)
         status, follow_up = await self.post(BLOCKED, "follow-up")
         self.assertEqual(status, 202)
-        await asyncio.sleep(0.3)
+        # Drain drops incoming wakes. Give the active interrupt watcher a check with the follow-up pending.
+        worker = self.daemon.pool._active[BLOCKED]
+        wake = worker._wake_signals[BLOCKED]
+        worker.notify_new_event(BLOCKED)
+        await self.wait_for(lambda: not wake.is_set())
         self.assertEqual(self.executor.started, ["block-1"])
         self.assertEqual(self.status(blocked_id), "processing")
 
