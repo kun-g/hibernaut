@@ -538,6 +538,7 @@ class TimeoutTests(ShutdownHarness):
         self.assert_store_closed(board)
 
     def test_cut_pushes_do_not_add_a_second_waiting_period(self) -> None:
+        self.enterContext(mock.patch("switchboard.relay_hub.CLOSE_FLUSH_SEC", 0.01))
         board = self.board(
             timeout=0.05, sections={"relay": {"enabled": True, "transport": "hybrid", "ack_timeout_sec": 30}}
         )
@@ -556,6 +557,7 @@ class TimeoutTests(ShutdownHarness):
         self.assertEqual(self.rows("SELECT status, attempts FROM delivery_log"), [("pending", 0)])
 
     def test_unacked_relay_push_goes_back_to_pending_without_an_attempt(self) -> None:
+        self.enterContext(mock.patch("switchboard.relay_hub.CLOSE_FLUSH_SEC", 0.01))
         board = self.board(
             sections={"relay": {"enabled": True, "transport": "hybrid", "ack_timeout_sec": 30}}
         )
