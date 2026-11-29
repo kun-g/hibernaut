@@ -56,7 +56,7 @@ from agent_runtime.app.projects import (
     validate_workdir_bindings,
 )
 from agent_runtime.app.reload import ReloadStatus
-from agent_runtime.core.models import ConfiguredTimer, InboxRoute, NewEventPolicy
+from agent_runtime.core.models import LOOK_AROUND, ConfiguredTimer, InboxRoute, NewEventPolicy, resolve_agent_id
 from collaboration import ExpertPoolRegistry, ExpertProfile, MemoryMountPlan, default_expert_profiles
 from memory_hub import BaselineBudgetConfig, KnowledgeMountConfig, MemoryHubConfig
 from memory_hub.models import AccessRole
@@ -1774,4 +1774,12 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     )
     _validate_runner_pilot(config)
     _validate_collaboration(config)
+    for timer in config.timers:
+        if timer.name == LOOK_AROUND and timer.enabled:
+            bound = runtime.workdir_binding(timer.inbox_id)
+            if timer.inbox_id != "user:main" or bound is None or not collaboration.hub.enabled or not collaboration.enabled:
+                raise ValueError("look-around requires user:main and an enabled collaboration hub")
+            target = resolve_agent_id(None, None, bound.binding, None, runtime.default_agent, source=f"timer:{LOOK_AROUND}")
+            if target not in roles or roles[target].role != STEWARD_ROLE or target not in bound.binding.agents:
+                raise ValueError("look-around must route to a bound global Steward")
     return config

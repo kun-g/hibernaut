@@ -43,6 +43,7 @@ from agent_runtime.core.models import (
     Suspend,
     TaskLink,
     is_timed_resume,
+    is_look_around,
     new_id,
     resolve_agent_id,
     to_utc_iso,
@@ -52,6 +53,7 @@ from agent_runtime.core.ports import (
     ExecutorPort,
     InboxPort,
     LockPort,
+    LookAroundPort,
     MemoryPort,
     OpenRunPort,
     OutboxPort,
@@ -1402,7 +1404,8 @@ class AgentWorker:
         interrupted_flag = asyncio.Event()
         resuming = open_run is not None
         registry = self._open_runs
-        if registry is not None and open_run is None and self._resumable(executor) is not None:
+        inspection = is_look_around(batch[0])
+        if registry is not None and open_run is None and not inspection and self._resumable(executor) is not None:
             open_run = registry.open(
                 session_id=active_session.session_id,
                 inbox_id=inbox_id,
@@ -1475,7 +1478,7 @@ class AgentWorker:
             permissions=self._permissions,
             _poll_folded=_poll_folded,
             _is_interrupted=interrupted_flag.is_set,
-            _forwards=forwards,
+            _forwards=None if inspection else forwards,
         )
         handle = _RunHandle(registered.run_dir, self._is_detaching) if registered is not None else None
         run_id = new_id("run")
@@ -1551,7 +1554,7 @@ class AgentWorker:
             inside = failed_spec is not None and (failed_spec.return_to is not None or failed_spec.handed_on)
             # Owed to the agent that asked for it, by this session or by the one it handed the work on to: the details
             # go there at most, and stay in the Run's own records.
-            if exc.route is not None and not inside:
+            if exc.route is not None and not inside and not inspection:
                 self._alert_failed_run(
                     inbox_id, active_session.session_id, executor.executor_id, exc, len(all_failed_ids),
                     failed_metadata,
@@ -1955,6 +1958,9 @@ class AgentWorker:
         open_batches: dict[tuple[str, str] | None, list[Event]] = {}
         closed_keys: set[tuple[str, str] | None] = set()
         for event, resolved_session, resolved_key in resolved:
+            if is_look_around(event):
+                batches.append((resolved_session, [event]))
+                continue
             if resolved_key in closed_keys:
                 continue
             if resolved_key is not None and self._is_approval_decision(event):
@@ -2016,7 +2022,7 @@ class AgentWorker:
         if agent is None and event.session_id is None and event.correlation_key is None:
             # Such events share a Run only under interrupt; the rules may send them to different agents.
             agent = self._agent_for(event.inbox_id, event, None, None)
-        return (agent, *(event.payload.get(key) for key in _TARGET_PAYLOAD_KEYS))
+        return (agent, is_look_around(event), *(event.payload.get(key) for key in _TARGET_PAYLOAD_KEYS))
 
     def _default_agent(self, inbox_id: str, tags: Sequence[str]) -> str:
         route = self._route(inbox_id)
@@ -2089,6 +2095,12 @@ class AgentWorker:
         while True:
             on_attempt()
             try:
+                if is_look_around(batch[0]):
+                    # Even a replay or a later routing change must never run the ordinary executor.
+                    if not isinstance(executor, LookAroundPort):
+                        raise RuntimeError("look-around requires a global Steward")
+                    await executor.look_around(batch[0], caps)
+                    return Silent()
                 if resumable is not None and handle is not None:
                     if resume:
                         return await resumable.resume(batch, session_ref, caps, handle)

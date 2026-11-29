@@ -464,6 +464,8 @@
 
 ## 15. 个人人机协作（`src/collaboration/`）
 
+启用协作 Hub 后，可配置 `look-around` 周期定时器向 `user:main` 投递检查。Worker 单独处理配置定时器的事件，只调用全局 Steward 的只读入口。每轮重新开对话，启动和工具调用均过权限门禁。启动时带最近 24 小时运行摘要，工具服务仅开放 `runtime_status`、`list_events` 和 `list_sessions`。宿主从结构化结果中取最多 5 条建议写入 Hub 的 `suggestions.db`，以 `Silent` 结束。检查失败记入事件和运行账本。建议随简报展示，3 天后过期。在 Hub 驳回后，同标题从驳回时起冷却 30 天。标题经 Unicode 归一化、忽略大小写和合并空白后去重，重复检查不续期。
+
 `src/collaboration/` 是只依赖标准库的独立包（`.importlinter` 的 `collaboration-zero-business-deps`；反向由 `business-packages-no-collaboration` 禁止）。数据契约是 `schemas/v1/{closeout_card,expert_profile,digest_snapshot}.schema.json`。默认关闭；`[collaboration] enabled = true` 打开，改 `[collaboration]` 或 `[experts]` 需要重启，项目抽调哪些专家可以热加载。
 
 - **薄幕僚长（D1-B / D5-A）**：`user:main`（`chief_inbox`）绑一个 `steward`，`skills` 列 `builtin:steward` 与 `builtin:chief-of-staff`，绑定写明 `workdir` 与 `forward_to`；机制就是全局 Steward（§4），没有新的执行器，各项目仍由自己的 Steward 负责。`chief_inbox` 须是一条精确、不带 `system_tools` 的 `[[runtime.inbox_bindings]]`，否则加载报错。

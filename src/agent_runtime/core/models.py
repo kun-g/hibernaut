@@ -304,6 +304,11 @@ def resolve_executor_id(
 
 
 CONFIG_TIMER_PREFIX = "config:"
+LOOK_AROUND = "look-around"
+
+
+def is_look_around(event: Event) -> bool:
+    return event.inbox_id == "user:main" and event.source == f"timer:{LOOK_AROUND}"
 
 
 @dataclass(frozen=True, slots=True)

@@ -49,6 +49,7 @@ from agent_runtime.engine import (
     TimerScheduler,
 )
 from collaboration import CloseoutCoordinator, CloseoutStore, CollaborationHubServer, ExpertPoolRegistry
+from collaboration.suggestions import SuggestionStore
 from memory_hub import AuthPrincipal, MemoryHubConfig, StaticTokenAuth
 from runner.cli_drivers import CLIDriver
 from runner.config import NamespacePolicy, ProjectCheckout, RunnerConfig
@@ -328,6 +329,7 @@ def open_collaboration(
     roles = open_role_store(hub)
     return CollaborationRuntime(
         role_store=roles,
+        suggestions=SuggestionStore(hub.root / "suggestions.db") if config.hub.enabled else None,
         closeouts=CloseoutStore(hub.root / "closeouts"),
         memory_sink=CloseoutMemorySink(hub, roles, {p.role_id for p in config.experts}),
         pool=ExpertPoolRegistry(config.experts),
@@ -352,7 +354,7 @@ def open_collaboration_hub(
         host=link.listen_host, port=link.listen_port, base_path=link.base_path,
         bearer_token=_take_token(env, link.token_env, "hub"), reviewer=link.reviewer,
         role_store=runtime.role_store, closeout_store=runtime.closeouts, closeout_coordinator=coordinator,
-        expert_pool=runtime.pool, project_reviewer=ProjectProposalReviewer(hub),
+        expert_pool=runtime.pool, project_reviewer=ProjectProposalReviewer(hub), suggestions=runtime.suggestions,
         state_provider=HubState(hub=hub, ledger=ledger, taskboard=runtime.taskboard),
     )
     server.start_background()

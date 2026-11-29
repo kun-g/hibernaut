@@ -17,6 +17,7 @@ from collaboration.expert_pool import ExpertPoolRegistry
 from collaboration.hub_page import HUB_CSP, HUB_HTML
 from collaboration.models import CloseoutCard
 from collaboration.role_memory import RoleSkillMemoryStore
+from collaboration.suggestions import SuggestionStore
 
 _log = logging.getLogger(__name__)
 
@@ -62,6 +63,7 @@ class _HubHTTPServer(ThreadingHTTPServer):
         expert_pool: ExpertPoolRegistry,
         state_provider: HubStateProvider,
         project_reviewer: ProjectProposalReviewPort | None,
+        suggestions: SuggestionStore | None,
         window_label: str,
         bearer_token: str | None,
         reviewer: str,
@@ -73,6 +75,7 @@ class _HubHTTPServer(ThreadingHTTPServer):
         self.expert_pool = expert_pool
         self.state_provider = state_provider
         self.project_reviewer = project_reviewer
+        self.suggestions = suggestions
         self.window_label = window_label
         self.bearer_token = bearer_token
         self.reviewer = reviewer
@@ -209,6 +212,7 @@ class _HubHandler(BaseHTTPRequestHandler):
             return
         views: dict[str, Callable[[], Any]] = {
             "/api/digest": srv.digest,
+            "/api/suggestions": lambda: {"suggestions": srv.suggestions.active() if srv.suggestions else []},
             "/api/proposals": lambda: {"proposals": srv.proposals()},
             "/api/closeouts": lambda: {"closeouts": [c.to_dict() for c in srv.closeout_store.list_cards()]},
             "/api/experts": lambda: {"experts": [p.to_dict() for p in srv.expert_pool.list_profiles()]},
@@ -260,6 +264,9 @@ class _HubHandler(BaseHTTPRequestHandler):
         _, root, kind, target, verb = parts
         if root != "api":
             return None
+        if kind == "suggestions" and verb == "dismiss" and srv.suggestions is not None:
+            store = srv.suggestions
+            return lambda: store.dismiss(target)
         if kind == "closeouts" and verb == "confirm":
             return lambda: self._confirm(target, reviewer)
         if kind != "proposals" or verb not in ("approve", "reject"):
@@ -310,6 +317,7 @@ class CollaborationHubServer:
         expert_pool: ExpertPoolRegistry | None = None,
         state_provider: HubStateProvider | None = None,
         project_reviewer: ProjectProposalReviewPort | None = None,
+        suggestions: SuggestionStore | None = None,
         window_label: str = "最近 24 小时",
         # Needed for everything under /api; without one the server only binds to loopback.
         bearer_token: str | None = None,
@@ -328,6 +336,7 @@ class CollaborationHubServer:
             expert_pool=expert_pool or ExpertPoolRegistry(),
             state_provider=state_provider or _DefaultEmptyProvider(),
             project_reviewer=project_reviewer,
+            suggestions=suggestions,
             window_label=window_label,
             bearer_token=bearer_token,
             reviewer=reviewer,

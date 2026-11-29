@@ -110,6 +110,10 @@ _SCRIPT = """
           el('span', 'pill', '进行中 ' + p.in_progress + ' · 就绪 ' + p.ready + ' · 完成 ' + p.done_recent + ' · 阻塞 ' + p.blocked)))), '暂无活跃项目');
         fill('proposalsBox', d.pending_proposals.map(p => proposalItem(p, full)), '暂无待审提案');
         fill('closeoutsBox', d.recent_closeouts.map(closeoutItem), '暂无收口卡');
+        const { suggestions } = await call('api/suggestions');
+        fill('suggestionsBox', suggestions.map(s => el('div', 'item', null,
+          el('strong', '', s.title), el('p', '', s.detail),
+          button('驳回', 'btn', 'api/suggestions/' + encodeURIComponent(s.id) + '/dismiss'))), '暂无建议');
       } catch (e) { fail(e.message); }
     }
     $('login').addEventListener('submit', event => {
@@ -151,6 +155,7 @@ HUB_HTML = f"""<!DOCTYPE html>
       <div class="headline" id="headline"></div>
     </div>
     <div class="grid">
+      <section class="card"><h2>定时检查建议</h2><div id="suggestionsBox"></div></section>
       <section class="card"><h2>跨项目任务与成本</h2><div id="projectsBox"></div></section>
       <section class="card"><h2>待审记忆与角色技能提案</h2><div id="proposalsBox"></div></section>
       <section class="card"><h2>双通道显式收口卡 (CloseoutCard)</h2><div id="closeoutsBox"></div></section>
