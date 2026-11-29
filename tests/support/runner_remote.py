@@ -105,7 +105,7 @@ class RemoteDeployment(Deployment):
         deadline = time.monotonic() + 20
         while "relay connected" not in self.node_log.read_text():
             assert self.node_proc.poll() is None and time.monotonic() < deadline, self.node_log.read_text()
-            time.sleep(0.05)
+            time.sleep(0.01)
 
     def stop_node(self) -> int:
         assert self.node_proc is not None

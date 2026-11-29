@@ -126,6 +126,7 @@ def _probe(argv: list[str], env: dict[str, str], timeout: float, lease: Path,
         proc.stdin.close()
     except (BrokenPipeError, ConnectionResetError):
         pass
+    initialized = threading.Event()
     found: list[dict[str, Any]] = []
     hooks: list[dict[str, Any]] = []
     errors = bytearray()
@@ -143,6 +144,7 @@ def _probe(argv: list[str], env: dict[str, str], timeout: float, lease: Path,
                     hooks.append(message)
                 elif message.get("type") == "system" and message.get("subtype") == "init":
                     found.append(message)
+                    initialized.set()
                     return
 
     def read_errors() -> None:
@@ -154,15 +156,19 @@ def _probe(argv: list[str], env: dict[str, str], timeout: float, lease: Path,
     reader.start()
     drain.start()
     deadline = time.monotonic() + timeout
-    while not found:
-        if exited(proc.pid, _POLL_SECONDS):
-            reader.join(timeout=GRACE_SECONDS)
-            break
+    while True:
+        remaining = max(0.0, deadline - time.monotonic())
+        ready = initialized.wait(timeout=min(_POLL_SECONDS, remaining))
         check_stop()
         if not lease.exists():
             raise _Released
+        if not ready and exited(proc.pid, 0):
+            reader.join(timeout=GRACE_SECONDS)
+            break
         if time.monotonic() >= deadline:
             raise ClaudeCodeError(f"no session report within {timeout}s")
+        if ready:
+            break
     end_group(proc, grace=0)
     running.remove(proc)
     drain.join(timeout=GRACE_SECONDS)

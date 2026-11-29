@@ -210,17 +210,29 @@ def test_heartbeats_keep_an_idle_connection(tmp_path: Path) -> None:
     affinity = WorkspaceAffinityStore(tmp_path / "a.db")
 
     async def scenario() -> None:
-        hub = RunnerRelayHub(shared_token="t" * 32, affinity=affinity, heartbeat_seconds=0.2)
+        hub = RunnerRelayHub(shared_token="t" * 32, affinity=affinity, heartbeat_seconds=0.1)
         host, port = await hub.start()
         agent = RunnerRelayAgent(
             daemon=daemon, hub_url=f"ws://{host}:{port}/ws/runner", token="t" * 32, min_silence_seconds=0.6
         )
         await agent.start()
-        await agent.wait_connected()
-        await asyncio.sleep(1.5)
-        assert agent.conn_epoch == 1 and len(hub.registry.list_online()) == 1
-        await agent.stop()
-        await hub.stop()
+        try:
+            await agent.wait_connected()
+            first = hub.registry.list_online()[0].last_seen_mono
+
+            async def sustained_heartbeats() -> None:
+                latest, replies = first, 0
+                while replies < 4 or latest - first <= 0.6:
+                    await asyncio.sleep(0.01)
+                    arrived = hub.registry.list_online()[0].last_seen_mono
+                    if arrived > latest:
+                        latest, replies = arrived, replies + 1
+
+            await asyncio.wait_for(sustained_heartbeats(), timeout=10)
+            assert agent.conn_epoch == 1 and len(hub.registry.list_online()) == 1
+        finally:
+            await agent.stop()
+            await hub.stop()
 
     asyncio.run(scenario())
     affinity.close()
