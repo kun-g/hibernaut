@@ -13,14 +13,17 @@ def test_a_failed_schema_batch_leaves_the_existing_database_intact(tmp_path):
         conn.execute("CREATE TABLE timers (id INTEGER)")
 
     tables = "SELECT name FROM sqlite_schema WHERE type = 'table'"
-    with closing(sqlite3.connect(path, isolation_level=None)) as writer, closing(sqlite3.connect(path)) as reader:
-        with patch.object(sqlite3, "connect", return_value=writer):
-            with pytest.raises(sqlite3.OperationalError, match="no such column: status"):
-                SQLiteDatabase(path)
+    # Keep the connection opened by the production constructor alive after initialization fails.
+    db = SQLiteDatabase.__new__(SQLiteDatabase)
+    with closing(db), closing(sqlite3.connect(path)) as reader:
+        with pytest.raises(sqlite3.OperationalError, match="no such column: status"):
+            db.__init__(path)
 
-            assert not writer.in_transaction
-            assert [row[0] for row in writer.execute(tables)] == ["timers"]
-            assert reader.execute(tables).fetchall() == [("timers",)]
-            writer.execute("DROP TABLE timers")
-            db = SQLiteDatabase(path)
-            assert db.fetchone("SELECT COUNT(*) FROM event_inbox")[0] == 0
+        writer = db._conn
+        assert not writer.in_transaction
+        assert [row[0] for row in writer.execute(tables)] == ["timers"]
+        assert reader.execute(tables).fetchall() == [("timers",)]
+        writer.execute("DROP TABLE timers")
+        with patch.object(sqlite3, "connect", return_value=writer):
+            recovered = SQLiteDatabase(path)
+        assert recovered.fetchone("SELECT COUNT(*) FROM event_inbox")[0] == 0
