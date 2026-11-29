@@ -198,7 +198,7 @@ class TestReloadKeepsServing(unittest.IsolatedAsyncioTestCase):
         blocked_id = await self.start_blocked_run()
         await self.reload(2)
         self.stop.set()
-        await asyncio.sleep(0.3)
+        await self.wait_for(lambda: "Stopping: waiting for runs in progress" in self.stderr.getvalue())
         self.assertFalse(self.serving.done())
         self.gate.touch()
         await asyncio.wait_for(self.serving, timeout=20)
