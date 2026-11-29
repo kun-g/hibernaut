@@ -261,7 +261,8 @@ class SQLiteDatabase:
         bindings_existed = self._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'terminal_bindings'"
         ).fetchone() is not None
-        # executescript does not open a transaction: otherwise each CREATE syncs the WAL separately.
+        # executescript commits a pending transaction before running the script. Begin inside it
+        # so the connection context commits or rolls back all the CREATEs together.
         with self._conn:
             self._conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA_SQL)
         with self.transaction() as conn:
