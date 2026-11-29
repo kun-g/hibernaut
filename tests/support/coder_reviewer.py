@@ -68,7 +68,7 @@ def make_repo(root: Path) -> Path:
 
 def fake_command(root: Path) -> str:
     script = root / "claude"
-    script.write_text(f"#!/bin/sh\nexec {sys.executable} {FAKE_CLAUDE} \"$@\"\n")
+    script.write_text(f"#!/bin/sh\nexec \"{sys.executable}\" -S \"{FAKE_CLAUDE}\" \"$@\"\n")
     script.chmod(0o700)
     return str(script)
 

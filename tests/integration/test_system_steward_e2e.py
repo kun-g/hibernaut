@@ -34,7 +34,7 @@ from tests.support.steward_terminal import steward_cli_terminal
 from tests.support.switchboard_support import Harness, make_harness, post
 from tests.support.coder_reviewer import fake_command, git
 from tests.support.global_steward import forward, reply
-from tests.support.sde_executor import make_base_repo
+from tests.support.sde_executor import copy_base_clone, make_base_repo
 from tests.support.steward import arg
 from tests.support.switchboard_inbound import feishu_message
 from tests.support.visible_roles import FakeOrcaTerminals, poll_test_terminals
@@ -186,8 +186,7 @@ class ServedCase(unittest.IsolatedAsyncioTestCase):
         origin.rename(self.state / "origin")
         self.home, self.repo, self.workspace = (self.root / n for n in ("hibernaut", "a", "workspace"))
         for path in (self.home, self.repo, self.workspace):
-            git(self.root, "clone", "-q", "-c", "user.email=t@example.invalid", "-c", "user.name=t",
-                str(self.state / "origin"), str(path))
+            copy_base_clone(self.state / "origin", path)
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
         (bin_dir / "fake.py").write_text(COMMANDS)

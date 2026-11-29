@@ -103,7 +103,7 @@ def start_service(config: Path, log: Path, *, entry: tuple[str, ...] = ("-m", "r
     deadline = time.monotonic() + 20
     while b" serving " not in log.read_bytes()[previous:]:
         assert proc.poll() is None and time.monotonic() < deadline, log.read_text(encoding="utf-8")
-        time.sleep(0.05)
+        time.sleep(0.01)
     return proc
 
 

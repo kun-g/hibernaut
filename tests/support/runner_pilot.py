@@ -103,7 +103,7 @@ class Deployment:
         with self.hb_log.open("ab") as stream:
             self.hb = subprocess.Popen(
                 [sys.executable, *entry, "--config", str(self.config),
-                 "--config-poll-interval", "0.05", "--outbox-interval", "0.05"],
+                 "--config-poll-interval", "0.01", "--outbox-interval", "0.01"],
                 cwd=self.root, env={**os.environ, "PYTHONPATH": str(SRC)}, stdout=stream, stderr=stream,
             )
         self.until(self.http_ready)
@@ -170,7 +170,7 @@ class Deployment:
                     proc.kill()
                     proc.wait()
 
-    def until(self, check: Callable[[], Any], timeout: float = 25.0, *, interval: float = 0.05) -> Any:
+    def until(self, check: Callable[[], Any], timeout: float = 25.0, *, interval: float = 0.01) -> Any:
         deadline = time.monotonic() + timeout
         while not (value := check()):
             assert self.hb is None or self.hb.poll() is None, self.logs()

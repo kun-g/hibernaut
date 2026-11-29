@@ -218,12 +218,24 @@ def test_heartbeats_keep_an_idle_connection(tmp_path: Path) -> None:
             daemon=daemon, hub_url=f"ws://{host}:{port}/ws/runner", token="t" * 32, min_silence_seconds=silence
         )
         await agent.start()
-        await agent.wait_connected()
-        # Stay idle across both the hub's stale-node deadline and two client silence windows.
-        await asyncio.sleep(2.5 * silence)
-        assert agent.conn_epoch == 1 and len(hub.registry.list_online()) == 1
-        await agent.stop()
-        await hub.stop()
+        try:
+            await agent.wait_connected()
+            first = hub.registry.list_online()[0].last_seen_mono
+
+            async def sustained_heartbeats() -> None:
+                latest, replies = first, 0
+                # Observe actual replies spanning two client silence windows on the same connection.
+                while replies < 4 or latest - first <= 2 * silence:
+                    await asyncio.sleep(0.01)
+                    arrived = hub.registry.list_online()[0].last_seen_mono
+                    if arrived > latest:
+                        latest, replies = arrived, replies + 1
+
+            await asyncio.wait_for(sustained_heartbeats(), timeout=10)
+            assert agent.conn_epoch == 1 and len(hub.registry.list_online()) == 1
+        finally:
+            await agent.stop()
+            await hub.stop()
 
     asyncio.run(scenario())
     affinity.close()

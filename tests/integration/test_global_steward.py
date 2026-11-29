@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import contextlib
 import json
 import os
@@ -26,7 +27,7 @@ from tests.support.fakes import RecordingChannel
 from tests.support.steward_terminal import steward_cli_terminal
 from tests.support.switchboard_support import Harness, make_harness, post
 from tests.support.coder_reviewer import fake_command, git
-from tests.support.sde_executor import make_base_repo
+from tests.support.sde_executor import copy_base_clone, make_base_repo
 from tests.support.steward import arg, git_state
 from tests.support.switchboard_inbound import feishu_message
 from tests.support.visible_roles import FakeOrcaTerminals, poll_test_terminals
@@ -122,9 +123,7 @@ class AshCase(unittest.IsolatedAsyncioTestCase):
         self.repo = self.root / "checkout"
         self.workspace = self.root / "workspace"
         for path in (self.repo, self.workspace):
-            git(self.root, "clone", "-q", str(origin), str(path))
-            git(path, "config", "user.email", "t@example.invalid")
-            git(path, "config", "user.name", "t")
+            copy_base_clone(origin, path)
         (self.workspace / "about-kun.md").write_text("the workspace\n")
         self.log = self.root / "calls.jsonl"
         self.plan = self.root / "plan.json"
@@ -573,8 +572,10 @@ class ReloadTests(RoutingCase):
     async def test_a_wrong_entry_is_refused_and_the_list_in_force_stays(self) -> None:
         path, _ = await self.serve()
         for wrong in ('["proj:a", "proj:zzz"]', '["proj:a", "proj:b:sde"]', "[]"):
-            path.write_text(self.text().replace('["proj:a", "proj:b"]', wrong))
-            await asyncio.sleep(0.2)
+            contents = self.text().replace('["proj:a", "proj:b"]', wrong).encode()
+            version = hashlib.sha256(contents).hexdigest()
+            path.write_bytes(contents)
+            await self.wait_for(lambda: self.daemon.reloads.settled(version), "the configuration decision")
         self.set_plan([{"calls": [forward("proj:a", "go")]}], [WORK])
         self.post("go")
         await self.wait_for(lambda: len(self.events(FORWARD_SOURCE)) == 1, "the list in force")

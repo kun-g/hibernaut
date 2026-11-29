@@ -321,6 +321,7 @@ class ProcessSupervisor:
         feed: asyncio.Task[None] | None = None
         # Every exit from here on, cancellation included, goes through the finally: the run is not over while any
         # process of its group can still touch the worktree.
+        exit_notice = asyncio.create_task(proc.wait())
         try:
             if stdin_text is not None and proc.stdin is not None:
                 feed = asyncio.create_task(_feed_stdin(proc.stdin, stdin_text.encode("utf-8")))
@@ -347,11 +348,13 @@ class ProcessSupervisor:
                     status = "timed_out"
                     timeout_kind = "idle"
                     break
-                await asyncio.sleep(0.05)
+                await asyncio.wait((exit_notice,), timeout=0.05)
         finally:
+            exit_notice.cancel()
             if feed is not None and not feed.done():
                 feed.cancel()
             recancelled = await reap_uncancellable(proc, grace_seconds=grace_seconds)
+            await asyncio.gather(exit_notice, return_exceptions=True)
             if feed is not None:
                 await asyncio.gather(feed, return_exceptions=True)
             if pumps:
