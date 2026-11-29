@@ -465,7 +465,7 @@ class RelayEndToEndTests(unittest.TestCase):
         )
 
     def test_heartbeat_loss_evicts_consumer_and_agent_reconnects_to_redeliver(self) -> None:
-        h = RelayHarness(relay={"heartbeat_sec": 0.1, "ack_timeout_sec": 10})
+        h = RelayHarness(relay={"heartbeat_sec": 0.04, "ack_timeout_sec": 10})
         self.addCleanup(h.close)
         proxy = FreezableProxy(h.board.relay_port)
         self.addCleanup(proxy.close)
@@ -477,7 +477,7 @@ class RelayEndToEndTests(unittest.TestCase):
                 # Half-open from here on: the ack and every heartbeat vanish.
                 proxy.freeze()
 
-        agent = h.agent(handler, url=proxy.url(h.board.relay_path), idle_timeout_sec=0.55)
+        agent = h.agent(handler, url=proxy.url(h.board.relay_path), idle_timeout_sec=0.18)
         self.assertTrue(agent.connected.wait(5))
         event = ready_event(1, "proj:a")
         h.board.bus.publish(event)
@@ -485,6 +485,7 @@ class RelayEndToEndTests(unittest.TestCase):
         self.assertTrue(wait_until(lambda: len(h.relay_audits("heartbeat_timeout")) == 1, 3))
         self.assertFalse(h.hub.is_online("hibernaut"))
         self.assertEqual(h.delivery(event.event_id), ("pending", 0))
+        proxy.allow_connections.set()
         self.assertTrue(wait_until(lambda: h.delivery(event.event_id) == ("acked", 1), 8))
         self.assertEqual(calls, [event.event_id, event.event_id])
         self.assertEqual(h.hub.conn_epoch("hibernaut"), 2)
@@ -516,18 +517,23 @@ class FreezableProxy:
         self._sockets: list[socket.socket] = []
         self._lock = threading.Lock()
         self._closed = False
+        self.allow_connections = threading.Event()
+        self.allow_connections.set()
         threading.Thread(target=self._accept, daemon=True).start()
 
     def url(self, path: str) -> str:
         return f"ws://127.0.0.1:{self._listener.getsockname()[1]}{path}"
 
     def freeze(self) -> None:
+        # Keep the next handshake outside the hub until the test has observed the eviction.
+        self.allow_connections.clear()
         with self._lock:
             for flag in self._frozen:
                 flag.set()
 
     def close(self) -> None:
         self._closed = True
+        self.allow_connections.set()
         self._listener.close()
         with self._lock:
             for sock in self._sockets:
@@ -538,6 +544,10 @@ class FreezableProxy:
             try:
                 client, _ = self._listener.accept()
             except OSError:
+                return
+            self.allow_connections.wait()
+            if self._closed:
+                client.close()
                 return
             upstream = socket.create_connection(("127.0.0.1", self._upstream))
             frozen = threading.Event()

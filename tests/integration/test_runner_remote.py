@@ -210,10 +210,12 @@ def test_heartbeats_keep_an_idle_connection(tmp_path: Path) -> None:
     affinity = WorkspaceAffinityStore(tmp_path / "a.db")
 
     async def scenario() -> None:
-        hub = RunnerRelayHub(shared_token="t" * 32, affinity=affinity, heartbeat_seconds=0.1)
+        heartbeat = 0.075
+        silence = 3 * heartbeat
+        hub = RunnerRelayHub(shared_token="t" * 32, affinity=affinity, heartbeat_seconds=heartbeat)
         host, port = await hub.start()
         agent = RunnerRelayAgent(
-            daemon=daemon, hub_url=f"ws://{host}:{port}/ws/runner", token="t" * 32, min_silence_seconds=0.6
+            daemon=daemon, hub_url=f"ws://{host}:{port}/ws/runner", token="t" * 32, min_silence_seconds=silence
         )
         await agent.start()
         try:
@@ -222,7 +224,8 @@ def test_heartbeats_keep_an_idle_connection(tmp_path: Path) -> None:
 
             async def sustained_heartbeats() -> None:
                 latest, replies = first, 0
-                while replies < 4 or latest - first <= 0.6:
+                # Observe actual replies spanning two client silence windows on the same connection.
+                while replies < 4 or latest - first <= 2 * silence:
                     await asyncio.sleep(0.01)
                     arrived = hub.registry.list_online()[0].last_seen_mono
                     if arrived > latest:
