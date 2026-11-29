@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from datetime import timedelta
 from pathlib import Path
 
@@ -385,12 +386,13 @@ class RelayEndToEndTests(unittest.TestCase):
         new.close()
 
     def test_offline_delivery_never_counts_as_an_attempt(self) -> None:
-        h = RelayHarness(relay={"heartbeat_sec": 30}, delivery={"retry_backoff_seconds": [0.01] * 5})
+        h = RelayHarness(relay={"heartbeat_sec": 30}, delivery={"retry_backoff_seconds": [0.001] * 5})
         self.addCleanup(h.close)
         event = ready_event(1, "proj:a")
-        h.board.bus.publish(event)
-        # ~15 offline rounds; counted as attempts this would dead-letter after 6.
-        time.sleep(0.15)
+        with patch.object(h.hub, "push", wraps=h.hub.push) as push:
+            h.board.bus.publish(event)
+            # Starting the next push proves that fifteen offline rounds have finished.
+            self.assertTrue(wait_until(lambda: push.call_count >= 16))
         self.assertEqual(h.delivery(event.event_id), ("pending", 0))
 
     def test_reconnect_replays_backlog_at_once_in_scope_order(self) -> None:

@@ -92,7 +92,7 @@ class StewardCase(unittest.IsolatedAsyncioTestCase):
         self.orca = FakeOrcaTerminals(self.root)
         self.enterContext(patch("agent_runtime.adapters.executor_cli.orca._orca", new=self.orca))
         self.runs = self.root / "runs"
-        self.terminal: Any = OrcaCommandTerminal(root=self.runs, poll_interval=0.02, liveness_interval=0.2)
+        self.terminal: Any = OrcaCommandTerminal(root=self.runs, poll_interval=0.02, liveness_interval=0.02)
         self.log = self.root / "calls.jsonl"
         self.plan = self.root / "plan.json"
         self.enterContext(patch.dict(os.environ, {"FAKE_CLAUDE_LOG": str(self.log), "FAKE_PLAN": str(self.plan)}))
