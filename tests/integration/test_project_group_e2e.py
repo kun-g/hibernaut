@@ -6,11 +6,12 @@ from typing import Any
 from unittest.mock import patch
 
 from agent_runtime.adapters.permissions import AutoModePermissionAdapter
-from agent_runtime.core.models import FORWARD_SOURCE
+from agent_runtime.core.models import FORWARD_SOURCE, RETURN_SOURCE
 from agent_runtime.engine.handler import RemoteRefused
 from tests.integration.test_system_steward_e2e import ASH, OPS, ServedCase, tool
 from tests.support.coder_reviewer import git
 from tests.support.global_steward import forward, reply
+from tests.support.steward import arg
 from tests.support.switchboard_approval_flow import card_click
 from tests.support.switchboard_support import make_harness, post
 
@@ -74,7 +75,7 @@ class GroupTests(ProjectGroupCase):
     async def test_new_r_a_partner_s_question_reaches_the_project_s_steward_and_is_answered_in_the_group(self) -> None:
         await self.serve()
         self.set_plan([reply("订单页在 orders.py，导出还没有")])
-        await self.say("订单页现在能导出吗？")
+        await self.say("订单导出的开发进度怎么样了？")
         await self.wait_for(lambda: self.thread_replies("om_1"), "the answer in the group")
         self.assertIn("orders.py", self.thread_replies("om_1")[0])
         [event] = self.events("sb:feishu")
@@ -84,27 +85,35 @@ class GroupTests(ProjectGroupCase):
         self.assertIn("You are agent 'front' in inbox 'proj:a:chat'", launch["prompt"])
         # Who is who comes from the configuration, not from what anybody says in the group.
         self.assertIn(f"approvals: {KUN}\n- Partners: {PARTNER}", launch["prompt"])
+        system = arg(launch, "--append-system-prompt")
+        self.assertIn("目标清楚就自行派工、验证、回报", system)
+        self.assertIn("dispatch it directly", launch["prompt"])
+        for old_rule in ("confirm in the same thread", "only after they confirm", "wait for them to confirm"):
+            self.assertNotIn(old_rule, system + launch["prompt"])
+        self.assertEqual(self.events(FORWARD_SOURCE), [])
         self.assertEqual(self.replies(), [])
 
-    async def test_new_r_work_a_partner_asked_for_goes_to_the_project_s_developer_who_answers_in_the_group(
+    async def test_steward_dispatches_a_partner_assignment_and_reports_the_developer_result_in_the_group(
         self,
     ) -> None:
         await self.serve()
+        request = "Ash，请给订单页加导出。"
+        result = "已核查，现有导出功能通过 3 项测试。"
         self.set_plan(
-            [{"calls": [forward("proj:a:sde", "订单页加导出（郭勇已确认）")]},
+            [{"calls": [forward("proj:a:sde", request, return_to=CHAT)]},
              {"output": {"action": "escalate", "category": "改需求", "message": "导出格式将成为对客户的承诺。",
-                         "recommendation": "批准"}}],
+                         "recommendation": "批准"}}, reply(result)],
             [{"commit": False, "output": {"status": "needs_input", "summary": "", "test_evidence": "",
                          "question": "订单导出采用 CSV（逗号分隔的表格文件）吗？",
                          "decision": {"background": "订单页需要提供导出功能，目前在确认文件格式。",
-                                      "reason": "合作方确认了要导出订单，具体格式需要项目负责人决定。",
+                                      "reason": "合作方要求导出订单，具体格式需要项目负责人决定。",
                                       "approve": "按逗号分隔的表格格式继续处理订单导出",
                                       "reject": "保留订单页现有的导出方式", "recommendation": "批准"},
                          "change_kind": "feature", "change_rationale": "订单导出新增格式选择"}},
              {"commit": False, "output": {"status": "done", "summary": "导出已经有了，不用改", "test_evidence": "pytest: 3 passed",
                          "change_kind": "test_docs", "change_rationale": "nothing changed", "code_change": False}}],
         )
-        await self.say("确认，按你说的做")
+        await self.say(request)
 
         def cards() -> list[dict[str, Any]]:
             return [c for c in self.board.http.calls if c["json"].get("msg_type") == "interactive"]
@@ -123,16 +132,15 @@ class GroupTests(ProjectGroupCase):
         self.assertEqual(len(self.launches()), 3)
         await asyncio.to_thread(post, f"{self.board.url}/webhooks/feishu",
                                 card_click(value["actions"][0]["value"], operator=KUN))
-        # What the developer finally says goes back to the group's thread.
-        await self.wait_for(lambda: self.thread_replies("om_1"), "the developer's answer")
-        [reply] = self.thread_replies("om_1")
-        self.assertEqual(json.loads(reply)["text"], "已核查，这次没有代码改动。")
-        [(report,)] = self.rows("SELECT content FROM outbox WHERE inbox_id = 'proj:a:sde' "
-                                "AND json_extract(metadata_json, '$.kind') = 'emit'")
-        self.assertIn("导出已经有了，不用改", report)
-        self.assertIn("pytest: 3 passed", report)
+        await self.wait_for(lambda: self.thread_replies("om_1"), "the steward's answer")
+        [message] = self.thread_replies("om_1")
+        self.assertEqual(json.loads(message)["text"], result)
+        [back] = self.events(RETURN_SOURCE)
+        self.assertEqual((back.inbox_id, back.payload["forwarded_from"]), (CHAT, "proj:a:sde"))
+        self.assertIn("导出已经有了，不用改", self.launches()[-1]["prompt"])
+        self.assertIn("pytest: 3 passed", self.launches()[-1]["prompt"])
         self.assertEqual([e.inbox_id for e in self.events(FORWARD_SOURCE)], ["proj:a:sde"])
-        self.assertEqual([launch["role"] for launch in self.launches()], ["steward", "sde", "steward", "sde"])
+        self.assertEqual([launch["role"] for launch in self.launches()], ["steward", "sde", "steward", "sde", "steward"])
 
     async def test_new_c_nobody_in_the_group_gets_work_out_of_the_project(self) -> None:
         await self.serve()
