@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from agent_runtime.adapters.executor_cli import CLIReviewer, CLITemplate, CoderReviewerExecutor
+from agent_runtime.adapters.executor_cli import CLIReviewer, CLITemplate, CoderReviewerExecutor, cli_reviewer, reviewer
 from agent_runtime.adapters.executor_cli.claude_code import ClaudeCodeError, ClaudeCodeLauncher, ClaudeCodeProfile
 from agent_runtime.adapters.executor_cli.project_guidance import pin_head
 from agent_runtime.adapters.executor_cli.reviewer import ReviewAborted, ReviewQuotaExhausted, ReviewRequest
@@ -561,16 +561,21 @@ class TestReviewersReportQuota(unittest.IsolatedAsyncioTestCase):
         self.caps = Mock(permissions=InMemoryPermission())
         self.caps.is_interrupted.return_value = False
 
-    def request(self):
-        return ReviewRequest(workdir=self.repo, requirements="r", test_evidence="e", base_ref="main",
-                             pin=pin_head(self.repo, "test"))
+        self.request = ReviewRequest(workdir=self.repo, requirements="r", test_evidence="e", base_ref="main",
+                                     pin=pin_head(self.repo, "test"))
+
+    async def reuse_inputs(self, module):
+        # Only CLI output varies across these subtests. Fingerprint the real worktree on every review.
+        inputs = await module.review_inputs(self.request)
+        self.enterContext(patch.object(module, "review_inputs", return_value=inputs))
 
     async def failure(self, reviewer):
         with self.assertRaises((ReviewAborted, ClaudeCodeError)) as caught:
-            await reviewer.review(self.request(), self.caps)
+            await reviewer.review(self.request, self.caps)
         return caught.exception
 
     async def test_a_cli_is_out_of_quota_when_it_fails_and_stderr_or_stdout_says_so(self):
+        await self.reuse_inputs(cli_reviewer)
         reviewer = CLIReviewer(template=CLITemplate(name="grok", command=cli_command(self.root), args=("-p",),
                                                     quota_errors=("never", GROK_PATTERN)))
         long = "x" * 5000
@@ -606,6 +611,7 @@ class TestReviewersReportQuota(unittest.IsolatedAsyncioTestCase):
             workspaces=Mock(), tasks=Mock())
 
     async def test_a_claude_code_reviewer_is_out_of_quota_by_its_exit_and_its_own_error(self):
+        await self.reuse_inputs(reviewer)
         init = json.dumps({"type": "system", "subtype": "init", "apiKeySource": "none", "model": "codex/gpt"})
         said = json.dumps({"type": "result", "subtype": "success", "is_error": True, "result": "limit reached, resets 5pm"})
         seen = json.dumps({"type": "user", "message": {"content": "a diff that says limit reached"}})

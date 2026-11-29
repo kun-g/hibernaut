@@ -425,8 +425,9 @@ class RelayEndToEndTests(unittest.TestCase):
         self.assertEqual([i for s, i in seen if s == "proj:b"], [b1.event_id])
 
     def test_online_nack_and_ack_timeout_dead_letter_without_blocking_other_scopes(self) -> None:
+        ack_timeout = 0.05
         h = RelayHarness(
-            relay={"heartbeat_sec": 30, "ack_timeout_sec": 0.1},
+            relay={"heartbeat_sec": 30, "ack_timeout_sec": ack_timeout},
             delivery={"retry_backoff_seconds": [0.01, 0.01, 0.01, 0.01, 0.01]},
         )
         self.addCleanup(h.close)
@@ -443,7 +444,7 @@ class RelayEndToEndTests(unittest.TestCase):
             # Even calls outlive ack_timeout_sec; the late reply is still a failure, because a
             # late ack for the same event_id would legitimately settle the next attempt.
             if count % 2 == 0:
-                time.sleep(0.18)
+                time.sleep(2 * ack_timeout)
             return "nack"
 
         agent = h.agent(handler)
