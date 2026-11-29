@@ -506,7 +506,8 @@ class TestCLIGroupSignals(unittest.TestCase):
 
     def test_a_cli_that_ignores_sigterm_is_killed_while_it_is_still_running(self):
         proc, _ = self.popen("trap '' TERM; sleep 60 & echo > \"$READY\"; wait; sleep 60")
-        cli_terminal.end_group(proc, grace=0.3)
+        # The shell installed its TERM trap before reporting ready through the FIFO.
+        cli_terminal.end_group(proc, grace=0.04)
         self.assertEqual(proc.returncode, -signal.SIGKILL)
         self.assertEqual(self.sent_signals()[0], signal.SIGTERM)
         self.assertEqual(set(self.sent_signals()[1:]), {signal.SIGKILL})
