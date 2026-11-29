@@ -112,8 +112,8 @@ class TestCLIReviewer(unittest.IsolatedAsyncioTestCase):
             await self.reviewer().review(self.request(), self.caps)
         self.assertEqual(len(self.cli.calls()), 1)
         self.cli.set({"sleep": 5, "stdout": json.dumps(PASS)})
-        with self.assertRaisesRegex(ReviewAborted, "timed out after 0.5s"):
-            await self.reviewer(timeout_seconds=0.5).review(self.request(), self.caps)
+        with self.assertRaisesRegex(ReviewAborted, "timed out after 0.1s"):
+            await self.reviewer(timeout_seconds=0.1).review(self.request(), self.caps)
         with self.assertRaisesRegex(ReviewAborted, "cannot start '/nonexistent/grok'"):
             await self.reviewer(command="/nonexistent/grok").review(self.request(), self.caps)
 
