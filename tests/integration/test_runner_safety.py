@@ -485,7 +485,8 @@ def test_hub_keeps_waiting_after_ack_timeout(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)
     affinity = WorkspaceAffinityStore(tmp_path / "affinity.db")
-    hub = RunnerRelayHub(shared_token="tok", affinity=affinity, heartbeat_seconds=30.0, ack_timeout_seconds=0.2)
+    ack_timeout = 0.02
+    hub = RunnerRelayHub(shared_token="tok", affinity=affinity, heartbeat_seconds=30.0, ack_timeout_seconds=ack_timeout)
     caps_daemon = RunnerDaemon(_config(tmp_path, repo, runner_id="late-1"), drivers=_count_drivers())
     req = _req("run_late_ack", executor_id="count", prompt="unused", readonly=True)
 
@@ -504,7 +505,7 @@ def test_hub_keeps_waiting_after_ack_timeout(tmp_path: Path) -> None:
         run_task = asyncio.create_task(hub.run(req))
         submit = await recv_json(reader, writer, expect_masked=False, send_masked=True)
         assert submit["type"] == "run.submit"
-        await asyncio.sleep(0.6)
+        await asyncio.sleep(3 * ack_timeout)
         await send_json(writer, {"type": "run.accepted", "conn_epoch": epoch, "run_id": req.run_id, "accepted": True}, mask=True)
         result = RunResult(
             run_id=req.run_id,

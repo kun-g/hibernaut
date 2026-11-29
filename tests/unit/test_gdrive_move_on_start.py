@@ -154,7 +154,8 @@ class TestDriveMovesOnRunStart(unittest.IsolatedAsyncioTestCase):
         try:
             self.drive.add_file("f1", "task.md", "Build it.")
             self.poller.poll_once()
-            await asyncio.sleep(0.2)
+            # poll_once wakes the pool on this loop. If it accepted the work, wait for that batch to finish.
+            await self.daemon.pool.wait_until_idle(timeout_seconds=5.0)
             self.assertEqual(self.executor.batches, [])
             self.assertEqual(self.drive.files["f1"].parents, (PENDING,))
             self.assertEqual(self.drive.move_history, [])
