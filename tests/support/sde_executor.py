@@ -38,6 +38,19 @@ def make_base_repo(root: Path) -> Path:
     return repo
 
 
+@functools.lru_cache(maxsize=1)
+def _template_clone() -> Path:
+    base = _template_base_repo()
+    clone = base.parent / "clone"
+    git(base.parent, "clone", "-q", "-c", "user.email=t@example.invalid", "-c", "user.name=t", str(base), str(clone))
+    return clone
+
+
+def copy_base_clone(origin: Path, checkout: Path) -> None:
+    shutil.copytree(_template_clone(), checkout, symlinks=True)
+    git(checkout, "remote", "set-url", "origin", str(origin))
+
+
 def dev(write=None, **output):
     out = {"status": "done", "summary": "divide implemented", "test_evidence": EVIDENCE, "change_kind": "fix", "change_rationale": "divide handled zero wrongly"}
     if output.get("status") == "needs_input":
