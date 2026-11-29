@@ -27,6 +27,7 @@ from collaboration import (
     RoleSkillMemoryStore,
     TaskboardSinkPort,
 )
+from collaboration.suggestions import SuggestionStore
 from memory_hub import WriteProposal
 from memory_hub.partition import parse_memory_uri
 
@@ -399,6 +400,7 @@ class ProjectProposalReviewer:
 class CollaborationRuntime:
     # One per process, whatever the config generation.
     role_store: RoleSkillMemoryStore
+    suggestions: SuggestionStore | None
     closeouts: CloseoutStore
     memory_sink: CloseoutMemorySink
     pool: ExpertPoolRegistry

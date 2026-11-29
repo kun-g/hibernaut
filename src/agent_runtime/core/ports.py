@@ -195,6 +195,11 @@ class QuestionAdvisorPort(Protocol):
         ...
 
 
+@runtime_checkable
+class LookAroundPort(Protocol):
+    async def look_around(self, event: Event, caps: RunCapabilities) -> None: ...
+
+
 class ExecutorPort(Protocol):
     @property
     def executor_id(self) -> str: ...

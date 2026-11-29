@@ -306,6 +306,7 @@ class StewardTools:
     # Set for the Steward of an operations inbox (ops_tools); like a system inbox it passes no work on.
     ops: OpsTools | None = None
     advisory: bool = False
+    look_around: bool = False
     calls: int = 0
     # Forwards this Run took; they go out once it ends in anything but a failure.
     forwarded: int = 0
@@ -397,9 +398,12 @@ class StewardTools:
         tools = self.definitions(projectless=self.projectless, system=self.system is not None,
                                 status=self.status is not None, repo=self.repo is not None, ops=self.ops is not None)
 
-        if self.advisory:
-            return [t for t in tools if t["name"] in _ADVISORY_READS]
-        return tools
+        return [tool for tool in tools if self._permits(tool["name"])]
+
+    def _permits(self, name: object) -> bool:
+        if self.look_around:
+            return name in ("runtime_status", "list_sessions", "list_events")
+        return not self.advisory or name in _ADVISORY_READS
 
     async def call(self, name: object, arguments: object) -> tuple[str, bool]:
         # (answer, is_error)
@@ -430,7 +434,7 @@ class StewardTools:
         if self.repo is not None and self.system is None and self.ops is None:
             handlers["create_repo"] = self._create_repo
         handler = handlers.get(name) if isinstance(name, str) else None
-        if handler is None or (self.advisory and name not in _ADVISORY_READS):
+        if handler is None or not self._permits(name):
             return f"unknown tool {name}", True
         if not isinstance(arguments, dict):
             return "arguments must be an object", True

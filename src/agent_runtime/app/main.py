@@ -1378,6 +1378,8 @@ def build_daemon_from_config(
                         status=ops_status,
                     ) if bound.system_tools else None,
                     status=None if bound.person_only else runtime_status,
+                    publish_suggestions=(collaboration.suggestions.publish
+                                         if collaboration is not None and collaboration.suggestions is not None else None),
                     repo=RepoCreator(
                         config=lambda: targets.repo_tools(inbox), drive=_drive_sources,
                     ) if bound.repo_tools else None,
