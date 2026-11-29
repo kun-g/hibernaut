@@ -45,8 +45,9 @@ CLOSEOUT_SOURCE = "agent:closeout"
 # Only Hibernaut queues these, and the worker trusts them for it; no public entrance accepts them.
 QUESTION_SOURCE = "agent:development_question"
 ADVICE_SOURCE = "agent:development_answer"
+PR_WAKE_SOURCE = "agent:pr_update"
 INTERNAL_SOURCES = frozenset({FORWARD_SOURCE, RETURN_SOURCE, RETURN_CANCELLED_SOURCE, CLOSE_SOURCE, CLOSEOUT_SOURCE,
-                              QUESTION_SOURCE, ADVICE_SOURCE})
+                              QUESTION_SOURCE, ADVICE_SOURCE, PR_WAKE_SOURCE})
 MCP_APPROVAL_SOURCE = "mcp:approval"
 
 

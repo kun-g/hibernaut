@@ -60,8 +60,9 @@ class TimerScheduler:
                 if not enqueued:
                     continue
             else:
-                self._timers.mark_triggered(timer.timer_id, next_due_at=next_due_at)
+                # A crash between the two writes replays the same deduplicated event at startup.
                 _, duplicate = self._inbox.append(event)
+                self._timers.mark_triggered(timer.timer_id, next_due_at=next_due_at)
                 enqueued = not duplicate
             if enqueued and self._on_wake is not None:
                 self._on_wake(timer.inbox_id)

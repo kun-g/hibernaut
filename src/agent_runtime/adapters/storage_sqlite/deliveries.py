@@ -18,6 +18,19 @@ class SQLiteDeliveryStore:
         data: object = json.loads(str(row["record_json"]))
         return cast(dict[str, Any], data) if isinstance(data, dict) else None
 
+    def pr_wait(self, repo: str, number: int, branch: str, head: str) -> dict[str, Any] | None:
+        rows = self._db.fetchall(
+            "SELECT record_json FROM deliveries WHERE json_extract(record_json, '$.wait_repo') = ? "
+            "AND json_extract(record_json, '$.wait_repo') <> '' AND (json_extract(record_json, '$.pr_number') = ? "
+            "OR (json_extract(record_json, '$.pr_number') = 0 AND json_extract(record_json, '$.branch') = ? "
+            "AND json_extract(record_json, '$.pushed_sha') = ?)) LIMIT 2",
+            (repo.lower(), number, branch, head),
+        )
+        if not rows:
+            return None
+        # An ambiguous PR must never wake a different task.
+        return json.loads(rows[0]["record_json"]) if len(rows) == 1 else {}
+
     def save(self, work_key: str, record: dict[str, Any]) -> None:
         now = utc_now_iso()
         with self._db.transaction() as conn:

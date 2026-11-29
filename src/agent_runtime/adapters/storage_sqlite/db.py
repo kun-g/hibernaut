@@ -166,6 +166,10 @@ CREATE TABLE IF NOT EXISTS deliveries (
     updated_at TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_deliveries_pr ON deliveries (
+    json_extract(record_json, '$.wait_repo'), json_extract(record_json, '$.pr_number')
+) WHERE json_extract(record_json, '$.wait_repo') <> '';
+
 -- Unfinished Runs of resumable executors, at most one per session; the executor's own state is in run_dir.
 CREATE TABLE IF NOT EXISTS open_runs (
     session_id TEXT PRIMARY KEY,

@@ -1901,7 +1901,8 @@ def attach_switchboard(
     daemon: AlwaysOnDaemon, board: SwitchboardHandle, consumer_id: str, groups: GroupEntrances | None = None,
 ) -> SwitchboardInboundBridge:
     # Subscribing again replaces the previous handler, so a config reload re-points delivery at the new daemon.
-    bridge = SwitchboardInboundBridge(daemon.handler, groups=groups or GroupEntrances())
+    bridge = SwitchboardInboundBridge(daemon.handler, groups=groups or GroupEntrances(),
+                                      pr_wait=SQLiteDeliveryStore(daemon.db).pr_wait, queue=daemon.handler.queue)
     switchboard_bus(board).subscribe(consumer_id, bridge.handle_canonical_event)
     daemon.switchboard_bridge = bridge
     return bridge

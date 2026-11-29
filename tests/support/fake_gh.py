@@ -97,7 +97,7 @@ def run(command, *, env, cwd):
         return result(json.dumps(checks) + "\n", code=8 if any(c["bucket"] == "pending" for c in checks) else 0)
     if cmd == "view":
         head = state.get("view_head_override") or pr.get("merged_head") or branch_head(pr["head"])
-        view = {"state": pr["state"], "url": pr["url"], "headRefOid": head,
+        view = {"reviewDecision": state.get("review_decision", ""), "state": pr["state"], "url": pr["url"], "headRefOid": head,
                 "mergeCommit": {"oid": pr["merge_sha"]} if pr.get("merge_sha") else None}
         if "mergeStateStatus" in opt(argv, "--json", ""):
             dirty = conflicting(pr)
