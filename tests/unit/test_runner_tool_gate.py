@@ -33,6 +33,7 @@ from tests.support.runner_tool_gate import (
     allow,
     answer,
     bridge_to,
+    observe_offline_attempt,
     event,
     execute,
     plan,
@@ -169,12 +170,13 @@ def test_router_skips_a_node_that_cannot_hold_the_executors_calls(tmp_path: Path
     asyncio.run(with_relay(node, tmp_path, use))
 
 
-def test_bridge_waiting_for_a_node_stops_on_interrupt(tmp_path: Path) -> None:
+def test_bridge_waiting_for_a_node_stops_on_interrupt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     async def scenario() -> None:
         affinity = WorkspaceAffinityStore(tmp_path / "affinity.db")
         hub, caps = RunnerRelayHub(shared_token="t0k", affinity=affinity), Caps(Policy())
+        offline = observe_offline_attempt(hub, monkeypatch)
         run = asyncio.create_task(bridge_to(hub, node_wait_seconds=60.0).execute([event("hi")], session(), caps))  # type: ignore[arg-type]
-        await asyncio.sleep(0.2)
+        await asyncio.wait_for(offline.wait(), 5)
         caps.interrupted = True
         with pytest.raises(RunCancelled):
             await asyncio.wait_for(run, 5.0)
