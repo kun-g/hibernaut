@@ -3,12 +3,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from http import HTTPStatus
 from typing import Any
 
 from agent_runtime.adapters.ledger_bridge import RunLedger
 from agent_runtime.adapters.memory_fs.hub import GovernedMemoryHub
+from agent_runtime.adapters.memory_fs.tidy import MemoryTidy
 from agent_runtime.adapters.memory_fs.tool_args import (
     flag,
     optional,
@@ -144,24 +145,29 @@ def _signature(summary: str | None) -> str:
 
 
 class MemoryGarbageCollector:
-    def __init__(self, hub: GovernedMemoryHub, sessions: SessionStorePort | None) -> None:
+    def __init__(self, hub: GovernedMemoryHub, sessions: SessionStorePort | None, tidy: MemoryTidy | None = None) -> None:
         self._hub = hub
         self._sessions = sessions
+        self._tidy = tidy
 
-    def collect_once(self) -> list[GCReport]:
+    def collect_once(self, *, stopping: Callable[[], bool] = lambda: False) -> list[GCReport]:
         reports: list[GCReport] = []
         finished = self._finished_work()
         for key in self._hub.project_keys():
+            if stopping():
+                break
             try:
                 reports.append(self._hub.run_mechanical_gc(key, closed_work_keys=finished.get(key, set())))
+                if self._tidy is not None:
+                    self._tidy.run(self._hub, key)
             except Exception:  # noqa: BLE001
-                _log.exception("Memory GC failed for project %s", key)
+                _log.exception("Memory maintenance failed for project %s", key)
         return reports
 
     async def run_forever(self, *, interval_seconds: float, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
             try:
-                await asyncio.to_thread(self.collect_once)
+                await asyncio.to_thread(self.collect_once, stopping=stop_event.is_set)
             except Exception:  # noqa: BLE001
                 _log.exception("Memory GC round failed")
             try:

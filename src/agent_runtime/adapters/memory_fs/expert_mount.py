@@ -9,12 +9,12 @@ from agent_runtime.adapters.memory_fs.tool_args import optional, required
 from collaboration.models import MemoryMountPlan, MemoryMountSlice, MemoryWriteMode, RoleMemoryProposal
 from collaboration.role_memory import RoleSkillMemoryStore
 from memory_hub import BaselineBlock, BaselineBundle, MemoryDoc
+from memory_hub.fs_store import clip_entries
 from memory_hub.models import estimate_tokens, sha256_text
 from memory_hub.partition import ParsedUri
 
 ROLE_SCHEME = "role://"
 _SKILLS_FILE = "skills.md"
-_TRUNCATED = "\n[TRUNCATED: mount budget]"
 _MODES: dict[MemoryWriteMode, str] = {
     "rw": "read and write", "propose": "read; changes are proposed and wait for a person", "ro": "read only",
 }
@@ -118,23 +118,24 @@ class ExpertMount:
             nonlocal left
             if not block.uri.startswith(project.uri):
                 return block
-            text, cut = _clipped(block.content, left)
+            text, omitted = clip_entries(block.content, block.content[:left])
             left -= len(text)
-            return _block(block, text, block.truncated or cut)
+            return _block(block, text, omitted)
 
         stable = [within_budget(b) for b in bundle.stable_prefix]
         volatile = [within_budget(b) for b in bundle.volatile_tail]
-        skills, cut = _clipped(self.roles.read_role_doc(self.plan.role_id, _SKILLS_FILE)[0], role.budget_chars)
+        raw = self.roles.read_role_doc(self.plan.role_id, _SKILLS_FILE)[0]
+        skills, omitted = clip_entries(raw, raw[:role.budget_chars])
         blank = BaselineBlock(uri="", tier="stable", content="", sha256="", est_tokens=0)
         stable += [
-            _block(replace(blank, uri=f"{role.uri}{_SKILLS_FILE}"), skills, cut),
-            _block(replace(blank, uri="mount://plan/mounts.md"), self._manifest(), False),
+            _block(replace(blank, uri=f"{role.uri}{_SKILLS_FILE}"), skills, omitted),
+            _block(replace(blank, uri="mount://plan/mounts.md"), self._manifest(), 0),
         ]
         return replace(
             bundle, stable_prefix=tuple(stable), volatile_tail=tuple(volatile),
             total_est_tokens=sum(b.est_tokens for b in (*stable, *volatile)),
             truncated_blocks=tuple(b.uri for b in (*stable, *volatile) if b.truncated),
-            stable_prefix_sha256=sha256_text("\n---\n".join(b.sha256 for b in stable)),
+            stable_prefix_sha256=sha256_text("\n---\n".join(sha256_text(b.prompt_content()) for b in stable)),
         )
 
     def _manifest(self) -> str:
@@ -143,13 +144,8 @@ class ExpertMount:
         return "\n".join(lines)
 
 
-def _clipped(text: str, budget: int) -> tuple[str, bool]:
-    if len(text) <= budget:
-        return text, False
-    return (text[: max(0, budget - len(_TRUNCATED))].rstrip() + _TRUNCATED)[: max(0, budget)], True
-
-
-def _block(block: BaselineBlock, text: str, truncated: bool) -> BaselineBlock:
+def _block(block: BaselineBlock, text: str, omitted: int) -> BaselineBlock:
     return replace(
-        block, content=text, sha256=sha256_text(text), est_tokens=estimate_tokens(text), truncated=truncated
+        block, content=text, sha256=sha256_text(text), est_tokens=estimate_tokens(text),
+        truncated=block.truncated or bool(omitted), omitted_entries=block.omitted_entries + omitted,
     )

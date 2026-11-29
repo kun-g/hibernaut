@@ -89,6 +89,7 @@ from agent_runtime.adapters.memory_bridge import (
     ScopedMemoryHTTPServer,
 )
 from agent_runtime.adapters.memory_fs import ExpertMount, GovernedMemoryHub, WorkspacePartitionRegistry, check_inbox_id
+from agent_runtime.adapters.memory_fs.tidy import MemoryTidy
 from agent_runtime.adapters.permissions import AutoModePermissionAdapter, CredentialProxyClient, read_private_token
 from agent_runtime.adapters.runner_pilot import ClosedRouteExecutor, ProtocolCheckExecutor, RunnerPilotRelay
 from agent_runtime.adapters.storage_sqlite.terminals import SQLiteTerminalBindingStore
@@ -790,6 +791,7 @@ def build_daemon(
     limiter: ConcurrencyLimiter | None = None,
     memory_hub: GovernedMemoryHub | None = None,
     memory_gc_interval_seconds: float = DEFAULT_GC_INTERVAL_SECONDS,
+    memory_tidy: MemoryTidy | None = None,
     expert_mounts: Callable[[str], ExpertMount | None] = lambda inbox_id: None,
 ) -> AlwaysOnDaemon:
     db = database if database is not None else SQLiteDatabase(db_path)
@@ -1008,7 +1010,7 @@ def build_daemon(
         open_runs=open_runs,
         ledger=ledger,
         memory_hub=memory_hub,
-        memory_gc=MemoryGarbageCollector(memory_hub, sessions) if memory_gc_interval_seconds > 0 else None,
+        memory_gc=MemoryGarbageCollector(memory_hub, sessions, memory_tidy) if memory_gc_interval_seconds > 0 else None,
         memory_gc_interval_seconds=memory_gc_interval_seconds,
     )
 
@@ -1194,6 +1196,10 @@ def build_daemon_from_config(
         database=database,
         memory_hub=memory_hub,
         memory_gc_interval_seconds=config.memory_hub.gc_interval_seconds,
+        memory_tidy=MemoryTidy(
+            CredentialProxyClient(config.credential_proxy.url, headers={"anthropic-version": "2023-06-01"}),
+            config.credential_proxy.anthropic_service, config.memory_hub.tidy_model,
+        ) if config.memory_hub.tidy_model and not demo else None,
         expert_mounts=_expert_mount,
         limits=limits,
         project_for=_project_name,

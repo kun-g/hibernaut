@@ -5,10 +5,10 @@ import re
 from datetime import datetime, timedelta, UTC
 from collections.abc import Callable
 
-from memory_hub.fs_store import MarkdownFileStore, atomic_write_text
+from memory_hub.fs_store import MarkdownFileStore, atomic_write_text, index_additions
 from memory_hub.governance import WriteGovernanceGate
 from memory_hub.index_fts5 import DualFTSIndex
-from memory_hub.models import GCReport, MemoryHubConfig, WriteProposal, WriteResult, estimate_tokens, utc_now_iso
+from memory_hub.models import GCReport, MemoryHubConfig, WriteProposal, WriteResult, utc_now_iso
 from memory_hub.partition import sanitize_segment
 
 _INDEX_PATH_RE = re.compile(r"`([^`]+\.md)`")
@@ -71,7 +71,6 @@ class CompactionAndDreaming:
         index_path = proj_dir / "index.md"
         raw_index = index_path.read_text(encoding="utf-8") if index_path.is_file() else ""
         kept_lines: list[str] = []
-        referenced: set[str] = set()
         pruned = 0
         for line in raw_index.splitlines():
             m = _INDEX_PATH_RE.search(line)
@@ -80,29 +79,12 @@ class CompactionAndDreaming:
                 if not (proj_dir / rel).is_file():
                     pruned += 1
                     continue
-                referenced.add(rel)
             kept_lines.append(line)
 
-        added = 0
         budget_index = self._config.budget_for(pk).project_index
-        for nfile in sorted((proj_dir / "notes").rglob("*.md")):
-            rel = nfile.relative_to(proj_dir).as_posix()
-            if "/reported_archive/" in f"/{rel}" or "/progress_archive/" in f"/{rel}":
-                continue
-            if rel in referenced:
-                continue
-            first_line = ""
-            for ln in nfile.read_text(encoding="utf-8", errors="replace").splitlines():
-                stripped = ln.strip().lstrip("#").strip()
-                if stripped and stripped != "---":
-                    first_line = stripped[:100]
-                    break
-            candidate_line = f"- `{rel}` | {first_line or 'note'}"
-            trial = "\n".join([*kept_lines, candidate_line]).strip() + "\n"
-            if estimate_tokens(trial) <= budget_index:
-                kept_lines.append(candidate_line)
-                referenced.add(rel)
-                added += 1
+        additions, _ = index_additions(proj_dir, "\n".join(kept_lines) + "\n", budget_index)
+        kept_lines.extend(additions)
+        added = len(additions)
 
         if pruned > 0 or added > 0:
             atomic_write_text(index_path, ("\n".join(kept_lines).strip() + "\n") if kept_lines else "")

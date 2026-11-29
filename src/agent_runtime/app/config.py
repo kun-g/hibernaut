@@ -518,6 +518,7 @@ class MemoryHubLinkConfig:
     auto_git_commit: bool = False
     # Mechanical GC of every project's memory; 0 turns it off.
     gc_interval_seconds: float = DEFAULT_GC_INTERVAL_SECONDS
+    tidy_model: str = ""
     http: MemoryHTTPConfig = field(default_factory=MemoryHTTPConfig)
 
     def hub_config(self, memory_root: str | Path) -> MemoryHubConfig:
@@ -1091,7 +1092,7 @@ _BUDGET_KEYS = frozenset(f.name for f in dataclasses.fields(BaselineBudgetConfig
 _MOUNT_KEYS = frozenset(f.name for f in dataclasses.fields(KnowledgeMountConfig)) - {"name"}
 _MEMORY_HUB_KEYS = frozenset({
     "budget", "projects", "mounts", "inbox_projects", "index_dir", "max_note_bytes", "proposal_ttl_days",
-    "progress_archive_days", "auto_git_commit", "gc_interval_seconds", "http",
+    "progress_archive_days", "auto_git_commit", "gc_interval_seconds", "tidy_model", "http",
 })
 _MEMORY_ROLES: tuple[AccessRole, ...] = ("readonly", "propose", "admin")
 
@@ -1236,6 +1237,7 @@ def parse_memory_hub(raw: Any, *, base_dir: Path | None = None) -> MemoryHubLink
         progress_archive_days=section.count("progress_archive_days", defaults.progress_archive_days),
         auto_git_commit=section.flag("auto_git_commit", defaults.auto_git_commit),
         gc_interval_seconds=float(interval),
+        tidy_model=section.string("tidy_model").strip(),
         http=_memory_http(section.table("http", frozenset({"enabled", "listen_host", "listen_port", "tokens"}))),
     )
 
@@ -1747,6 +1749,9 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
         default_inbox_id=gd.string("default_inbox_id", "default").strip() or "default",
     )
 
+    memory_hub = parse_memory_hub(raw.get("memory_hub"), base_dir=base_dir)
+    if memory_hub.tidy_model and memory_hub.gc_interval_seconds and not credential_proxy.url:
+        raise ValueError("memory_hub.tidy_model needs credential_proxy.url")
     config = HibernautConfig(
         timers=_parse_timers(raw.get("timers", []), runtime, projects),
         feishu_groups=_parse_feishu_groups(raw.get("feishu_groups", []), runtime, projects, agents),
@@ -1763,7 +1768,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
         switchboard=parse_switchboard_link(raw.get("switchboard"), base_dir=base_dir),
         peer=parse_peer(raw.get("peer"), base_dir=base_dir),
         runner=parse_runner_link(raw.get("runner"), agents=agents, templates=executors, base_dir=base_dir),
-        memory_hub=parse_memory_hub(raw.get("memory_hub"), base_dir=base_dir),
+        memory_hub=memory_hub,
         collaboration=collaboration,
         runner_pilot=parse_runner_pilot(raw.get("runner_pilot"), base_dir=base_dir),
         onboarding=parse_onboarding(raw.get("onboarding")),

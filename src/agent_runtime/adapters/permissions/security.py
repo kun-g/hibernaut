@@ -161,10 +161,12 @@ class ProxyBytesResponse:
 class CredentialProxyClient:
     # Agent runtime holds zero real secrets; external proxy injects credentials per service_name.
     # `token` only authenticates this process to the local proxy; it grants nothing upstream by itself.
-    def __init__(self, proxy_base_url: str, timeout_seconds: float = 15.0, *, token: str | None = None) -> None:
+    def __init__(self, proxy_base_url: str, timeout_seconds: float = 15.0, *, token: str | None = None,
+                 headers: dict[str, str] | None = None) -> None:
         self._proxy_base_url = proxy_base_url.rstrip("/")
         self._timeout_seconds = timeout_seconds
         self._token = token
+        self._headers = dict(headers or {})
 
     def call_service(
         self,
@@ -187,7 +189,7 @@ class CredentialProxyClient:
     ) -> ProxyBytesResponse:
         url = f"{proxy_service_url(self._proxy_base_url, service_name)}/{path.lstrip('/')}"
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", **self._headers}
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
         req = urllib.request.Request(url=url, data=data, method=method.upper(), headers=headers)

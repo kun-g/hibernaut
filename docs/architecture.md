@@ -421,7 +421,7 @@
 
 ## 14. Memory Hub：分层预算的项目记忆（`src/memory_hub/`）
 
-`src/memory_hub/` 是只依赖标准库的独立包。`.importlinter` 的 `memory-hub-zero-business-deps` 禁止它导入 `agent_runtime`、`switchboard`、`taskboard`、`runner`、`ledger`；`business-packages-no-memory-hub` 禁止 `switchboard`、`runner`、`taskboard` 导入它；`tests/unit/test_memory_hub.py`、`tests/integration/test_memory_hub.py` 另用 AST 检查。数据契约是 `schemas/v1/memory_{baseline,proposal,search,postmortem}.schema.json`（Draft 2020-12）。包按 v1.0 交付件合入，之后只改过 `index_fts5.py` 的索引同步（见下文「检索索引」），Hibernaut 侧的约束都写在接线层。
+`src/memory_hub/` 是只依赖标准库的独立包。`.importlinter` 的 `memory-hub-zero-business-deps` 禁止它导入 `agent_runtime`、`switchboard`、`taskboard`、`runner`、`ledger`；`business-packages-no-memory-hub` 禁止 `switchboard`、`runner`、`taskboard` 导入它；`tests/unit/test_memory_hub.py`、`tests/integration/test_memory_hub.py` 另用 AST 检查。数据契约是 `schemas/v1/memory_{baseline,proposal,search,postmortem}.schema.json`（Draft 2020-12）。项目归属、单写者锁和定时整理由 Hibernaut 接线层负责。
 
 - **分区**：`inbox_id` 先归到 `project_key`：`[memory_hub.inbox_projects]` 的显式映射 → 不属于项目的 Inbox（`sys:*`，以及 `[[runtime.inbox_bindings]]` 绑定了 `workdir` 的，不论叫什么）取整个 `inbox_id` 规范化，各有各的记忆 → `proj:<key>` 或 `proj:<key>:<子队列>` → `<key>:<任务>`（`user:` 除外）→ 整个 `inbox_id` 规范化。同一 `project_key` 的 Inbox 共用 `<memory_root>/projects/<project_key>/`。非项目绑定随配置热加载生效，加载失败则保持原样。目录在建 Worker 时就建好，建不出来的 Inbox 按 `InboxRefused` 处理（§4）。
 - **旧目录迁移**（`memory_fs/legacy.py`）：以前每个 `inbox_id` 一个目录。首次访问某 Inbox 的记忆时，把旧目录的文件复制进项目目录，旧目录不动、留标记 `.memory_hub_adopted`，只做一次；Memory Hub 正在使用的目录属于别的分区，不会被当作旧目录。主 Inbox（`proj__<key>`）先复制；同名而内容不同的文件放 `notes/legacy/<旧目录>/`，不覆盖。
@@ -459,6 +459,9 @@
 - **复盘**：`memory_record_postmortem` 只收 `run_id`、根因和规则；项目、错误类别、复现次数都从执行账本取。复现指同项目、同错误类别、错误摘要去掉数字与哈希后相同的其他失败 Run；没有摘要的不计。成功的 Run 与不存在的 Run 被拒绝。
 - **机械 GC**（`MemoryGarbageCollector`）：启动时一轮，之后每 `gc_interval_seconds`（默认 86400，0 关闭）一轮，逐项目滚动 `reported.md`、归档已结束会话的旧 `progress/*`、校准 `index.md`、让过期提案失效。只归档会话已关闭且没有其他会话在用的 `progress` 文件，对不上会话的一律保留。
 - **HTTP / MCP 服务**（可选，`[memory_hub.http]`）：`ScopedMemoryHTTPServer` 默认只听回环地址，明文 HTTP，跨主机要在前面加 TLS。每个 token 有角色 `readonly` / `propose` / `admin` 与项目范围，取自环境变量并在启动时删除，agent 子进程拿不到。提案列表按 token 的项目过滤，提案作者取 token 的 subject。`admin` 可批准任意项目的提案，所以不许限定项目。
+- **预算省略**。基线及专家挂载按完整条目裁剪。一条从非缩进的非空行开始，随后的缩进行属于同一条。预算计记忆正文，省略条数和工具指引在渲染提示词时附加，总预算耗尽仍能看到。项目用 `memory_search` 按关键词检索，全局规则和角色技能用 `memory_read` 读指定 URI。目录另计受索引预算限制未能收录的活跃笔记，`reported.md` 另计已归档报告并提示 `include_archived=true`。
+- **定期整理**。正式 daemon 配置 `[memory_hub] tidy_model` 后，沿用机械 GC 的周期，每项目每轮最多取四段尚未处理的正文，每段 2048 字符。来源为项目的 `reported.md` 与 `notes/`（含归档），跳过整理生成的目录。只通过 `[credential_proxy]` 的 `anthropic_service` 发一个无工具 Messages 请求，输出上限 512 token。模型返回 `NO_CHANGE` 时只记处理进度。返回有效摘要则以来源快照生成提案号，在现有队列里等人批准，批准后追加到 `notes/memory-tidy/` 下的独立笔记。
+  模型调用在文件锁外。返回后重新取样并检查处理进度，输入变动就留待下一轮。每批入队或认定无需整理后，原子写 `<memory_root>/.tidy/<project>.json` 记录已处理片段的摘要值。重启、驳回或过期后，同一批材料仍有记录。摘要超过笔记大小上限时记录原因，保留原文。代理或协议失败留待下一轮重试。源笔记和既有规则保留。
 - **审计**：hub 的审计事件写入执行账本 `audit_events`，`scope` 为 `project_key`。
 - **测试**：`tests/unit/test_memory_hub.py`、`tests/integration/test_memory_hub.py`（包自身）；`tests/unit/test_memory_hub_wiring.py`（依赖契约、配置、分区与迁移、越权、并发写、索引同步与检索的互斥、分段、工具与审批、复盘、GC、HTTP、热加载）；`tests/unit/test_sde_memory.py`、`tests/integration/test_sde_memory.py`（SDE 的记忆工具，调用都经真实 MCP 子进程）；`tests/unit/test_attempt_notes.py`、`tests/unit/attempt_record/`、`tests/integration/test_attempt_notes.py`（任务记录）。
 

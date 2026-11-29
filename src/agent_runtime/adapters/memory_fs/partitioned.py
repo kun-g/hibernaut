@@ -86,7 +86,7 @@ class PartitionedMemoryAdapter:
         if self._mount is None:
             return baseline
         bundle = self.load_baseline_bundle()
-        extended = {b.uri.rsplit("/", 1)[-1]: b.content for b in bundle.stable_prefix if b.uri.startswith(("role:", "mount:"))}
+        extended = {b.uri.rsplit("/", 1)[-1]: b.prompt_content() for b in bundle.stable_prefix if b.uri.startswith(("role:", "mount:"))}
         return {**bundle.to_legacy_dict(), **extended}
 
     def load_baseline_bundle(self) -> BaselineBundle:
