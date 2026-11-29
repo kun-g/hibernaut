@@ -179,7 +179,7 @@ def test_the_node_gives_up_a_silent_connection_and_dials_again(tmp_path: Path, s
                 await server_handshake(reader, writer, expected_path="/ws/runner")
                 await recv_json(reader, writer, expect_masked=True, send_masked=False)
                 await send_json(
-                    writer, {"type": "welcome", "runner_id": "r", "conn_epoch": dials, "heartbeat_sec": 0.05}, mask=False
+                    writer, {"type": "welcome", "runner_id": "r", "conn_epoch": dials, "heartbeat_sec": 0.02}, mask=False
                 )
             await reader.read()
             writer.close()
@@ -188,10 +188,14 @@ def test_the_node_gives_up_a_silent_connection_and_dials_again(tmp_path: Path, s
         port = server.sockets[0].getsockname()[1]
         agent = RunnerRelayAgent(
             daemon=daemon, hub_url=f"ws://127.0.0.1:{port}/ws/runner", token="t" * 32, reconnect_delays=(0.05,),
-            handshake_timeout_seconds=0.3, min_silence_seconds=0.3,
+            handshake_timeout_seconds=0.06 if stage == "handshake" else 5.0, min_silence_seconds=0.06,
         )
         await agent.start()
         try:
+            if stage == "after welcome":
+                # The first connection must enter the silence wait before a redial can satisfy this case.
+                await agent.wait_connected()
+                assert agent.conn_epoch == 1
             await asyncio.wait_for(again.wait(), timeout=10)
         finally:
             await agent.stop()
