@@ -197,7 +197,7 @@ class TestCLITerminalScript(unittest.IsolatedAsyncioTestCase):
         return pids
 
     async def test_the_wrapper_stops_the_cli_at_its_own_deadline(self):
-        proc = self.start(timeout_seconds=0.5)
+        proc = self.start(timeout_seconds=0.2)
         pids = await self.pids_of_cli()
         self.assertTrue(await until(lambda: proc.poll() is not None))
         self.assertEqual(proc.returncode, 1)

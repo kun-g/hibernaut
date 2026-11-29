@@ -261,7 +261,10 @@ class SQLiteDatabase:
         bindings_existed = self._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'terminal_bindings'"
         ).fetchone() is not None
-        self._conn.executescript(SCHEMA_SQL)
+        # executescript commits a pending transaction before running the script. Begin inside it
+        # so the connection context commits or rolls back all the CREATEs together.
+        with self._conn:
+            self._conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA_SQL)
         with self.transaction() as conn:
             self._ensure_migrations(conn)
             if not bindings_existed:

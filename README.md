@@ -48,6 +48,8 @@ Hibernaut 是常驻型 Agent（Always-on Agent）的运行时：平时休眠、�
 
 一轮 Run：事件写入 Event Inbox 并立即 ACK → 找到或新建会话、选定 Agent → 执行，每次工具调用先过权限门禁 → 写回状态与结果，释放租约后休眠。术语定义见 [`docs/glossary.md`](docs/glossary.md)。
 
+运行时初始化 SQLite 数据库时会一次提交基础表和索引。若这一步失败，本次新增的表和索引会一起回滚。
+
 ## 快速开始
 
 ```bash
