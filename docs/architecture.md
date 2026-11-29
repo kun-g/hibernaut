@@ -26,6 +26,8 @@
 | **L2 生命周期编排层** | `engine/` | `EventHandler`、`AgentWorker`（支持 `executors: Mapping[str, ExecutorPort]` 查表路由）、`TimerScheduler`、`OutboxDispatcher`、转投规则 `forwarding.py` | 仅依赖 L0 + L1，严禁 `import adapters/` 或 `app/` |
 | **L3 基础设施与组装层** | `adapters/` + `app/` | SQLite 存储（含 `workspaces` 表与旧库兼容迁移）、按项目分区的 Memory（委托 Memory Hub，§14）、Auto Mode + Credential Proxy、外置 Drive 队列凭据代理（独立进程）、SDE 交付步骤 `PRDelivery`、白盒执行器、`LocalCLIExecutor` + `OrcaWorktreeManager`、Switchboard 入站桥、Drive 轮询、`MCPServerAdapter`、Switchboard 出站桥、`config.py`、`bootstrap.py`、`main.py` | 实现 L1 端口或驱动 L2 `EventHandler`，仅在 `app/` 组装注入 |
 
+`SQLiteDatabase` 在一个 `BEGIN IMMEDIATE` 事务内创建基础表和索引，减少新库逐条提交带来的 WAL 同步。基础结构提交后，旧库迁移在后续事务内执行。
+
 ### L1 核心端口与 RunCapabilities
 
 | 端口 / 契约 | 职责 |
