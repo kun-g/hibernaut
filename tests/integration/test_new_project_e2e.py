@@ -60,6 +60,9 @@ allowed_owners = ["acme", "LambdaTheory"]
 
 [ops_tools]
 dokploy_script = "{root}/bin/dokploy-api.sh"
+# As on Linux, where there is no keychain; the fake script answers whatever address it is given.
+dokploy_proxy_url = "http://127.0.0.1:9200"
+dokploy_proxy_token_file = "{root}/dokploy-proxy.token"
 
 [gdrive]
 proxy_url = "{proxy}"
@@ -162,6 +165,7 @@ class NewProjectTests(ServedCase):
         super().setUp()
         (self.root / "bin" / "fake.py").write_text(COMMANDS)
         dokploy_script(self.root / "bin" / "dokploy-api.sh", self.state)
+        (self.root / "dokploy-proxy.token").write_text("client-token\n")
         environments(self.state, {"app-stg": "staging", "app-prod": "production"})
         self.drive = MemoryDrive()
         self.drive.folder(SOURCES, "版本", parent="my-drive")
