@@ -11,6 +11,7 @@ import tomllib
 import warnings
 from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
@@ -56,7 +57,9 @@ from agent_runtime.app.projects import (
     validate_workdir_bindings,
 )
 from agent_runtime.app.reload import ReloadStatus
-from agent_runtime.core.models import LOOK_AROUND, ConfiguredTimer, InboxRoute, NewEventPolicy, resolve_agent_id
+from agent_runtime.core.models import (
+    LOOK_AROUND, ConfiguredTimer, InboxRoute, NewEventPolicy, resolve_agent_id, to_utc_iso,
+)
 from collaboration import ExpertPoolRegistry, ExpertProfile, MemoryMountPlan, default_expert_profiles
 from memory_hub import BaselineBudgetConfig, KnowledgeMountConfig, MemoryHubConfig
 from memory_hub.models import AccessRole
@@ -622,7 +625,8 @@ def _parse_timers(raw: object, runtime: RuntimeConfig, projects: Mapping[str, Pr
     router = ProjectRouter(projects.values())
     for i, entry in enumerate(cast(list[object], raw)):
         where = f"timers[{i}]"
-        item = _Table(entry, where, frozenset({"name", "inbox_id", "interval_seconds", "enabled", "payload"})).raw
+        item = _Table(entry, where, frozenset({"name", "inbox_id", "interval_seconds", "enabled", "payload",
+                                               "start_at"})).raw
         name = item.get("name")
         if not isinstance(name, str) or not name.strip() or name != name.strip() or name in result:
             raise ValueError(f"{where}.name must be a unique, non-blank name without surrounding whitespace")
@@ -649,8 +653,26 @@ def _parse_timers(raw: object, runtime: RuntimeConfig, projects: Mapping[str, Pr
             json.dumps(payload, allow_nan=False)
         except (ValueError, TypeError) as exc:
             raise ValueError(f"{where}.payload must contain JSON values") from exc
-        result[name] = ConfiguredTimer(name, inbox, interval, cast(dict[str, Any], payload), enabled)
+        result[name] = ConfiguredTimer(name, inbox, interval, cast(dict[str, Any], payload), enabled,
+                                       _timer_start(item.get("start_at"), where))
     return tuple(result.values())
+
+
+def _timer_start(raw: object, where: str) -> str | None:
+    if raw is None:
+        return None
+    moment: datetime | None = None
+    if isinstance(raw, datetime):
+        moment = raw
+    elif isinstance(raw, str):
+        try:
+            moment = datetime.fromisoformat(raw)
+        except ValueError:
+            moment = None
+    # A wall-clock time without an offset would move with the host's timezone.
+    if moment is None or moment.utcoffset() is None:
+        raise ValueError(f"{where}.start_at must be a date and time with a UTC offset, e.g. 2026-12-07T09:40:00+08:00")
+    return to_utc_iso(moment)
 
 
 _FEISHU_GROUP_KEYS = frozenset({"chat_id", "inbox_id", "members", "approvers"})

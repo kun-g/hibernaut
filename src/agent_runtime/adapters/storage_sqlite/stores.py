@@ -5,7 +5,7 @@ import sqlite3
 import time
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timedelta, UTC
+from datetime import datetime, UTC
 from typing import Any, cast
 
 from agent_runtime.adapters.storage_sqlite.db import SQLiteDatabase
@@ -343,25 +343,28 @@ class SQLiteTimerAdapter:
     def __init__(self, db: SQLiteDatabase) -> None:
         self._db = db
 
-    def reconcile(self, declarations: Sequence[ConfiguredTimer]) -> None:
+    def reconcile(self, declarations: Sequence[ConfiguredTimer], *, now: datetime | None = None) -> None:
         desired = {timer.timer_id: timer for timer in declarations if timer.enabled}
-        now = datetime.now(UTC)
+        moment = now or datetime.now(UTC)
         with self._db.transaction() as conn:
-            existing = {row[0] for row in conn.execute(
-                "SELECT timer_id FROM timers WHERE timer_id GLOB ?", (CONFIG_TIMER_PREFIX + "*",),
+            existing = {str(row[0]): (row[1], str(row[2])) for row in conn.execute(
+                "SELECT timer_id, recurrence_seconds, due_at FROM timers WHERE timer_id GLOB ?",
+                (CONFIG_TIMER_PREFIX + "*",),
             )}
-            conn.executemany("DELETE FROM timers WHERE timer_id = ?", ((key,) for key in existing - desired.keys()))
+            conn.executemany("DELETE FROM timers WHERE timer_id = ?", ((key,) for key in existing.keys() - desired.keys()))
             for key, timer in desired.items():
+                due = to_utc_iso(timer.first_due(moment))
+                if key in existing:
+                    recurrence, persisted = existing[key]
+                    if recurrence == timer.interval_seconds and timer.keeps(datetime.fromisoformat(persisted)):
+                        due = persisted
                 conn.execute(
                     """INSERT INTO timers (timer_id, inbox_id, kind, due_at, payload_json, recurrence_seconds, status)
                        VALUES (?, ?, 'schedule', ?, ?, ?, 'pending')
                        ON CONFLICT(timer_id) DO UPDATE SET
                            inbox_id = excluded.inbox_id, payload_json = excluded.payload_json,
-                           recurrence_seconds = excluded.recurrence_seconds,
-                           due_at = CASE WHEN timers.recurrence_seconds = excluded.recurrence_seconds
-                                         THEN timers.due_at ELSE excluded.due_at END""",
-                    (key, timer.inbox_id, to_utc_iso(now + timedelta(seconds=timer.interval_seconds)),
-                     json.dumps(timer.payload, ensure_ascii=False), timer.interval_seconds),
+                           recurrence_seconds = excluded.recurrence_seconds, due_at = excluded.due_at""",
+                    (key, timer.inbox_id, due, json.dumps(timer.payload, ensure_ascii=False), timer.interval_seconds),
                 )
 
     def schedule(

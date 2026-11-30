@@ -221,6 +221,7 @@ inbox_id = "sys:disk-check"
 interval_seconds = 900
 enabled = false                 # 默认 true
 payload = { volume = "local" }  # 可选，传给脚本的事件数据在 payload.data
+# start_at = 2026-12-07T09:40:00+08:00   # 可选，须带时区：到点钉在 start_at + k × interval_seconds（如每周一 09:40）
 
 # 系统 Steward：接入项目、检查和补齐项目配置（工具 check_projects、onboard_project、complete_project）。改动写进本文件并热加载，
 # 原文件留备份；不改执行器、启动器、权限、交付检查和凭据，也不改自己和别的 sys:* 绑定。需求见 docs/requirements/system-steward.md。
