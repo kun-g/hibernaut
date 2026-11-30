@@ -97,8 +97,8 @@ class DeliveryConfig:
     merge_method: MergeMethod = "squash"
     git_command: str = "git"
     gh_command: str = "gh"
-    # Close the SDE's interactive terminal once the PR is verified and recorded (never for local-only delivery).
-    close_terminal: bool = False
+    # Release the resumable SDE terminal after verified PR delivery or a verified no-change result.
+    close_terminal: bool = True
     # Merge conflicts with the base and failing checks go back to the developer this many times per delivery.
     max_handbacks: int = 2
     # After a merge, delete the source branch on the remote and, when the worktree is reclaimed, locally.

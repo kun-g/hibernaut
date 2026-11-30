@@ -1020,7 +1020,7 @@ class SDEExecutor:
                 state.pr_comment = report.get("pr_comment", "")
                 unfinished, check = await asyncio.to_thread(self._unfinished, state)
                 if check is not None and not unfinished and not check.commits and not state.code_change:
-                    return self._no_code(session_id, native, state, check)
+                    return await self._no_code(session_id, native, state, check)
                 if unfinished:
                     if state.nudged:
                         state.stage, state.reason = "incomplete", unfinished
@@ -1209,7 +1209,7 @@ class SDEExecutor:
                     "show a delivered change"), check
         return "", check
 
-    def _no_code(self, session_id: str, native: str | None, state: _State, check: WorktreeCheck) -> Emit:
+    async def _no_code(self, session_id: str, native: str | None, state: _State, check: WorktreeCheck) -> Emit:
         self._ended[session_id] = AttemptResult(NO_CHANGE, summary=_tried(state, state.summary))
         lines = [
             f"[{self._profile.name}] finished without a code change ({self._settings()})",
@@ -1219,6 +1219,8 @@ class SDEExecutor:
             f"Test evidence:\n{state.test_evidence or '(none)'}",
             *_review_followups(state),
         ]
+        if exit_note := await self._exit_dev_terminal(session_id, native, state, record=None):
+            lines.append(exit_note)
         if state.followups:
             lines.append("Unprocessed follow-ups:\n" + "\n\n".join(state.followups))
         return Emit(messages=("\n".join(lines),), session_id=session_id, executor_session_id=native,
@@ -1452,16 +1454,20 @@ class SDEExecutor:
         return f"Review terminals: {result}"
 
     async def _exit_dev_terminal(
-        self, session_id: str, native: str | None, state: _State, record: DeliveryRecord
+        self, session_id: str, native: str | None, state: _State, record: DeliveryRecord | None
     ) -> str:
-        # The terminal closes only on target evidence and only once SHA, PR URL and the resumable session are stored;
-        # a human question or a live reviewer keeps it. Closing it never reclaims the worktree.
+        # A verified no-change result has no PR evidence to check or persist.
         delivery, terminal = self._delivery, self._terminal
-        if delivery is None or not isinstance(terminal, OrcaVisibleRunner) or not state.terminal:
+        if not isinstance(terminal, OrcaVisibleRunner) or not state.terminal:
             return ""
-        if not delivery.config.close_terminal:
+        if delivery is not None and not delivery.config.close_terminal:
             return f"Terminal: kept {state.terminal} (close_terminal is off)"
-        holds = delivery.unverified(record)
+        holds: list[str] = []
+        if record is not None:
+            assert delivery is not None
+            holds = delivery.unverified(record)
+        if state.followups:
+            holds.append("unprocessed follow-ups")
         if not native:
             holds.append("no resumable Claude Code session ID")
         if self._live_peers is not None:
@@ -1469,8 +1475,9 @@ class SDEExecutor:
         if holds:
             return f"Terminal: kept {state.terminal} ({'; '.join(holds)})"
         assert native is not None
-        await asyncio.to_thread(delivery.record_session, self._work_key(state), session_id=session_id,
-                                native_session_id=native, terminal=state.terminal)
+        if delivery is not None and record is not None:
+            await asyncio.to_thread(delivery.record_session, self._work_key(state), session_id=session_id,
+                                    native_session_id=native, terminal=state.terminal)
         result = await terminal.release(session_id, Path(state.workdir))
         return f"Terminal: {result}; resume with Claude Code session {native}"
 

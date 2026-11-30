@@ -206,10 +206,12 @@ class TestCodeDeliveryVerification(SDECase):
         self.assertIn("Delivery: pr_open", outcome.messages[0])
 
     async def test_no_code_claimed_with_a_dirty_tree_is_incomplete(self):
-        self.set_plan(step({"calc.py": "x = 1\n"}, commit=None, code_change=False))
-        outcome = await self.executor(delivery=self.delivery()).execute([event(self.payload())], None, self.caps)
+        terminal = FakeTerminal([step({"calc.py": "x = 1\n"}, commit=None, code_change=False)], lambda: None)
+        outcome = await self.executor(delivery=self.delivery(), terminal=terminal).execute(
+            [event(self.payload())], None, self.caps)
         assert isinstance(outcome, Suspend), outcome
         self.assertIn("[sde] incomplete: uncommitted changes", outcome.prompt)
+        self.assertEqual(terminal.released, [])
 
 
 class TestTerminalExit(SDECase):
@@ -223,7 +225,7 @@ class TestTerminalExit(SDECase):
         return outcome, terminal
 
     async def test_verified_pr_persists_sha_pr_and_session_before_the_terminal_closes(self):
-        outcome, terminal = await self.run_task([step({"calc.py": "x = 1\n"})], self.delivery(close_terminal=True))
+        outcome, terminal = await self.run_task([step({"calc.py": "x = 1\n"})], self.delivery())
         assert isinstance(outcome, Emit), outcome
         [(session_id, at_close)] = terminal.released
         head = self.remote_head("hb/task-1")
@@ -249,8 +251,8 @@ class TestTerminalExit(SDECase):
             outcome = await executor._finish("session", "native-1", state, self.caps, review="off")
         return outcome, terminal
 
-    async def test_terminal_stays_when_closing_is_not_configured(self):
-        outcome, terminal = await self.finish_open_pr()
+    async def test_terminal_stays_when_closing_is_explicitly_disabled(self):
+        outcome, terminal = await self.finish_open_pr(close=False)
         assert isinstance(outcome, Emit), outcome
         self.assertEqual(terminal.released, [])
         self.assertIn("Terminal: kept term-1 (close_terminal is off)", outcome.messages[0])
