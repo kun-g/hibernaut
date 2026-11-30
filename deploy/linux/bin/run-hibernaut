@@ -2,8 +2,8 @@
 # Starts hb under systemd (hibernaut.service), the Linux counterpart of the macOS run-supervisor.sh.
 # Secrets come from 0400 files, never a keychain: hb.env (Switchboard tokens) arrives through EnvironmentFile=, and the
 # local tokens hb itself checks are read here. scripts/run_updating.py keeps the checkout on origin/main.
-# The Switchboard tokens are required only when the config turns [switchboard] on (the cutover). A shadow config has it
-# off: every SWITCHBOARD_* variable is then dropped here, so neither hb nor anything it starts holds them.
+# The Switchboard tokens belong to the cutover only: a live config ([switchboard] on) needs both, and a shadow config
+# (off) refuses to start while hb.env still holds any, since the shadow tasks run as this same user and could read it.
 set -eu
 here=$(dirname "$(readlink -f "$0")")
 checkout=$(cd "$here/../../.." && pwd)
@@ -24,6 +24,8 @@ if [ "$switchboard" = on ]; then
   : "${SWITCHBOARD_MCP_TOKEN:?not set: [switchboard] is on; put it in $conf/hb.env (mode 0400)}"
   export SWITCHBOARD_RELAY_TOKEN SWITCHBOARD_MCP_TOKEN
 else
+  held=$(env | sed -n 's/^\(SWITCHBOARD_[A-Za-z0-9_]*\)=..*/\1/p' | tr '\n' ' ')
+  [ -z "$held" ] || { echo "run-hibernaut: [switchboard] is off (shadow) but $conf/hb.env sets $held; remove them, they come back at the cutover (deploy/linux/README.md)" >&2; exit 78; }
   for name in $(env | sed -n 's/^\(SWITCHBOARD_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$name"; done
 fi
 exec "$python" scripts/run_updating.py --config "$config"

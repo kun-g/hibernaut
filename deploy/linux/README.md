@@ -39,7 +39,7 @@ GitHub App 的令牌签发方是系统服务，用 [`install-github-app-broker.s
 | `gh` | 以 GitHub App 身份运行真正的 gh（`/usr/bin/gh`，2.50.0 以上），令牌来自签发方，见下节 |
 | `git-credential-hibernaut` | git 的凭据助手：访问 `https://github.com/<owner>/<repo>` 时，向签发方要 App 的安装令牌 |
 | `claude` | 读 `claude-proxy.env` 再启动 `~/.local/bin/claude`，让 Claude 只从 Lisa 出去；文件不在就拒绝启动，不会改走本机 IP |
-| `run-hibernaut` | systemd 的启动脚本：Switchboard 令牌来自 `hb.env`（0400，`EnvironmentFile=`），本机令牌读 `mcp-token`、`collaboration-hub.token`；不碰钥匙串 |
+| `run-hibernaut` | systemd 的启动脚本：Switchboard 令牌来自 `hb.env`（0400，`EnvironmentFile=`，切换时才写），本机令牌读 `mcp-token`、`collaboration-hub.token`；不碰钥匙串 |
 | `workspace-pull` | 干净且在 main 上时 `git merge --ff-only`；做不到就退出码 1 并说明原因 |
 
 ## GitHub 身份：只有 App
@@ -108,6 +108,7 @@ gh --version                               # 2.50.0 以上
 - 检出不在这个家目录里，或者属主不是这个用户。
 - `~/.config/hibernaut/` 里存放密钥的文件（`hb.env`、`mcp-token`、`collaboration-hub.token`、`lisa-shadowsocks.json`）属主不是这个用户，或者权限不是 0400 或 0600。
 - gh 低于 2.50.0。
+- `hb.env` 里写了 `SWITCHBOARD_*`，而检出里的 `hibernaut.toml` 不是 `--live` 生成的（还没有配置也算）。
 
 所有路径都从 passwd 取，不信 `HOME`。git 设置用 `git config --file <家目录>/.gitconfig` 写，不用 `--global`。
 
@@ -123,7 +124,7 @@ gh --version                               # 2.50.0 以上
 
 **默认生成影子配置**：`[switchboard]` 和 `[gdrive]` 设成 `enabled = false`，每个 `[[timers]]` 也都关掉。按表名认，表头写成 `[ switchboard ]`、`[[ timers ]]` 或带引号也一样；生成后再读一遍，还有哪一项开着（例如写成 `gdrive.enabled = true` 的点号键或内联表）就报错、不写文件。影子演练时 Mac 上的 hb 还在跑，Linux 上的 hb 因此不从生产队列（GitHub、飞书、Drive）接单，也不自己按定时器派活，只跑发到它自己 `/events` 的单。切换（第 4 阶段）时，先停掉 Mac 上的 hb，再加 `--live` 重新生成，这三类开关就和 Mac 上一样。
 
-影子配置里 Switchboard 关着，`bin/run-hibernaut` 启动前就把所有 `SWITCHBOARD_*` 变量删掉，hb 关着 Switchboard 启动时也会再删一次（`start_switchboard`），hb 和它起的 agent、交付检查都拿不到生产令牌；`hb.env` 里有没有令牌都能启动。`[switchboard]` 开着（`--live`）时，两枚令牌缺一枚就不启动。
+影子演练期间主机上不放生产 Switchboard 令牌：影子任务和 hb 是同一个用户，`hb.env` 里有什么它们都读得到。所以 `hb.env` 在第 2、3 阶段是空的。影子配置（Switchboard 关着）遇到 `hb.env` 里有 `SWITCHBOARD_*` 时，`make_config.py`、`install.sh` 和 `bin/run-hibernaut` 都报错停下，只报变量名。`run-hibernaut` 启动前还会删掉空的 `SWITCHBOARD_*`，hb 关着 Switchboard 启动时也会再删一次（`start_switchboard`）。`[switchboard]` 开着（`--live`）时，两枚令牌缺一枚就不启动。
 
 ```bash
 python3 deploy/linux/make_config.py ~/workspace/runtime/repos/hibernaut/hibernaut.toml /tmp/hibernaut.linux.toml \
@@ -178,8 +179,12 @@ python3 deploy/linux/make_config.py ~/workspace/runtime/repos/hibernaut/hibernau
    - `claude` → `/login`（在 Mac 浏览器里授权，把码粘回来）。
    - `magpie accounts add codex`（同样把跳转地址粘回来）。
    - grok、cursor-agent 各登录一次。
-7. Kun：新签 Switchboard 的 relay 和 MCP 令牌、Dokploy 令牌、Drive 服务账号 key，分别写进 `hb.env`（0400）、`DOKPLOY_ENV_FILE`、Drive 代理的安装参数。不要复制 Mac 上的。
-8. 用 `make_config.py` 生成影子配置，`--check` 通过后跑 `systemctl --user start hibernaut.service`，开始第 3 阶段的影子演练。切换时停掉 Mac 上的 hb，用 `--live` 重新生成配置。
+7. Kun：新签影子演练要用的凭据：Dokploy 令牌写进 `DOKPLOY_ENV_FILE`，Drive 服务账号 key 写进 Drive 代理的安装参数。不要复制 Mac 上的。这一步不签 Switchboard 令牌，`hb.env` 保持为空。
+8. 用 `make_config.py` 生成影子配置，`--check` 通过后跑 `systemctl --user start hibernaut.service`，开始第 3 阶段的影子演练。
+9. 第 4 阶段切换时：
+   - 停掉 Mac 上的 hb，用 `--live` 重新生成配置。
+   - Kun 这时才为这台主机新签 Switchboard 的 relay 和 MCP 令牌，写进 `hb.env`（0400）。
+   - 重启 `hibernaut.service`。
 
 ## 验收容器
 

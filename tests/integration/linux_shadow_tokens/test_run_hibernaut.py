@@ -1,5 +1,5 @@
-"""deploy/linux/bin/run-hibernaut: a shadow config ([switchboard] off) starts hb without the production Switchboard
-tokens, even when hb.env still holds them; a live config requires them."""
+"""deploy/linux/bin/run-hibernaut: a shadow config ([switchboard] off) refuses to start while hb.env holds production
+Switchboard tokens (the shadow tasks run as the same user and could read them); a live config requires them."""
 import json
 import os
 import subprocess
@@ -34,9 +34,18 @@ def run(tmp_path: Path, env: dict[str, str], switchboard: str) -> subprocess.Com
     return subprocess.run([str(SCRIPT)], env={**env, "HIBERNAUT_CONFIG": str(config)}, capture_output=True, text=True)
 
 
-def test_shadow_hb_gets_no_production_tokens(tmp_path, host) -> None:
+def test_shadow_hb_refuses_production_tokens(tmp_path, host) -> None:
     seen, env = host
     done = run(tmp_path, {**env, **PROD}, '[switchboard]\nenabled = false  # shadow\nmode = "relay"\n')
+    assert done.returncode == 78
+    assert "SWITCHBOARD_RELAY_TOKEN" in done.stderr and "SWITCHBOARD_MCP_TOKEN" in done.stderr
+    assert "prod-" not in done.stderr
+    assert not seen.exists()
+
+
+def test_shadow_hb_drops_the_empty_template_lines(tmp_path, host) -> None:
+    seen, env = host
+    done = run(tmp_path, {**env, "SWITCHBOARD_RELAY_TOKEN": "", "SWITCHBOARD_MCP_TOKEN": ""}, "")
     assert done.returncode == 0, done.stderr
     started = json.loads(seen.read_text())
     assert not [k for k in started if k.startswith("SWITCHBOARD_")]

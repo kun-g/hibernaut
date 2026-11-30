@@ -77,6 +77,17 @@ check_secrets() {
 }
 [ ! -e "$CONF" ] || check_secrets
 
+# The production Switchboard tokens arrive only at the cutover (第 4 阶段, with a --live config): until then hb.env holds
+# none, since the shadow tasks run as this same user. Names only are read here, never the values.
+if [ -r "$CONF/hb.env" ] && grep -Eq '^[[:space:]]*(export[[:space:]]+)?SWITCHBOARD_[A-Za-z0-9_]*[[:space:]]*=[[:space:]]*[^[:space:]#]' "$CONF/hb.env"; then
+  live="$(python3 -I -c 'import sys, tomllib
+try:
+    print(tomllib.load(open(sys.argv[1], "rb")).get("switchboard", {}).get("enabled") is True)
+except OSError:
+    print(False)' "$CHECKOUT/hibernaut.toml")"
+  [ "$live" = True ] || die "$CONF/hb.env sets SWITCHBOARD_* but $CHECKOUT/hibernaut.toml is not a live config; the tokens come only at the cutover (deploy/linux/README.md)"
+fi
+
 # The real gh behind deploy/linux/bin/gh, found as the shim finds it: environment, github-app.env, /usr/bin/gh.
 configured_gh="$( { sed -n 's/^HIBERNAUT_GITHUB_APP_GH=//p' "$CONF/github-app.env" 2>/dev/null || true; } | tail -n 1)"
 REAL_GH="${HIBERNAUT_GITHUB_APP_GH:-$configured_gh}"
@@ -151,7 +162,8 @@ fi
 cat <<NEXT
 Installed for $(id -un) from $CHECKOUT.
 Still to do by a person (deploy/linux/README.md, 第 2 阶段): the GitHub App broker (sudo
-deploy/linux/install-github-app-broker.sh), fill $CONF/hb.env and lisa-shadowsocks.json; sign in to claude and magpie;
+deploy/linux/install-github-app-broker.sh), fill lisa-shadowsocks.json; sign in to claude and magpie;
+leave $CONF/hb.env empty until the cutover (第 4 阶段: the Switchboard tokens);
 then \`systemctl --user start hibernaut.service\`.
 Without \`sudo loginctl enable-linger $(id -un)\` the services stop when this user logs out.
 NEXT

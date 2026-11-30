@@ -48,6 +48,10 @@ old_gh="$HOME/old-gh"; printf '#!/bin/sh\necho "gh version 2.45.0 (2024-03-04)"\
 echo "$(cat /etc/ubuntu-gh-candidate) (Ubuntu's own package; the stub below answers like it)"
 expect_fail "Ubuntu's gh 2.45.0" "older than 2.50.0" env HIBERNAUT_GITHUB_APP_GH="$old_gh" "$HB/deploy/linux/install.sh"
 expect_fail "a borrowed HOME" "run it in a login shell" env HOME=/tmp "$HB/deploy/linux/install.sh"
+# The production Switchboard tokens come at the cutover only, never next to a shadow config.
+chmod 0600 "$CONF/hb.env"; printf 'SWITCHBOARD_RELAY_TOKEN=prod-relay-token\n' > "$CONF/hb.env"; chmod 0400 "$CONF/hb.env"
+expect_fail "Switchboard tokens in hb.env before the cutover" "is not a live config" "$HB/deploy/linux/install.sh"
+chmod 0600 "$CONF/hb.env"; : > "$CONF/hb.env"; chmod 0400 "$CONF/hb.env"
 echo "gh: $(/usr/bin/gh --version | head -n 1)"
 "$HB/deploy/linux/install.sh"
 [ "$(git config --file "$HOME/.gitconfig" --get-all credential.https://github.com.helper | tail -n 1)" \

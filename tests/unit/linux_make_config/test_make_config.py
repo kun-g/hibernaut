@@ -119,3 +119,20 @@ def test_anything_left_on_after_conversion_stops_the_run(make_config: ModuleType
     assert not target.exists()
     assert make_config.main([str(source), str(target), "--live"]) == 0
     assert make_config.still_live(tomllib.loads(target.read_text())) == ["gdrive", "timers[0] idle-work"]
+
+
+def test_a_shadow_config_refuses_an_hb_env_with_switchboard_tokens(make_config: ModuleType, tmp_path: Path,
+                                                                   capsys: pytest.CaptureFixture[str]) -> None:
+    source, target, hb_env = tmp_path / "mac.toml", tmp_path / "linux.toml", tmp_path / "hb.env"
+    source.write_text(MAC)
+    args = [str(source), str(target), "--hb-env", str(hb_env)]
+    # The template as installed: comments and empty assignments only.
+    hb_env.write_text("# SWITCHBOARD_RELAY_TOKEN=...\nSWITCHBOARD_MCP_TOKEN=\n")
+    assert make_config.main(args) == 0
+    target.unlink()
+    hb_env.write_text("export SWITCHBOARD_RELAY_TOKEN=prod-secret\n  SWITCHBOARD_MCP_TOKEN = other-secret\n")
+    assert make_config.main(args) == 1
+    err = capsys.readouterr().err
+    assert "SWITCHBOARD_MCP_TOKEN, SWITCHBOARD_RELAY_TOKEN" in err and "secret" not in err
+    assert not target.exists()
+    assert make_config.main([*args, "--live"]) == 0

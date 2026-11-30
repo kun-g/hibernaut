@@ -81,6 +81,15 @@ def leftovers(text: str) -> list[str]:
             if not line.lstrip().startswith("#") and _MAC_PATH.search(line.split(" #", 1)[0])]
 
 
+def switchboard_tokens(env_file: Path) -> list[str]:
+    # Names only: the values never leave the file.
+    if not env_file.exists():
+        return []
+    names = re.findall(r"^[ \t]*(?:export[ \t]+)?(SWITCHBOARD_\w*)[ \t]*=[ \t]*[^\s#]",
+                       env_file.read_text(encoding="utf-8"), flags=re.M)
+    return sorted(set(names))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("source", type=Path)
@@ -88,6 +97,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--home", default="/home/hibernaut")
     parser.add_argument("--mac-home", default=None, help="default: the /Users/<name> the source uses")
     parser.add_argument("--max-concurrency", type=int, default=2)
+    parser.add_argument("--hb-env", type=Path, default=None,
+                        help="hb's EnvironmentFile (default: <home>/.config/hibernaut/hb.env); a shadow config refuses "
+                             "one that sets SWITCHBOARD_*")
     parser.add_argument("--live", action="store_true",
                         help="keep Switchboard, Drive and the timers on (cutover only, after the Mac's hb stops)")
     args = parser.parse_args(argv)
@@ -100,6 +112,11 @@ def main(argv: list[str] | None = None) -> int:
     if not args.live and (live := still_live(data)):
         print("make_config: the shadow config would still take production work: " + ", ".join(live),
               file=sys.stderr)
+        return 1
+    hb_env = args.hb_env or Path(args.home) / ".config/hibernaut/hb.env"
+    if not args.live and (held := switchboard_tokens(hb_env)):
+        print(f"make_config: a shadow config, but {hb_env} sets {', '.join(held)}; the Switchboard tokens come only at "
+              "the cutover (--live), remove them", file=sys.stderr)
         return 1
     if left := leftovers(result):
         print("make_config: macOS paths remain; fix the source or this script:\n  " + "\n  ".join(left),
