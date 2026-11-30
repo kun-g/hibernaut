@@ -232,4 +232,5 @@ class SQLiteOpsStatus:
                 firing["error"] = error
             fired.append(firing)
         return {"name": timer.name, "inbox": timer.inbox_id, "every_seconds": timer.interval_seconds,
+                **({"start_at": timer.start_at} if timer.start_at else {}),
                 "enabled": timer.enabled, "next_due": str(due["due_at"]) if due is not None else None, "fired": fired}

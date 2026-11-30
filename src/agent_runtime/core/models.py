@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, UTC
+from datetime import datetime, timedelta, UTC
 from typing import Any, Literal, TypeAlias
 from uuid import uuid4
 
@@ -319,10 +319,26 @@ class ConfiguredTimer:
     interval_seconds: int
     payload: dict[str, Any]
     enabled: bool
+    # UTC ISO time; when set, due times stay on the grid start_at + k * interval_seconds.
+    start_at: str | None = None
 
     @property
     def timer_id(self) -> str:
         return CONFIG_TIMER_PREFIX + self.name
+
+    def first_due(self, now: datetime) -> datetime:
+        interval = timedelta(seconds=self.interval_seconds)
+        if self.start_at is None:
+            return now + interval
+        start = datetime.fromisoformat(self.start_at)
+        return start if start > now else start + ((now - start) // interval + 1) * interval
+
+    def keeps(self, due: datetime) -> bool:
+        # Whether a persisted due time can stay across a reload or restart.
+        if self.start_at is None:
+            return True
+        start = datetime.fromisoformat(self.start_at)
+        return due >= start and (due - start) % timedelta(seconds=self.interval_seconds) == timedelta(0)
 
 
 @dataclass(frozen=True, slots=True)
