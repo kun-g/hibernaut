@@ -1,5 +1,6 @@
-"""The Dokploy credential proxy: the only holder of the real API token. Callers present a local client token; the
-proxy swaps it for the real one, forwards only /api/<service>.<method> calls, and refuses changes while read-only."""
+"""The Dokploy credential proxy: the only holder of the real API token. It answers two local accounts by uid, each with
+its own token: hb, which may read a fixed list of endpoints and gets only listed fields back (never a password or an
+environment variable), and a separate writer account, the only one whose changes go through."""
 import http.client
 import json
 import os
@@ -16,13 +17,28 @@ import pytest
 from agent_runtime.adapters.credential_proxy.dokploy import (
     DokployProxyConfig,
     DokployProxyError,
+    FIELDS,
+    SECRET_FIELD,
     load_config,
     load_secret,
+    main,
     peer_uid,
     serve,
 )
 
-REAL, CLIENT = "real-dokploy-token-123", "local-client-token-456"
+REAL, CLIENT, WRITER = "real-dokploy-token-123", "local-client-token-456", "writer-token-789"
+HB_UID, WRITER_UID, OTHER_UID = 1003, 1005, 1004
+
+APPLICATION = {
+    "applicationId": "app-1", "name": "web", "appName": "web-x1", "applicationStatus": "done",
+    "description": "clone from https://deploy:hunter2@git.example.com/web.git",
+    "env": "DATABASE_URL=postgres://u:s3cret-env@db/web", "buildArgs": "NPM_TOKEN=s3cret-build",
+    "password": "s3cret-pw", "customGitUrl": "https://u:s3cret-git@git.example.com/x.git",
+    "registry": {"registryName": "r", "username": "bot", "password": "s3cret-registry"},
+    "environment": {"environmentId": "env-1", "name": "production", "env": "SHARED=s3cret-shared"},
+    "mounts": [{"mountId": "m1", "content": "API_KEY=s3cret-mount"}],
+    "databasePassword": "s3cret-db", "apiKey": "s3cret-key",
+}
 
 
 class FakeDokploy:
@@ -38,10 +54,17 @@ class FakeDokploy:
                 size = int(self.headers.get("content-length") or 0)
                 fake.requests.append({"method": self.command, "path": self.path, "key": self.headers.get("x-api-key"),
                                       "body": self.rfile.read(size).decode() if size else ""})
-                status = 404 if "missing" in self.path else 200
-                raw = json.dumps([{"deploymentId": "d1", "status": "done"}]).encode()
+                status, kind = 200, "application/json"
+                if "missing" in self.path:
+                    status, raw = 404, json.dumps({"message": "Application not found", "code": "NOT_FOUND"}).encode()
+                elif "broken" in self.path:
+                    status, kind, raw = 500, "text/html", b"<html>stack trace with s3cret-trace</html>"
+                elif self.path.startswith("/api/application.one"):
+                    raw = json.dumps(APPLICATION).encode()
+                else:
+                    raw = json.dumps([{"deploymentId": "d1", "status": "done", "logPath": "/s3cret"}]).encode()
                 self.send_response(status)
-                self.send_header("content-type", "application/json")
+                self.send_header("content-type", kind)
                 self.send_header("content-length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
@@ -60,10 +83,16 @@ def upstream() -> Iterator[FakeDokploy]:
     fake.server.shutdown()
 
 
-def start(upstream: FakeDokploy, allow_changes: bool = False, allowed_uid: int | None = None,
-          uid_of: Any = lambda client, server: None):
-    config = DokployProxyConfig(base_url=upstream.url, port=0, allow_changes=allow_changes, allowed_uid=allowed_uid)
-    server = serve(config, real_token=REAL, client_token=CLIENT, uid_of=uid_of)
+class Caller:
+    uid: int | None = HB_UID
+
+
+def start(upstream: FakeDokploy, caller: Caller | None = None, writer: bool = False):
+    caller = caller or Caller()
+    config = DokployProxyConfig(base_url=upstream.url, allowed_uid=HB_UID, port=0,
+                                writer_uid=WRITER_UID if writer else None)
+    server = serve(config, real_token=REAL, client_token=CLIENT, writer_token=WRITER if writer else None,
+                   uid_of=lambda client, server: caller.uid)
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
     return server, f"http://127.0.0.1:{server.server_address[1]}"
 
@@ -79,36 +108,97 @@ def call(url: str, path: str, *, key: str | None = CLIENT, body: str | None = No
         return exc.code, exc.read().decode()
 
 
-def test_a_read_goes_out_with_the_real_token_and_comes_back(upstream) -> None:
+def test_a_read_goes_out_with_the_real_token_and_comes_back_with_listed_fields(upstream) -> None:
     server, url = start(upstream)
     status, body = call(url, "/api/deployment.all?applicationId=app-1")
     server.shutdown()
-    assert status == 200 and json.loads(body)[0]["status"] == "done"
+    assert status == 200 and json.loads(body) == [{"deploymentId": "d1", "status": "done"}]
     assert upstream.requests == [{"method": "GET", "path": "/api/deployment.all?applicationId=app-1", "key": REAL,
                                   "body": ""}]
 
 
-@pytest.mark.parametrize("key", [None, "", "wrong", REAL])
-def test_without_the_client_token_nothing_goes_out(upstream, key) -> None:
+def test_passwords_and_environment_variables_never_leave_the_proxy(upstream) -> None:
     server, url = start(upstream)
+    status, body = call(url, "/api/application.one?applicationId=app-1")
+    server.shutdown()
+    assert status == 200 and "s3cret" not in body and "hunter2" not in body
+    assert json.loads(body) == {
+        "applicationId": "app-1", "name": "web", "appName": "web-x1", "applicationStatus": "done",
+        "description": "clone from https://<redacted>@git.example.com/web.git",
+        "environment": {"environmentId": "env-1", "name": "production"},
+    }
+
+
+def test_no_listed_field_looks_like_a_secret() -> None:
+    assert [f for f in FIELDS if SECRET_FIELD.search(f)] == []
+    for name in ("password", "databasePassword", "env", "buildArgs", "buildSecrets", "apiKey", "token", "sshKey",
+                 "privateKey", "customGitUrl", "registry", "mounts", "content", "command"):
+        assert name not in FIELDS
+
+
+@pytest.mark.parametrize("endpoint", ["/api/user.get", "/api/settings.readTraefikConfig", "/api/sshKey.all",
+                                      "/api/registry.all", "/api/application.readTraefikConfig",
+                                      "/api/destination.all", "/api/admin.one"])
+def test_only_listed_reads_are_forwarded(upstream, endpoint) -> None:
+    server, url = start(upstream)
+    status, body = call(url, endpoint)
+    server.shutdown()
+    assert status == 403 and "not on the proxy's read list" in body
+    assert upstream.requests == []
+
+
+@pytest.mark.parametrize("key", [None, "", "wrong", REAL, WRITER])
+def test_without_the_client_token_nothing_goes_out(upstream, key) -> None:
+    server, url = start(upstream, writer=True)
     status, body = call(url, "/api/project.all", key=key)
     server.shutdown()
     assert status == 401 and REAL not in body
     assert upstream.requests == []
 
 
-def test_changes_wait_for_the_cutover(upstream) -> None:
-    server, url = start(upstream)
-    status, body = call(url, "/api/application.deploy", body='{"applicationId":"app-1"}')
+@pytest.mark.parametrize("uid", [OTHER_UID, None, 0])
+def test_other_local_users_are_refused_even_with_a_token(upstream, uid) -> None:
+    # Another local user can see a token in curl's argv (ps); the proxy also asks who is calling.
+    caller = Caller()
+    caller.uid = uid
+    server, url = start(upstream, caller, writer=True)
+    results = [call(url, "/api/project.all", key=CLIENT), call(url, "/api/project.all", key=WRITER),
+               call(url, "/api/application.deploy", key=WRITER, body='{"applicationId":"app-1"}')]
     server.shutdown()
-    assert status == 403 and "read-only" in body
+    assert [status for status, _ in results] == [403, 403, 403]
     assert upstream.requests == []
-    server, url = start(upstream, allow_changes=True)
-    status, _ = call(url, "/api/application.deploy", body='{"applicationId":"app-1"}')
+
+
+def test_hb_may_only_read_whatever_it_holds(upstream) -> None:
+    # A task running as hb has hb's client token; an approval it could forge must not be enough to change anything.
+    server, url = start(upstream, writer=True)
+    for key in (CLIENT, WRITER):
+        status, _ = call(url, "/api/application.deploy", key=key, body='{"applicationId":"app-1"}')
+        assert status in (401, 403)
     server.shutdown()
-    assert status == 200
-    assert upstream.requests[-1] == {"method": "POST", "path": "/api/application.deploy", "key": REAL,
-                                     "body": '{"applicationId":"app-1"}'}
+    assert upstream.requests == []
+
+
+def test_without_a_writer_account_nothing_changes(upstream) -> None:
+    caller = Caller()
+    caller.uid = WRITER_UID
+    server, url = start(upstream, caller)
+    status, _ = call(url, "/api/application.deploy", key=WRITER, body='{"applicationId":"app-1"}')
+    server.shutdown()
+    assert status == 403 and upstream.requests == []
+
+
+def test_the_writer_account_changes_with_its_own_token_only(upstream) -> None:
+    caller = Caller()
+    caller.uid = WRITER_UID
+    server, url = start(upstream, caller, writer=True)
+    refused = call(url, "/api/application.deploy", key=CLIENT, body='{"applicationId":"app-1"}')
+    done = call(url, "/api/application.deploy", key=WRITER, body='{"applicationId":"app-1"}')
+    read = call(url, "/api/deployment.all?applicationId=app-1", key=WRITER)
+    server.shutdown()
+    assert refused[0] == 401 and done[0] == 200 and read[0] == 200
+    assert [(r["method"], r["key"]) for r in upstream.requests] == [("POST", REAL), ("GET", REAL)]
+    assert upstream.requests[0]["body"] == '{"applicationId":"app-1"}'
 
 
 @pytest.mark.parametrize("path", ["/", "/api/", "/api/../etc/passwd", "/api/project.all/../x", "/settings",
@@ -124,29 +214,13 @@ def test_only_api_calls_are_forwarded(upstream, path) -> None:
     assert upstream.requests == []
 
 
-def test_upstream_errors_pass_through_without_the_token(upstream) -> None:
+def test_upstream_errors_come_back_filtered(upstream) -> None:
     server, url = start(upstream)
-    status, body = call(url, "/api/application.one?applicationId=missing")
+    missing = call(url, "/api/application.one?applicationId=missing")
+    broken = call(url, "/api/application.one?applicationId=broken")
     server.shutdown()
-    assert status == 404 and REAL not in body
-
-
-def test_only_the_hb_user_may_call_even_with_the_client_token(upstream) -> None:
-    # Another local user can see the client token in curl's argv (ps); the proxy also asks who is calling.
-    seen: list[tuple[Any, Any]] = []
-
-    def uid_of(client: Any, server: Any) -> int | None:
-        seen.append((client, server))
-        return {1003: 1003, 1004: 1004}.get(len(seen) + 1002)
-
-    server, url = start(upstream, allowed_uid=1003, uid_of=uid_of)
-    first = call(url, "/api/project.all")
-    second = call(url, "/api/project.all")
-    third = call(url, "/api/project.all")
-    server.shutdown()
-    assert first[0] == 200 and second[0] == 403 and third[0] == 403  # uid 1003, uid 1004, unknown
-    assert len(upstream.requests) == 1
-    assert seen[0][1][1] == server.server_address[1]
+    assert missing == (404, json.dumps({"message": "Application not found", "code": "NOT_FOUND"}))
+    assert broken[0] == 502 and "s3cret" not in broken[1]
 
 
 def test_peer_uid_reads_the_kernels_socket_table(tmp_path: Path) -> None:
@@ -180,12 +254,34 @@ def test_secret_files_must_be_private(tmp_path: Path) -> None:
 
 def test_config_file(tmp_path: Path) -> None:
     conf = tmp_path / "proxy.env"
-    conf.write_text("# no secrets here\nBASE_URL=https://flashflock.com\nPORT=9200\nALLOW_CHANGES=0\n"
-                    "TOKEN_FILE=/etc/x/token\nCLIENT_TOKEN_FILE=/etc/x/client.token\nALLOWED_UID=1003\n")
+    conf.write_text("# no secrets here\nBASE_URL=https://flashflock.com\nPORT=9200\nALLOWED_UID=1003\n"
+                    "TOKEN_FILE=/etc/x/token\nCLIENT_TOKEN_FILE=/etc/x/client.token\n")
     config = load_config(conf)
-    assert config.allowed_uid == 1003
-    assert (config.base_url, config.port, config.allow_changes) == ("https://flashflock.com", 9200, False)
+    assert (config.base_url, config.port, config.allowed_uid, config.writer_uid) == (
+        "https://flashflock.com", 9200, 1003, None)
     assert (str(config.token_file), str(config.client_token_file)) == ("/etc/x/token", "/etc/x/client.token")
-    conf.write_text("BASE_URL=http://dokploy.example.com\n")
-    with pytest.raises(DokployProxyError, match="https"):
+    conf.write_text("BASE_URL=https://flashflock.com\nALLOWED_UID=1003\nWRITER_UID=1005\n"
+                    "WRITER_TOKEN_FILE=/etc/x/writer.token\n")
+    config = load_config(conf)
+    assert (config.writer_uid, str(config.writer_token_file)) == (1005, "/etc/x/writer.token")
+
+
+@pytest.mark.parametrize("text, message", [
+    ("BASE_URL=http://dokploy.example.com\nALLOWED_UID=1003\n", "https"),
+    ("BASE_URL=https://flashflock.com\n", "ALLOWED_UID"),
+    ("BASE_URL=https://flashflock.com\nALLOWED_UID=\n", "ALLOWED_UID"),
+    ("BASE_URL=https://flashflock.com\nALLOWED_UID=1003\nWRITER_UID=1003\n", "WRITER_UID"),
+    ("BASE_URL=https://flashflock.com\nALLOWED_UID=1003\nALLOW_CHANGES=1\n", "ALLOW_CHANGES"),
+])
+def test_a_config_that_would_leave_anything_open_is_refused(tmp_path: Path, text: str, message: str) -> None:
+    conf = tmp_path / "proxy.env"
+    conf.write_text(text)
+    with pytest.raises(DokployProxyError, match=message):
         load_config(conf)
+
+
+def test_without_a_uid_the_proxy_does_not_start(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    conf = tmp_path / "proxy.env"
+    conf.write_text("BASE_URL=https://flashflock.com\n")
+    assert main(["--config", str(conf)]) == 2
+    assert "ALLOWED_UID" in capsys.readouterr().err

@@ -99,20 +99,30 @@ install -d -m 0700 /root/dokploy
 (umask 077; od -An -tx1 -N24 /dev/urandom | tr -d ' \n' > /root/dokploy/token)
 python3 /src/deploy/linux/container/fake_dokploy.py --port 18300 --token-file /root/dokploy/token \
   --log /root/dokploy/requests.jsonl &
-dokploy_install=(/src/deploy/dokploy-proxy/install.sh --token-file /root/dokploy/token --hb-user hibernaut
+# The copy handed to the installer, destroyed afterwards as README step 7 says; the fake keeps its own.
+install -m 0400 /root/dokploy/token /root/dokploy/upload.token
+dokploy_install=(/src/deploy/dokploy-proxy/install.sh --token-file /root/dokploy/upload.token --hb-user hibernaut
                  --base-url http://127.0.0.1:18300 --no-service)
-chmod 0644 /root/dokploy/token
+chmod 0644 /root/dokploy/upload.token
 expect_fail "a Dokploy proxy install with a token others can read" "must be 0400 or 0600" "${dokploy_install[@]}"
-chmod 0400 /root/dokploy/token
+chmod 0400 /root/dokploy/upload.token
 expect_fail "a Dokploy proxy install for ledger" "--hb-user ledger is reserved" "${dokploy_install[@]/#hibernaut/ledger}"
 expect_fail "a Dokploy proxy sending the token over plain http" "--base-url must be https" \
   "${dokploy_install[@]:0:5}" --base-url http://dokploy.example.com --no-service
+expect_fail "hb as the account that may change Dokploy" "--writer-user must be an account other than hb's" \
+  "${dokploy_install[@]}" --writer-user hibernaut
 "${dokploy_install[@]}"
+shred -u /root/dokploy/upload.token
+# The cutover: a writer account of its own, the stored token kept (the original file is gone).
+useradd -m -s /bin/bash hb-ops-writer && chmod 0700 /home/hb-ops-writer
+/src/deploy/dokploy-proxy/install.sh --hb-user hibernaut --writer-user hb-ops-writer --base-url http://127.0.0.1:18300 \
+  --no-service
 runuser -u hb-dokploy -- /opt/hibernaut-dokploy-proxy/bin/hibernaut-dokploy-proxy \
   --config /etc/hibernaut-dokploy-proxy/proxy.env > /root/dokploy/proxy.log 2>&1 &
 for _ in $(seq 1 50); do curl -s -o /dev/null http://127.0.0.1:9200/ && break; sleep 0.2; done
 echo "dokploy proxy: token $(stat -c '%U %a' /etc/hibernaut-dokploy-proxy/token), dir $(stat -c '%U:%G %a' /etc/hibernaut-dokploy-proxy)," \
-  "hb copy $(stat -c '%U %a' "$H/.config/hibernaut/dokploy-proxy.token")"
+  "hb copy $(stat -c '%U %a' "$H/.config/hibernaut/dokploy-proxy.token")," \
+  "writer copy $(stat -c '%U %a' /home/hb-ops-writer/.config/hibernaut-dokploy/writer.token)"
 expect_fail "ledger reading the Dokploy token" "Permission denied" runuser -u ledger -- cat /etc/hibernaut-dokploy-proxy/token
 # Another local user that has seen the client token (it is in curl's argv while the script runs) is still refused.
 install -o ledger -m 0400 /etc/hibernaut-dokploy-proxy/client.token /home/ledger/seen.token
@@ -128,16 +138,23 @@ python3 /src/deploy/linux/container/git_https_server.py --root "$H/git-remote" -
   --tokens "$H/issued-tokens" --log "$H/git-server.jsonl" --user hibernaut &
 cd "$H"
 runuser -u hibernaut -- env HOME="$H" /src/deploy/linux/container/run.sh "$@" || status=1
-echo "== after run.sh: what hibernaut held and what reached the fake Dokploy"
+echo "== after run.sh: the writer account deploys; what hibernaut held and what reached the fake Dokploy"
+if out="$(runuser -u hb-ops-writer -- sh -c 'cd / && DOKPLOY_BASE_URL=http://127.0.0.1:9200 \
+      DOKPLOY_API_TOKEN="$(cat /home/hb-ops-writer/.config/hibernaut-dokploy/writer.token)" \
+      bash /ws/skills/dokploy/scripts/dokploy-api.sh app-deploy app-1' 2>&1)"; then
+  echo "ok: the writer account's deploy went through: $(printf '%s' "$out" | tail -n 1)"
+else echo "FAIL: the writer account's deploy: $out"; status=1; fi
 if grep -rqF -- "$(cat /root/dokploy/token)" "$H" 2>/dev/null; then echo "FAIL: the Dokploy token is somewhere in $H"; status=1
 else echo "ok: the Dokploy token is nowhere in $H"; fi
 python3 - /root/dokploy/requests.jsonl <<'PY' || status=1
 import json, sys
 seen = [json.loads(line) for line in open(sys.argv[1])]
 reads = [r for r in seen if r["method"] == "GET" and r["path"].startswith("/api/deployment.all")]
-bad = [r for r in seen if not r["real_token"] or r["method"] != "GET"]
-print(f"fake Dokploy: {len(seen)} requests, {len(reads)} deployment reads, all GET with the real token: {not bad}")
-sys.exit(0 if reads and not bad else 1)
+posts = [r["path"] for r in seen if r["method"] == "POST"]
+bad = [r for r in seen if not r["real_token"]]
+print(f"fake Dokploy: {len(seen)} requests, {len(reads)} deployment reads, POSTs {posts} (the writer's only), "
+      f"all with the real token: {not bad}")
+sys.exit(0 if reads and posts == ["/api/application.deploy"] and not bad else 1)
 PY
 echo "== exit $status"
 exit $status

@@ -49,3 +49,26 @@ def test_a_checkout_the_hb_user_owns_is_refused(tmp_path) -> None:
         pytest.skip("this checkout belongs to another user")
     done = install(tmp_path, getpass.getuser())
     assert done.returncode == 1 and f"belongs to {getpass.getuser()}; run this from the admin's own checkout" in done.stderr
+
+
+@pytest.mark.parametrize("writer, message", [
+    (getpass.getuser(), "--writer-user must be an account other than hb's"),
+    ("ledger", "--writer-user ledger is reserved"),
+    ("root", "--writer-user root is reserved"),
+])
+def test_the_writer_is_never_hb_nor_another_service(tmp_path, writer, message) -> None:
+    done = install(tmp_path, getpass.getuser(), "--writer-user", writer)
+    assert done.returncode == 1 and message in done.stderr
+
+
+def test_changes_need_a_writer_account_not_a_switch(tmp_path) -> None:
+    done = install(tmp_path, getpass.getuser(), "--allow-changes")
+    assert done.returncode == 1 and "unknown option: --allow-changes" in done.stderr
+
+
+@pytest.mark.skipif(Path("/etc/hibernaut-dokploy-proxy").exists(), reason="a proxy is installed here")
+def test_the_first_install_needs_the_token(tmp_path) -> None:
+    python = "/usr/bin/python3" if Path("/usr/bin/python3").exists() else sys.executable
+    done = subprocess.run([str(SCRIPT), "--dry-run", "--hb-user", getpass.getuser(), "--python", python],
+                          capture_output=True, text=True)
+    assert done.returncode == 1 and "--token-file is required the first time" in done.stderr

@@ -63,11 +63,17 @@ def main(path: str) -> int:
         out = f"ToolError: {exc}"
     check("sys:infra reads the deployment status once", "done" in out and "id=dep-1" in out, out)
     print(f"   {out}")
+    try:
+        detail = infra.run(infra.plan("app", ["app-1"]))
+    except ToolError as exc:
+        detail = f"ToolError: {exc}"
+    check("the application's passwords and environment variables stay in the proxy",
+          "app-1" in detail and "production" in detail and "s3cret" not in detail, detail)
     plan = infra.plan("app-deploy", ["app-1"])
     check("a deploy is planned as production (environment read through the proxy)",
           plan.tool == "deploy_production" and plan.args["environment"] == "production", plan)
     denied = refused(lambda: infra.run(plan))
-    check("the deploy is refused: the proxy is read-only", "exit 22" in denied, denied or "it went through")
+    check("the deploy is refused: hb reads only", "exit 22" in denied, denied or "it went through")
     denied = refused(lambda: tools(None).run(tools(None).plan("deployments", ["app-1"])))
     check("without the proxy the tools refuse on Linux", "deploy/dokploy-proxy" in denied, denied or "they ran")
     request = urllib.request.Request(ops.dokploy_proxy_url + "/api/deployment.all?applicationId=app-1",

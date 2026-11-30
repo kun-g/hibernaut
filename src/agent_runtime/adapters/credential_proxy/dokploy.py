@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 # External credential proxy for Dokploy on Linux. It runs as its own OS user and is the only process that can read the
-# Dokploy API token. Callers on loopback present a local client token in x-api-key; the proxy swaps it for the real one
-# and forwards /api/<service>.<method> calls to Dokploy. Until the cutover it forwards reads only. Every local user can
-# reach a loopback port and read another user's argv (where curl carries the client token), so on Linux the proxy
-# also answers only the hb user's uid, looked up in the kernel's socket table.
+# Dokploy API token. It answers two local accounts, each told by its uid (looked up in the kernel's socket table: any
+# local user can reach a loopback port and read another's argv, where curl carries the token) and by its own token:
+# - hb, whose every task holds hb's token: reads only, of the endpoints in READS, and only the fields in FIELDS come
+#   back, so no password or environment variable leaves the proxy;
+# - optionally a writer account, separate from hb: the only caller whose changes (POST) go through.
 
 import argparse
 import hmac
 import ipaddress
+import json
 import os
 import re
 import socket
@@ -30,6 +32,40 @@ _MAX_REQUEST_BYTES = 1024 * 1024
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _TIMEOUT = 60.0
 
+# What dokploy-api.sh reads and what the operations tools read to place a service in its environment.
+READS = frozenset({
+    "project.all", "project.one", "environment.one", "application.one", "compose.one", "postgres.one", "mysql.one",
+    "mariadb.one", "mongo.one", "redis.one", "domain.byApplicationId", "deployment.all", "deployment.allByCompose",
+    "docker.getContainers", "settings.health", "settings.getDokployVersion",
+})
+# The only keys that come back, at any depth. Settings that may hold a credential (env, buildArgs, passwords, git URLs,
+# registries, mounts, commands) are not here, and SECRET_FIELD drops whatever looks like one even if it were.
+FIELDS = frozenset({
+    "projectId", "environmentId", "applicationId", "composeId", "postgresId", "mysqlId", "mariadbId", "mongoId",
+    "redisId", "deploymentId", "domainId", "serverId", "containerId",
+    "name", "appName", "description", "title", "isDefault",
+    "status", "state", "applicationStatus", "composeStatus", "databaseStatus",
+    "createdAt", "startedAt", "finishedAt",
+    "project", "environment", "environments", "applications", "compose", "postgres", "mysql", "mariadb", "mongo",
+    "redis",
+    "host", "port", "https", "path", "certificateType", "domainType",
+    "image", "ports", "sourceType", "branch", "buildType", "autoDeploy",
+    "message", "code",
+})
+SECRET_FIELD = re.compile(r"(?i)pass|secret|token|key|credential|private|auth|env$|args|cert(?!ificateType)")
+_URL_CREDENTIALS = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@")
+
+
+def filtered(value: object) -> object:
+    if isinstance(value, dict):
+        items = cast(dict[str, object], value).items()
+        return {k: filtered(v) for k, v in items if k in FIELDS and not SECRET_FIELD.search(k)}
+    if isinstance(value, list):
+        return [filtered(v) for v in cast(list[object], value)]
+    if isinstance(value, str):
+        return _URL_CREDENTIALS.sub(r"\1<redacted>@", value)
+    return value
+
 
 class DokployProxyError(Exception):
     pass
@@ -38,12 +74,14 @@ class DokployProxyError(Exception):
 @dataclass(frozen=True)
 class DokployProxyConfig:
     base_url: str
+    # The hb user's uid: reads only.
+    allowed_uid: int
     port: int = DEFAULT_PORT
-    allow_changes: bool = False
+    # The writer account's uid, never hb's; None: nothing changes through the proxy.
+    writer_uid: int | None = None
     token_file: Path = DEFAULT_DIR / "token"
     client_token_file: Path = DEFAULT_DIR / "client.token"
-    # The hb user's uid; None answers any local user holding the client token (tests only: the installer sets it).
-    allowed_uid: int | None = None
+    writer_token_file: Path = DEFAULT_DIR / "writer.token"
 
 
 def _check_base_url(url: str) -> str:
@@ -72,7 +110,8 @@ def load_config(path: Path) -> DokployProxyConfig:
         if not sep:
             raise DokployProxyError(f"{path}: expected KEY=value, got {line!r}")
         values[key.strip()] = value.strip()
-    unknown = set(values) - {"BASE_URL", "PORT", "ALLOW_CHANGES", "TOKEN_FILE", "CLIENT_TOKEN_FILE", "ALLOWED_UID"}
+    unknown = set(values) - {"BASE_URL", "PORT", "ALLOWED_UID", "WRITER_UID", "TOKEN_FILE", "CLIENT_TOKEN_FILE",
+                             "WRITER_TOKEN_FILE"}
     if unknown:
         raise DokployProxyError(f"{path}: unknown keys {', '.join(sorted(unknown))}")
     if "BASE_URL" not in values:
@@ -80,19 +119,21 @@ def load_config(path: Path) -> DokployProxyConfig:
     port = values.get("PORT", str(DEFAULT_PORT))
     if not port.isdigit() or not 0 < int(port) < 65536:
         raise DokployProxyError(f"{path}: PORT must be 1-65535, got {port!r}")
-    allow = values.get("ALLOW_CHANGES", "0")
-    if allow not in ("0", "1"):
-        raise DokployProxyError(f"{path}: ALLOW_CHANGES must be 0 or 1, got {allow!r}")
-    uid = values.get("ALLOWED_UID")
-    if uid is not None and not uid.isdigit():
-        raise DokployProxyError(f"{path}: ALLOWED_UID must be a uid, got {uid!r}")
+    # Without a uid the proxy cannot tell hb from any other local user: it does not start.
+    uid = values.get("ALLOWED_UID", "")
+    if not uid.isdigit():
+        raise DokployProxyError(f"{path}: ALLOWED_UID must be the hb user's uid, got {uid!r}")
+    writer = values.get("WRITER_UID")
+    if writer is not None and (not writer.isdigit() or writer == uid):
+        raise DokployProxyError(f"{path}: WRITER_UID must be a uid other than ALLOWED_UID, got {writer!r}")
     return DokployProxyConfig(
-        allowed_uid=int(uid) if uid is not None else None,
         base_url=_check_base_url(values["BASE_URL"]),
+        allowed_uid=int(uid),
         port=int(port),
-        allow_changes=allow == "1",
+        writer_uid=int(writer) if writer is not None else None,
         token_file=Path(values.get("TOKEN_FILE", str(DEFAULT_DIR / "token"))),
         client_token_file=Path(values.get("CLIENT_TOKEN_FILE", str(DEFAULT_DIR / "client.token"))),
+        writer_token_file=Path(values.get("WRITER_TOKEN_FILE", str(DEFAULT_DIR / "writer.token"))),
     )
 
 
@@ -143,9 +184,14 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _opener = urllib.request.build_opener(_NoRedirect)
 
 
-def serve(config: DokployProxyConfig, *, real_token: str, client_token: str,
+def serve(config: DokployProxyConfig, *, real_token: str, client_token: str, writer_token: str | None = None,
           uid_of: Callable[[Address, Address], int | None] = peer_uid) -> ThreadingHTTPServer:
-    expected = client_token.encode()
+    if (config.writer_uid is None) != (writer_token is None):
+        raise DokployProxyError("a writer account needs both WRITER_UID and its token")
+    # uid -> (its token, whether it may change anything)
+    callers = {config.allowed_uid: (client_token.encode(), False)}
+    if config.writer_uid is not None and writer_token is not None:
+        callers[config.writer_uid] = (writer_token.encode(), True)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -161,20 +207,23 @@ def serve(config: DokployProxyConfig, *, real_token: str, client_token: str,
             print(f"{self.command} {self.path.split('?', 1)[0]} {status}", file=sys.stderr, flush=True)
 
         def _forward(self) -> None:
-            if config.allowed_uid is not None:
-                client, server = self.client_address, cast(Address, self.server.server_address)
-                uid = uid_of((client[0], client[1]), (server[0], server[1]))
-                if uid != config.allowed_uid:
-                    return self._reply(403, b"only the hb user may call this proxy\n")
+            client, server = self.client_address, cast(Address, self.server.server_address)
+            uid = uid_of((client[0], client[1]), (server[0], server[1]))
+            caller = callers.get(uid) if uid is not None else None
+            if caller is None:
+                return self._reply(403, b"only the hb user and the writer account may call this proxy\n")
+            expected, may_change = caller
             presented = (self.headers.get("x-api-key") or "").encode()
             if not hmac.compare_digest(presented, expected):
-                return self._reply(401, b"missing or wrong client token\n")
+                return self._reply(401, b"missing or wrong token for this account\n")
             if not _CALL.fullmatch(self.path):
                 return self._reply(400, b"only /api/<service>.<method> calls are forwarded\n")
             body: bytes | None = None
+            if self.command == "GET" and self.path[len("/api/"):].split("?", 1)[0] not in READS:
+                return self._reply(403, b"this endpoint is not on the proxy's read list\n")
             if self.command == "POST":
-                if not config.allow_changes:
-                    return self._reply(403, b"the Dokploy proxy is read-only until the cutover\n")
+                if not may_change:
+                    return self._reply(403, b"only the writer account may change Dokploy; hb reads only\n")
                 size = int(self.headers.get("content-length") or 0)
                 if not 0 <= size <= _MAX_REQUEST_BYTES:
                     return self._reply(413, b"request body too large\n")
@@ -186,16 +235,20 @@ def serve(config: DokployProxyConfig, *, real_token: str, client_token: str,
                                              method=self.command)
             try:
                 with _opener.open(request, timeout=_TIMEOUT) as response:
-                    status, kind, raw = response.status, response.headers.get("content-type"), response.read(
-                        _MAX_RESPONSE_BYTES + 1)
+                    status, raw = response.status, response.read(_MAX_RESPONSE_BYTES + 1)
             except urllib.error.HTTPError as exc:
-                status, kind, raw = exc.code, exc.headers.get("content-type"), exc.read(_MAX_RESPONSE_BYTES + 1)
+                status, raw = exc.code, exc.read(_MAX_RESPONSE_BYTES + 1)
             except (urllib.error.URLError, OSError) as exc:
                 reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
                 return self._reply(502, f"Dokploy unreachable: {type(reason).__name__}\n".encode())
             if len(raw) > _MAX_RESPONSE_BYTES:
                 return self._reply(502, b"Dokploy answer too large\n")
-            self._reply(status, raw, kind or "application/octet-stream")
+            try:
+                answer: object = json.loads(raw)
+            except ValueError:
+                # Only what can be filtered goes back: an HTML error page may carry anything.
+                return self._reply(502, f"Dokploy answered {status} without JSON\n".encode())
+            self._reply(status, json.dumps(filtered(answer)).encode(), "application/json")
 
         do_GET = do_POST = _forward
 
@@ -212,21 +265,24 @@ def serve(config: DokployProxyConfig, *, real_token: str, client_token: str,
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m agent_runtime.adapters.credential_proxy.dokploy",
                                      description="Credential proxy for Dokploy (deploy/dokploy-proxy/README.md).")
-    parser.add_argument("--config", required=True, type=Path, help="proxy.env with BASE_URL, PORT, ALLOW_CHANGES")
+    parser.add_argument("--config", required=True, type=Path, help="proxy.env with BASE_URL, PORT, ALLOWED_UID")
     parser.add_argument("--check", action="store_true", help="check the config and both token files, then exit")
     opts = parser.parse_args(argv)
     try:
         config = load_config(opts.config)
         real = load_secret(config.token_file, owner_uid=os.geteuid())
         client = load_secret(config.client_token_file, owner_uid=os.geteuid())
+        writer = (load_secret(config.writer_token_file, owner_uid=os.geteuid())
+                  if config.writer_uid is not None else None)
     except (OSError, DokployProxyError) as exc:
         print(f"dokploy-proxy: {exc}", file=sys.stderr)
         return 2
-    mode = "reads and changes" if config.allow_changes else "reads only"
+    mode = (f"uid {config.allowed_uid} reads, uid {config.writer_uid} changes" if config.writer_uid is not None
+            else f"uid {config.allowed_uid} reads, no changes")
     if opts.check:
         print(f"dokploy-proxy: config ok; {config.base_url}, port {config.port}, {mode}", file=sys.stderr)
         return 0
-    server = serve(config, real_token=real, client_token=client)
+    server = serve(config, real_token=real, client_token=client, writer_token=writer)
     print(f"dokploy-proxy: listening on http://127.0.0.1:{config.port} for {config.base_url}, {mode}",
           file=sys.stderr, flush=True)
     try:
