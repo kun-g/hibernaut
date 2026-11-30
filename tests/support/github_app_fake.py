@@ -12,9 +12,12 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+
+from tests.support.http_listener import serve_with_short_poll
 
 _E = 65537
 
@@ -155,7 +158,7 @@ class FakeGitHubAPI:
                 return self._reply(201, {"token": token, "expires_at": api.expires_at})
 
         self._server = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
-        self._thread = threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.05},
+        self._thread = threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.001},
                                         daemon=True)
 
     @property
@@ -188,6 +191,7 @@ def running_broker(api: FakeGitHubAPI, *, allowed_uids: tuple[int, ...] | None =
         servers: list[Any] = []
 
         def ready(server: Any) -> None:
+            server.serve_forever = partial(serve_with_short_poll, server)
             servers.append(server)
             started.set()
 
