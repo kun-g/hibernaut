@@ -497,3 +497,8 @@
 - **令牌**：`HIBERNAUT_COLLABORATION_TOKEN`（hub）与 `HIBERNAUT_TASKBOARD_MCP_TOKEN`（Taskboard 的 MCP 令牌）取自环境变量，启动时取走并从环境删除，agent 子进程拿不到；缺了就拒绝启动并说明变量名。连 Taskboard 不跟随重定向。
 - **与交付件 v1.0 的差别**：Hub 加了鉴权、CSP 与转义（原为无鉴权、可注入的页面）；卡号、提案号、角色与文件路径校验格式并防符号链接；批准与确认持锁，不会并发执行两次；缺 sink 时拒绝而不是悄悄丢弃；收口卡对角色文件是追加而不是整文件覆盖；MCP 工具声明并校验参数。
 - **测试**：`tests/unit/test_collaboration.py`（交付件自带）、`tests/unit/test_collaboration_hardening.py`（包的缺口）、`tests/unit/test_collaboration_wiring.py`、`tests/integration/test_collaboration_wiring.py`（契约、记忆挂载、配置、幕僚长 Skill）、`tests/unit/test_collaboration_flow.py`、`tests/integration/test_collaboration_flow.py`（真 daemon、真 Taskboard 与 Switchboard gateway 的端到端）。
+
+
+## 本机主机级 MCP
+
+本地 CLI 执行器按 `[runtime] host_mcp_profile` 注入服务入口。手动客户端登记相同的 stdio 入口。客户端通过私有 Unix socket 把工具调用交给 `HostBroker`，后者校验本地 grant、具体工具名和参数，并经 `PermissionPort.check()` 判定。SCYS 仅开放 `contentSearch`。Codex 凭据代理使用现有 app-server 的控制协议、自己的临时只读线程与原生 MCP 注册，OAuth 刷新留在原 daemon。试点默认关闭。登记、配置作用域、限流和撤销见[本机 SCYS MCP 试点](host-mcp.md)。

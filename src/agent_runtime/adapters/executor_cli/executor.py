@@ -4,12 +4,14 @@ import asyncio
 import json
 import os
 import re
+import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, cast
 
 from agent_runtime.adapters.executor_cli.orca import OrcaVisibleRunner
+from agent_runtime.adapters.executor_cli.host_mcp import injected_args
 from agent_runtime.adapters.executor_cli.process import (
     ProcessTimeout,
     last_text,
@@ -107,9 +109,11 @@ class LocalCLIExecutor:
         # Set for an inbox of no project: every run starts here, without a worktree.
         bound_workdir: str | Path | None = None,
         readonly: bool = False,
+        host_mcp_profile: Path | None = None,
     ) -> None:
         self._bound_workdir = Path(bound_workdir).resolve() if bound_workdir is not None else None
         self._readonly = readonly
+        self._host_mcp_profile = host_mcp_profile
         self._orca_workspace = orca_workspace
         self._visible = visible_runner or OrcaVisibleRunner(bindings=terminal_bindings)
         self._worktree_manager = worktree_manager
@@ -195,9 +199,19 @@ class LocalCLIExecutor:
                 timeout=template.timeout_seconds,
                 transcript_dirs=(config_dir,) if config_dir else (),
             )
-        cli_args = self._render_cli_args(template, prompt=prompt, session=session)
         env = dict(os.environ)
         env.update(template.env)
+        if self._host_mcp_profile is not None and Path(template.command).name in {"claude", "codex"}:
+            try:
+                raw, native_id = self._selected_args(template, session)
+                args = await asyncio.to_thread(injected_args, self._host_mcp_profile, template.command,
+                                               raw, workdir, env)
+            except (OSError, ValueError, TimeoutError, subprocess.SubprocessError):
+                return Emit(messages=("Host MCP configuration could not be verified",), session_id=session_id,
+                            status="failed")
+            cli_args = render_cli_args(args, prompt=prompt, executor_session_id=native_id)
+        else:
+            cli_args = self._render_cli_args(template, prompt=prompt, session=session)
 
         proc = await asyncio.create_subprocess_exec(
             template.command,
@@ -243,6 +257,10 @@ class LocalCLIExecutor:
         prompt: str,
         session: SessionRef | None,
     ) -> list[str]:
+        args, native_id = self._selected_args(template, session)
+        return render_cli_args(args, prompt=prompt, executor_session_id=native_id)
+
+    def _selected_args(self, template: CLITemplate, session: SessionRef | None) -> tuple[tuple[str, ...], str]:
         # Only resume natively when executor_id matches and executor_session_id is present.
         can_resume = (
             session is not None
@@ -254,7 +272,7 @@ class LocalCLIExecutor:
         )
         raw_args = template.resume_args if can_resume else template.args
         exec_sid = session.executor_session_id if (can_resume and session is not None) else ""
-        return render_cli_args(raw_args, prompt=prompt, executor_session_id=exec_sid or "")
+        return raw_args, exec_sid or ""
 
     async def _wait_with_interrupt(
         self,
