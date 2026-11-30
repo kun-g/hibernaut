@@ -74,9 +74,12 @@ def test_errors_name_the_status_but_never_the_key(tmp_path, api) -> None:
 
 def test_a_key_others_can_read_or_another_user_owns_is_refused(tmp_path) -> None:
     key_file = write_key(tmp_path / "app.pem", KEY)
-    key_file.chmod(0o640)
-    with pytest.raises(BrokerError, match="0400 or 0600"):
-        load_key(key_file)
+    for mode in (0o640, 0o500, 0o700, 0o200, 0o000):
+        key_file.chmod(mode)
+        with pytest.raises(BrokerError, match="0400 or 0600"):
+            load_key(key_file)
+    key_file.chmod(0o400)
+    assert load_key(key_file)
     key_file.chmod(0o600)
     assert load_key(key_file)
     with pytest.raises(BrokerError, match="must belong to the broker's user"):

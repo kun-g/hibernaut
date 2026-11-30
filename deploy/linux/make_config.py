@@ -21,13 +21,28 @@ import tomllib
 from pathlib import Path
 
 HOMEBREW = "/opt/homebrew/bin/"
-_SECTION = re.compile(r"^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$")
+_SECTION = re.compile(r"^\s*(\[\[?)\s*([^\]]+?)\s*\]\]?\s*(#.*)?$")
 _KEY = re.compile(r"^(\s*)([A-Za-z0-9_-]+)(\s*=\s*)([^#\n]*?)(\s*#.*)?$")
 _MAC_PATH = re.compile(r"/Users/[^/\"'\s]+|/opt/homebrew|/Applications/|/Library/|~/Library/")
 
 
 # Sections whose `enabled` takes work from production: the Switchboard relay (GitHub, Feishu) and the Drive queue.
 QUEUES = ("switchboard", "gdrive")
+
+
+def table_name(raw: str) -> str:
+    # The name TOML sees: `[ "switchboard" ]`, `[[ timers ]]` and `[switchboard]` are the same table.
+    return ".".join(part.strip().strip("\"'") for part in raw.split("."))
+
+
+def still_live(data: dict[str, object]) -> list[str]:
+    """What in a parsed config would still take or start production work."""
+    found = [name for name in QUEUES if isinstance(table := data.get(name), dict) and table.get("enabled") is True]
+    timers = data.get("timers", [])
+    for i, timer in enumerate(timers if isinstance(timers, list) else []):
+        if isinstance(timer, dict) and timer.get("enabled", True) is not False:
+            found.append(f"timers[{i}] {timer.get('name', '?')}")
+    return found
 _SHADOW_NOTE = "  # shadow: production queue off (make_config.py --live turns it on at the cutover)"
 
 
@@ -38,10 +53,10 @@ def convert(text: str, *, mac_home: str, home: str, max_concurrency: int, live: 
 
     for line in text.splitlines(keepends=True):
         if m := _SECTION.match(line):
-            section = m.group(1)
+            section = table_name(m.group(2))
             out.append(line)
             # The override goes right under the header, so it lands in this table whatever follows.
-            shadowed = not live and (section in QUEUES or line.lstrip().startswith("[[timers]]"))
+            shadowed = not live and (section in QUEUES if m.group(1) == "[" else section == "timers")
             if shadowed:
                 out.append(f"enabled = false{_SHADOW_NOTE}\n")
             continue
@@ -80,7 +95,12 @@ def main(argv: list[str] | None = None) -> int:
     mac_home = args.mac_home or next(iter(re.findall(r"/Users/[^/\"'\s]+", text)), "/Users/unknown")
     result = convert(text, mac_home=mac_home, home=args.home.rstrip("/"), max_concurrency=args.max_concurrency,
                      live=args.live)
-    tomllib.loads(result)
+    data = tomllib.loads(result)
+    # Checked on what TOML parsed, not on the lines this script rewrote: any spelling it missed stops the run.
+    if not args.live and (live := still_live(data)):
+        print("make_config: the shadow config would still take production work: " + ", ".join(live),
+              file=sys.stderr)
+        return 1
     if left := leftovers(result):
         print("make_config: macOS paths remain; fix the source or this script:\n  " + "\n  ".join(left),
               file=sys.stderr)

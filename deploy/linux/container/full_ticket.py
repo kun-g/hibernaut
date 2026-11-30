@@ -167,10 +167,17 @@ worktree_backend = "orca"
 executor = "sde"
 handoff = "mcp"
 
+# Shadow, as make_config.py writes it: production tokens may sit in hb's environment (hb.env), and nothing hb starts
+# may see them. The second check records what the delivery checks inherit.
+[switchboard]
+enabled = false
+mode = "relay"
+
 [projects.demo.delivery]
 open_pr = true
 auto_merge = true
-checks = [["/bin/sh", "-c", "grep -q ZeroDivisionError calc.py"]]
+checks = [["/bin/sh", "-c", "grep -q ZeroDivisionError calc.py"],
+          ["/bin/sh", "-c", "env | grep -c '^SWITCHBOARD_' > {ROOT / 'check-env.txt'}; true"]]
 ci_poll_seconds = 2
 ci_timeout_seconds = 120
 """)
@@ -182,7 +189,9 @@ ci_timeout_seconds = 120
         check("--check on the ticket config", check_cfg.returncode == 0, check_cfg.stdout.strip() or check_cfg.stderr)
         daemon_log = (ROOT / "hb.log").open("w")
         daemon = subprocess.Popen([sys.executable, "-m", "agent_runtime.app.main", "--config", str(config)], cwd=HB,
-                                  env={**env, "PYTHONPATH": str(HB / "src"), "FAKE_GH_STATE": str(state)},
+                                  env={**env, "PYTHONPATH": str(HB / "src"), "FAKE_GH_STATE": str(state),
+                                       "SWITCHBOARD_RELAY_TOKEN": "prod-relay-token",
+                                       "SWITCHBOARD_MCP_TOKEN": "prod-mcp-token"},
                                   stdout=daemon_log, stderr=subprocess.STDOUT)
         try:
             up = wait(lambda: _listening(port), 60, "hb to listen")
@@ -227,6 +236,9 @@ ci_timeout_seconds = 120
             posts = [r for r in api.requests if r["method"] == "POST"]
             check("App tokens were minted for the one repository only",
                   bool(posts) and all(r["json"].get("repositories") == ["demo"] for r in posts), len(api.issued))
+            leaked = (ROOT / "check-env.txt").read_text().strip() if (ROOT / "check-env.txt").exists() else "not run"
+            check("the shadow hb's delivery checks see no Switchboard token", leaked == "0",
+                  f"SWITCHBOARD_* variables in the check's environment: {leaked}")
             secrets_seen = [t for t in api.issued if t in (ROOT / "hb.log").read_text()]
             check("no installation token in hb's log", not secrets_seen)
         finally:

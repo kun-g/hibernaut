@@ -57,6 +57,16 @@ broker_install=(/src/deploy/linux/install-github-app-broker.sh --key /root/app/a
 chmod 0644 /root/app/app.pem
 expect_fail "a broker install with an App key others can read" "must be 0400 or 0600" "${broker_install[@]}"
 chmod 0600 /root/app/app.pem
+expect_fail "a broker install for ledger" "--hb-user ledger is reserved" \
+  "${broker_install[@]/#hibernaut/ledger}"
+# Code copied into /opt from a checkout hibernaut can change would let it change what the broker runs.
+own=/home/hibernaut/hb-own-checkout; mkdir "$own"
+tar -C /src -cf - deploy/linux src/switchboard src/agent_runtime/__init__.py src/agent_runtime/app/__init__.py \
+  src/agent_runtime/app/github_app_identity.py | tar -C "$own" -xf -
+chown -R hibernaut:hibernaut "$own"
+expect_fail "a broker install from hibernaut's own checkout" "belongs to hibernaut" \
+  "$own/deploy/linux/install-github-app-broker.sh" "${broker_install[@]:1}"
+rm -rf "$own"
 "${broker_install[@]}"
 rm -f /root/app/app.pem
 install -o hibernaut -g hibernaut -m 0644 /root/app/public.json "$H/app-public.json"
@@ -76,7 +86,7 @@ printf '[user]\n\tname = ledger\n' > /home/ledger/.gitconfig; chown ledger:ledge
 before="$(sha256sum /home/ledger/.gitconfig)"
 expect_fail "install.sh run by ledger" "this installs for hibernaut but runs as ledger" \
   runuser -u ledger -- env HOME=/home/ledger /src/deploy/linux/install.sh
-expect_fail "install.sh run by ledger for itself" "is outside /home/ledger" \
+expect_fail "install.sh run by ledger for itself" "--user ledger is reserved" \
   runuser -u ledger -- env HOME=/home/ledger /src/deploy/linux/install.sh --user ledger
 if [ "$before" = "$(sha256sum /home/ledger/.gitconfig)" ]; then echo "ok: ledger's ~/.gitconfig unchanged"
 else echo "FAIL: ledger's ~/.gitconfig changed"; status=1; fi

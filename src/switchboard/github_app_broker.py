@@ -117,7 +117,8 @@ def load_key(path: Path, *, owner_uid: int | None = None) -> RsaPrivateKey:
         raise BrokerError(f"cannot read the App private key file {path}: {exc.strerror}") from None
     if info.st_uid != owner_uid:
         raise BrokerError(f"{path} must belong to the broker's user (uid {owner_uid}), not uid {info.st_uid}")
-    if info.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+    # Exactly what install-github-app-broker.sh accepts: an executable or setuid key file is a mistake worth stopping on.
+    if stat.S_IMODE(info.st_mode) not in (0o400, 0o600):
         raise BrokerError(f"{path} must be readable by its owner only (0400 or 0600), not {stat.S_IMODE(info.st_mode):04o}")
     try:
         return load_private_key(path.read_text(encoding="utf-8"))

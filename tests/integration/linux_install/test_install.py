@@ -36,6 +36,14 @@ def test_dry_run_for_this_account_writes_only_its_own_git_config(tmp_path) -> No
     assert done.returncode == 0, done.stderr
     assert f"git config --file {HOME}/.gitconfig" in done.stdout
     assert "--global" not in done.stdout
+    # git finds the helper by absolute path, with no PATH set up yet.
+    assert f"credential.https://github.com.helper {HOME}/.local/lib/hibernaut-bin/git-credential-hibernaut" in done.stdout
+
+
+@pytest.mark.parametrize("user", ["ledger", "root"])
+def test_other_services_accounts_are_refused(tmp_path, user) -> None:
+    done = install(tmp_path, "--user", user)
+    assert done.returncode == 1 and f"--user {user} is reserved" in done.stderr
 
 
 def test_another_account_is_refused(tmp_path) -> None:

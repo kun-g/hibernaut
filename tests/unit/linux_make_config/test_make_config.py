@@ -97,3 +97,25 @@ def test_main_writes_owner_only_file(make_config: ModuleType, tmp_path: Path) ->
     assert make_config.main([str(source), str(target), "--max-concurrency", "3"]) == 0
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
     assert tomllib.loads(target.read_text())["runtime"]["max_concurrency"] == 3
+
+
+def test_tables_are_matched_by_name_however_the_header_is_spelled(make_config: ModuleType) -> None:
+    spelled = (MAC.replace("[switchboard]", '[ "switchboard" ]').replace("[gdrive]", "[ gdrive ]  # drive")
+               .replace("[[timers]]", "[[ timers ]]"))
+    assert spelled.count("[[ timers ]]") == 2
+    data = tomllib.loads(make_config.convert(spelled, mac_home="/Users/someone", home="/home/hibernaut",
+                                             max_concurrency=2))
+    assert make_config.still_live(data) == []
+    assert data["switchboard"]["enabled"] is False and data["gdrive"]["enabled"] is False
+    assert [t["enabled"] for t in data["timers"]] == [False, False]
+
+
+def test_anything_left_on_after_conversion_stops_the_run(make_config: ModuleType, tmp_path: Path) -> None:
+    # Dotted keys and inline tables have no header to put the override under.
+    source, target = tmp_path / "mac.toml", tmp_path / "linux.toml"
+    source.write_text('gdrive.enabled = true\ntimers = [{ name = "idle-work", interval_seconds = 180 }]\n\n'
+                      '[runtime]\nmax_concurrency = 5\n')
+    assert make_config.main([str(source), str(target)]) == 1
+    assert not target.exists()
+    assert make_config.main([str(source), str(target), "--live"]) == 0
+    assert make_config.still_live(tomllib.loads(target.read_text())) == ["gdrive", "timers[0] idle-work"]

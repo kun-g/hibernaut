@@ -9,6 +9,8 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHECKOUT="$(cd "$HERE/../.." && pwd)"
 HB_USER=hibernaut
+# Other services' accounts on codex-lab-sg-1: hb is never installed for them.
+RESERVED_USERS=(root ledger)
 DRY_RUN=0 ENABLE=1 START=0 GEMINI=0
 # hb calls `gh pr checks --json`, which gh has since 2.50.0; Ubuntu 24.04's own package is 2.45.0.
 GH_MIN=2.50.0
@@ -44,6 +46,9 @@ run() { if [ "$DRY_RUN" = 1 ]; then printf '+'; printf ' %q' "$@"; printf '\n'; 
 
 [ "$(uname -s)" = Linux ] || die "Linux only; on macOS Hibernaut runs from launchd (deploy/ccpeer, run-supervisor.sh)"
 [ "$(id -u)" != 0 ] || die "run as the account that runs Hibernaut, not root"
+for reserved in "${RESERVED_USERS[@]}"; do
+  [ "$HB_USER" != "$reserved" ] || die "--user $HB_USER is reserved for another service on this host; hb runs as its own account"
+done
 [ "$(id -un)" = "$HB_USER" ] || die "this installs for $HB_USER but runs as $(id -un); run it as $HB_USER (sudo -iu $HB_USER), or pass --user"
 # Every path below comes from the passwd entry, not $HOME, so a borrowed HOME cannot point it at another user's files.
 HB_HOME="$(getent passwd "$HB_USER" | cut -d: -f6)"
@@ -113,10 +118,12 @@ local_token "$CONF/collaboration-hub.token"
 
 check_secrets
 
-# Every https://github.com/<owner>/<repo> fetch and push goes through the App helper; nothing else is asked.
+# Every https://github.com/<owner>/<repo> fetch and push goes through the App helper; nothing else is asked. The
+# helper is named by absolute path, so git finds it without PATH (install-github-app-broker.sh first pointed it at
+# /opt/hibernaut-github-app/bin, for the clones made before this checkout existed; from here on it follows the checkout).
 # Written to this user's own file by path: never whatever --global resolves to.
 run git config --file "$GITCONFIG" --replace-all credential.https://github.com.helper ''
-run git config --file "$GITCONFIG" --add credential.https://github.com.helper hibernaut
+run git config --file "$GITCONFIG" --add credential.https://github.com.helper "$BIN_LINK/git-credential-hibernaut"
 run git config --file "$GITCONFIG" credential.https://github.com.useHttpPath true
 
 for unit in "$HERE"/systemd/*.service "$HERE"/systemd/*.timer; do
