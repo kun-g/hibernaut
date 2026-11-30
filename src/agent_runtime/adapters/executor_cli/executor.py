@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -21,6 +22,7 @@ from agent_runtime.adapters.executor_cli.process import (
     target_events,
 )
 from agent_runtime.adapters.executor_cli.worktree import OrcaWorktreeManager, WorkspaceIsolationError
+from agent_runtime.adapters.gitlab_merge_mcp import merge_client_env, merge_launch
 from agent_runtime.adapters.memory_fs import baseline_segments
 from agent_runtime.adapters.storage_sqlite.terminals import SQLiteTerminalBindingStore
 from agent_runtime.core.models import (
@@ -110,9 +112,11 @@ class LocalCLIExecutor:
         bound_workdir: str | Path | None = None,
         readonly: bool = False,
         host_mcp_profile: Path | None = None,
+        gitlab_merge_profile: Path | None = None,
     ) -> None:
         self._bound_workdir = Path(bound_workdir).resolve() if bound_workdir is not None else None
         self._readonly = readonly
+        self._gitlab_merge_profile = gitlab_merge_profile
         self._host_mcp_profile = host_mcp_profile
         self._orca_workspace = orca_workspace
         self._visible = visible_runner or OrcaVisibleRunner(bindings=terminal_bindings)
@@ -201,32 +205,39 @@ class LocalCLIExecutor:
             )
         env = dict(os.environ)
         env.update(template.env)
-        if self._host_mcp_profile is not None and Path(template.command).name in {"claude", "codex"}:
-            try:
-                raw, native_id = self._selected_args(template, session)
-                args = await asyncio.to_thread(injected_args, self._host_mcp_profile, template.command,
-                                               raw, workdir, env)
-            except (OSError, ValueError, TimeoutError, subprocess.SubprocessError):
-                return Emit(messages=("Host MCP configuration could not be verified",), session_id=session_id,
-                            status="failed")
+        async with contextlib.AsyncExitStack() as stack:
+            raw, native_id = self._selected_args(template, session)
+            args = list(raw)
+            client = Path(template.command).name
+            if client in {"claude", "codex"}:
+                if self._gitlab_merge_profile is not None:
+                    env = merge_client_env(env)
+                try:
+                    if self._host_mcp_profile is not None:
+                        args = await asyncio.to_thread(injected_args, self._host_mcp_profile, template.command,
+                                                       args, workdir, env)
+                    if self._gitlab_merge_profile is not None:
+                        args = await stack.enter_async_context(merge_launch(
+                            self._gitlab_merge_profile, f"hb/{client}/{inbox_id}", session_id,
+                            template.command, args, workdir, env, caps.permissions))
+                except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                    return Emit(messages=("Host MCP configuration could not be verified",), session_id=session_id,
+                                status="failed")
             cli_args = render_cli_args(args, prompt=prompt, executor_session_id=native_id)
-        else:
-            cli_args = self._render_cli_args(template, prompt=prompt, session=session)
+            proc = await asyncio.create_subprocess_exec(
+                template.command,
+                *cli_args,
+                cwd=str(workdir),
+                env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
 
-        proc = await asyncio.create_subprocess_exec(
-            template.command,
-            *cli_args,
-            cwd=str(workdir),
-            env=env,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-
-        stdout_bytes, stderr_bytes, returncode = await self._wait_with_interrupt(
-            proc,
-            caps=caps,
-            timeout_seconds=template.timeout_seconds,
-        )
+            stdout_bytes, stderr_bytes, returncode = await self._wait_with_interrupt(
+                proc,
+                caps=caps,
+                timeout_seconds=template.timeout_seconds,
+            )
 
         stdout = stdout_bytes.decode("utf-8", errors="replace").strip()
         stderr = stderr_bytes.decode("utf-8", errors="replace").strip()

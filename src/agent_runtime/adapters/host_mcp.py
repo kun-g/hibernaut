@@ -231,6 +231,19 @@ def connect(profile: Path, name: str, *, permission_prompt: bool = False) -> Non
                             "input": {"type": "object"}}, "required": ["tool_name", "input"]},
         }
     server_name = name_for(profile) + "_approval" if permission_prompt else name
+    def dispatch(tool: object, arguments: object) -> dict[str, Any]:
+        if permission_prompt:
+            return _permission_reply(profile, tool, arguments)
+        return ask(str(profile / "host.sock"), {
+            "grant": read_private_token(profile / "grant"), "service": name,
+            "tool": tool, "arguments": arguments,
+        })
+
+    serve_stdio(server_name, [definition], dispatch)
+
+
+def serve_stdio(server_name: str, definitions: list[dict[str, Any]],
+                dispatch: Callable[[object, object], dict[str, Any]]) -> None:
     for line in sys.stdin.buffer:
         msg = request_of(line)
         if msg is None:
@@ -252,16 +265,10 @@ def connect(profile: Path, name: str, *, permission_prompt: bool = False) -> Non
         elif method == "ping":
             reply["result"] = {}
         elif method == "tools/list":
-            reply["result"] = {"tools": [definition]}
+            reply["result"] = {"tools": definitions}
         elif method == "tools/call":
             try:
-                if permission_prompt:
-                    reply["result"] = _permission_reply(profile, params.get("name"), params.get("arguments"))
-                else:
-                    reply["result"] = ask(str(profile / "host.sock"), {
-                        "grant": read_private_token(profile / "grant"), "service": name,
-                        "tool": params.get("name"), "arguments": params.get("arguments"),
-                    })
+                reply["result"] = dispatch(params.get("name"), params.get("arguments"))
             except (OSError, ValueError):
                 reply["result"] = error("Host MCP unavailable")
         else:

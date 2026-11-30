@@ -22,6 +22,9 @@ class AutoModePermissionAdapter:
             "schedule_timer",
             "send_message",
             "fetch_status",
+            # Only the opt-in GitLab profile exposes these tools. The center approves and executes the merge.
+            "gitlab.request_merge",
+            "gitlab.merge_status",
             "orca.agent.launch",
             "code_reviewer.launch",
             "sde.launch",
@@ -158,15 +161,21 @@ class ProxyBytesResponse:
     headers: dict[str, str]
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
 class CredentialProxyClient:
     # Agent runtime holds zero real secrets; external proxy injects credentials per service_name.
     # `token` only authenticates this process to the local proxy; it grants nothing upstream by itself.
     def __init__(self, proxy_base_url: str, timeout_seconds: float = 15.0, *, token: str | None = None,
-                 headers: dict[str, str] | None = None) -> None:
+                 headers: dict[str, str] | None = None, allow_redirects: bool = True) -> None:
         self._proxy_base_url = proxy_base_url.rstrip("/")
         self._timeout_seconds = timeout_seconds
         self._token = token
         self._headers = dict(headers or {})
+        self._open = urllib.request.urlopen if allow_redirects else urllib.request.build_opener(_NoRedirect).open
 
     def call_service(
         self,
@@ -194,7 +203,7 @@ class CredentialProxyClient:
             headers["Authorization"] = f"Bearer {self._token}"
         req = urllib.request.Request(url=url, data=data, method=method.upper(), headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout_seconds) as resp:  # noqa: S310
+            with self._open(req, timeout=self._timeout_seconds) as resp:  # noqa: S310
                 return ProxyBytesResponse(int(resp.status), resp.read(), dict(resp.headers.items()))
         except urllib.error.HTTPError as exc:
             # A refusal from the proxy is a business result for the caller, not a transport failure.
