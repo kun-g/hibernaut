@@ -60,7 +60,7 @@ def _node_daemon(tmp_path: Path, runner_id: str, repo: Path, *, max_concurrent: 
             executor_id="slow",
             driver_kind="custom",
             command=py,
-            args=("-c", "import time; time.sleep(10)"),
+            args=("-c", "import pathlib, sys, time; pathlib.Path(sys.argv[1]).touch(); time.sleep(10)", "{prompt}"),
         ),
     }
     return RunnerDaemon(cfg, drivers=drivers)
@@ -117,6 +117,7 @@ def test_stage2_multinode_affinity_offline_drift_interrupt_reclaim_and_epoch(tmp
         assert queried is not None and queried.run_id == "run_s2_1" and queried.status == "succeeded"
 
         # 3. Cross-network interrupt kills live subprocess on remote node
+        started = tmp_path / "slow-cli-started"
         slow_task = asyncio.create_task(
             hub.run(
                 RunRequest(
@@ -127,12 +128,16 @@ def test_stage2_multinode_affinity_offline_drift_interrupt_reclaim_and_epoch(tmp
                     work_key="gh#99",
                     executor_id="slow",
                     readonly=True,
-                    prompt="",
+                    prompt=str(started),
                     timeout_seconds=10.0,
                 )
             )
         )
-        await asyncio.sleep(0.25)
+        async with asyncio.timeout(10):
+            while not started.exists():
+                if slow_task.done():
+                    pytest.fail(f"CLI exited before interrupt: {slow_task.result()}")
+                await asyncio.sleep(0.01)
         ires = await hub.interrupt(InterruptRequest(run_id="run_s2_slow", reason="user_cancel", grace_seconds=0.5))
         assert ires.accepted is True
         assert ires.state == "cancelling"
@@ -148,7 +153,9 @@ def test_stage2_multinode_affinity_offline_drift_interrupt_reclaim_and_epoch(tmp
 
         # 5. 2A Offline affinity rule: stop vps-01 -> write task for gh#42 raises NodeAffinityOfflineError
         await vps_agent.stop()
-        await asyncio.sleep(0.15)
+        async with asyncio.timeout(3):
+            while any(node.runner_id == "vps-01" for node in hub.registry.list_online()):
+                await asyncio.sleep(0.01)
         with pytest.raises(NodeAffinityOfflineError):
             await hub.run(
                 RunRequest(
