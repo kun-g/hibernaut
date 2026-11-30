@@ -6,7 +6,8 @@
 # headless Orca the way hibernaut-orca.service does, then runs
 #   1. the Linux smoke tests (阶段 0 t2/t3) with the ccpeer pidDomain, GitHub App, config and unit tests,
 #   2. make_config on the Mac's config (when /mac/hibernaut.toml is mounted) and --check against the real workspace
-#      clone, with no stand-ins, plus the workspace tools' own tests on Linux,
+#      clone, with no stand-ins, then Dokploy through the credential proxy (dokploy_check.py), plus the workspace
+#      tools' own tests on Linux,
 #   3. one full ticket through the hb daemon (full_ticket.py),
 #   4. the same peer smoke test against ccpeer without the L1 fix, which must fail.
 set -euo pipefail
@@ -73,7 +74,8 @@ HB_ORCA_SMOKE=1 "${PYTEST[@]}" -v tests/integration/linux_orca_paths tests/integ
   tests/unit/ccpeer_pid_domain tests/integration/ccpeer_pid_domain tests/unit/github_app_broker \
   tests/unit/github_app_identity tests/integration/github_app_shim tests/unit/linux_make_config tests/unit/linux_units \
   tests/integration/linux_workspace_pull tests/integration/linux_install tests/integration/linux_broker_install \
-  tests/integration/linux_shadow_tokens tests/unit/shadow_switchboard_tokens || status=1
+  tests/integration/linux_shadow_tokens tests/unit/shadow_switchboard_tokens tests/integration/linux_dokploy_proxy_install \
+  tests/unit/dokploy_proxy tests/unit/dokploy_ops_env tests/unit/dokploy_config || status=1
 echo "== 2. the Linux config against the workspace clone"
 config="$HOME/linux-hibernaut.toml"
 python3 deploy/linux/make_config.py /mac/hibernaut.toml "$config" --home "$HOME" || status=1
@@ -89,6 +91,8 @@ PY
 out=$(PYTHONPATH=src python3 -m agent_runtime.app.main --config "$config" --check 2>&1) || true
 echo "$out"
 case "$out" in OK*) ;; *) status=1 ;; esac
+echo "-- Dokploy through the credential proxy, as the ops_tools inbox runs it"
+python3 deploy/linux/container/dokploy_check.py "$config" || status=1
 rm -f "$config"
 echo "-- the workspace tools hb runs, tested on Linux"
 (cd "$WS/runtime/tools/model_policy" && "${PYTEST[@]}" test_model_policy.py) || status=1

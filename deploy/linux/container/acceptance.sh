@@ -1,7 +1,8 @@
 #!/bin/bash
 # Container entry (as root): a CA and certificate for github.com, mapped to 127.0.0.1 by `docker run --add-host`, so
 # git talks to git_https_server.py exactly as to GitHub; the GitHub App broker, installed by
-# install-github-app-broker.sh and run as its own user; the checks that need another user (ledger); then run.sh as
+# install-github-app-broker.sh and run as its own user; the Dokploy credential proxy, installed by
+# deploy/dokploy-proxy/install.sh in front of fake_dokploy.py and run as its own user; the checks that need another user (ledger); then run.sh as
 # hibernaut. Nothing here leaves the container.
 set -euo pipefail
 ca=/root/ca; mkdir -p "$ca"; cd "$ca"
@@ -92,6 +93,34 @@ if [ "$before" = "$(sha256sum /home/ledger/.gitconfig)" ]; then echo "ok: ledger
 else echo "FAIL: ledger's ~/.gitconfig changed"; status=1; fi
 [ ! -e /home/ledger/.config/hibernaut ] || { echo "FAIL: install.sh wrote into ledger's home"; status=1; }
 
+echo "== 0b. as root: the Dokploy proxy under its own user, in front of a fake Dokploy"
+install -d -m 0700 /root/dokploy
+# The stand-in for the real API key: made here as root, never shown, never given to hibernaut.
+(umask 077; od -An -tx1 -N24 /dev/urandom | tr -d ' \n' > /root/dokploy/token)
+python3 /src/deploy/linux/container/fake_dokploy.py --port 18300 --token-file /root/dokploy/token \
+  --log /root/dokploy/requests.jsonl &
+dokploy_install=(/src/deploy/dokploy-proxy/install.sh --token-file /root/dokploy/token --hb-user hibernaut
+                 --base-url http://127.0.0.1:18300 --no-service)
+chmod 0644 /root/dokploy/token
+expect_fail "a Dokploy proxy install with a token others can read" "must be 0400 or 0600" "${dokploy_install[@]}"
+chmod 0400 /root/dokploy/token
+expect_fail "a Dokploy proxy install for ledger" "--hb-user ledger is reserved" "${dokploy_install[@]/#hibernaut/ledger}"
+expect_fail "a Dokploy proxy sending the token over plain http" "--base-url must be https" \
+  "${dokploy_install[@]:0:5}" --base-url http://dokploy.example.com --no-service
+"${dokploy_install[@]}"
+runuser -u hb-dokploy -- /opt/hibernaut-dokploy-proxy/bin/hibernaut-dokploy-proxy \
+  --config /etc/hibernaut-dokploy-proxy/proxy.env > /root/dokploy/proxy.log 2>&1 &
+for _ in $(seq 1 50); do curl -s -o /dev/null http://127.0.0.1:9200/ && break; sleep 0.2; done
+echo "dokploy proxy: token $(stat -c '%U %a' /etc/hibernaut-dokploy-proxy/token), dir $(stat -c '%U:%G %a' /etc/hibernaut-dokploy-proxy)," \
+  "hb copy $(stat -c '%U %a' "$H/.config/hibernaut/dokploy-proxy.token")"
+expect_fail "ledger reading the Dokploy token" "Permission denied" runuser -u ledger -- cat /etc/hibernaut-dokploy-proxy/token
+# Another local user that has seen the client token (it is in curl's argv while the script runs) is still refused.
+install -o ledger -m 0400 /etc/hibernaut-dokploy-proxy/client.token /home/ledger/seen.token
+expect_fail "ledger calling the proxy with hb's client token" "only the hb user" \
+  runuser -u ledger -- sh -c 'curl -s -H "x-api-key: $(cat /home/ledger/seen.token)" \
+    "http://127.0.0.1:9200/api/deployment.all?applicationId=app-1"; exit 1'
+rm -f /home/ledger/seen.token
+
 install -o hibernaut -g hibernaut -d "$H/git-remote"
 install -o hibernaut -g hibernaut -m 0600 /dev/null "$H/git-server.jsonl"
 install -o hibernaut -g hibernaut -m 0600 /dev/null "$H/issued-tokens"
@@ -99,5 +128,16 @@ python3 /src/deploy/linux/container/git_https_server.py --root "$H/git-remote" -
   --tokens "$H/issued-tokens" --log "$H/git-server.jsonl" --user hibernaut &
 cd "$H"
 runuser -u hibernaut -- env HOME="$H" /src/deploy/linux/container/run.sh "$@" || status=1
+echo "== after run.sh: what hibernaut held and what reached the fake Dokploy"
+if grep -rqF -- "$(cat /root/dokploy/token)" "$H" 2>/dev/null; then echo "FAIL: the Dokploy token is somewhere in $H"; status=1
+else echo "ok: the Dokploy token is nowhere in $H"; fi
+python3 - /root/dokploy/requests.jsonl <<'PY' || status=1
+import json, sys
+seen = [json.loads(line) for line in open(sys.argv[1])]
+reads = [r for r in seen if r["method"] == "GET" and r["path"].startswith("/api/deployment.all")]
+bad = [r for r in seen if not r["real_token"] or r["method"] != "GET"]
+print(f"fake Dokploy: {len(seen)} requests, {len(reads)} deployment reads, all GET with the real token: {not bad}")
+sys.exit(0 if reads and not bad else 1)
+PY
 echo "== exit $status"
 exit $status
