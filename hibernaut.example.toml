@@ -380,7 +380,7 @@ ci_timeout_seconds = 1800.0     # 等 CI 的上限；超时则挂起，批准后
 ci_poll_seconds = 30.0          # 兼容同步交付调用；SDE 用 webhook 唤醒，截止时重查
 merge_method = "squash"         # squash | merge | rebase
 max_handbacks = 2               # 合入主干出现版本号以外的冲突、或合入后检查失败时，交回同一 SDE 会话解决（手工解冲突后一律复审两次快照间的变更，检查失败后的修复按增量复审，之后自动续交付）的次数；超过后挂起等人，人批准后重新计数；0 = 直接挂起
-close_terminal = true           # 交付有证据后（PR 头即已推送且检查通过的提交；授权合并时须已合并）自动关闭 SDE 终端，并对 CLI 评审者（terminal = "orca"）每次评审后已关闭的终端再关一次兜底；先记下 SHA、PR 与可恢复会话 ID，worktree 不动
+close_terminal = true           # 默认 true：PR 交付已核实，或确认无需改动、无新提交且工作树干净时，退出可续接的 SDE 终端；有待处理工作或在线评审交流时保留。显式 false 可保留终端
 delete_branch = true            # PR 合并后删除远端源分支（不强推；已不存在算成功），worktree 回收时一并删除本地分支；false 则都保留
 issue_link = "refs"             # 任务来自 GitHub Issue 时 PR 正文开头的一行：closes = `Closes #<n>`（合并进默认分支后关闭 Issue）；refs = `Refs #<n>`（只关联，Issue 保持打开）；none = 不写。跨仓库写 <owner>/<repo>#<n>
 # PR 合并后任务自动结案：会话关闭并按回收门禁回收 worktree，被门禁拒绝时只发一条说明原因的通知

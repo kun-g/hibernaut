@@ -1,5 +1,6 @@
 from unittest.mock import AsyncMock, patch
 
+from agent_runtime.adapters.delivery import PRDelivery, parse_delivery
 from agent_runtime.adapters.executor_cli.orca import OrcaVisibleRunner, RoleReply
 from agent_runtime.adapters.storage_sqlite.terminals import SQLiteTerminalBindingStore, TerminalBinding
 from agent_runtime.core.models import Emit, SessionRef
@@ -15,17 +16,20 @@ class TestNoChangeTerminal(SDECase):
         other = TerminalBinding("other", "sde", "claude", str(self.wt), "other-terminal", "other-inc", "other-native")
         bindings.save(other)
 
-        for close, peers, native, should_exit in (
-            (True, [], "native", True),
-            (False, [], "native", False),
-            (True, ["active review"], "native", False),
-            (True, [], None, False),
+        for options, peers, native, hold in (
+            ({}, [], "native", ""),
+            (None, [], "native", ""),
+            ({"close_terminal": True}, [], "native", ""),
+            ({"close_terminal": False}, [], "native", "close_terminal is off"),
+            ({}, ["active review"], "native", "active review"),
+            ({}, [], None, "no resumable Claude Code session ID"),
         ):
-            with self.subTest(close=close, peers=peers, native=native):
+            with self.subTest(options=options, peers=peers, native=native):
                 binding = TerminalBinding("current", "sde", "claude", str(self.wt), "current-terminal", "inc", native)
                 bindings.save(binding)
                 orca.reset_mock()
-                delivery = self.delivery(close_terminal=close)
+                delivery = (PRDelivery(parse_delivery("projects.x.delivery", options, repo="o/r"), self.store)
+                            if options is not None else None)
                 executor = self.executor(delivery=delivery, terminal=runner, live_peers=lambda _: peers)
                 session = SessionRef(session_id="current", inbox_id="proj:x", executor_id="sde")
                 reply = RoleReply(data=report(code_change=False), native_session_id=native, handle="current-terminal")
@@ -36,17 +40,17 @@ class TestNoChangeTerminal(SDECase):
                 self.assertIn("finished without a code change", outcome.messages[0])
                 self.assertEqual(outcome.executor_session_id, native)
                 self.assertEqual(bindings.get("other"), other)
-                if should_exit:
+                if hold:
+                    self.assertIn(f"Terminal: kept current-terminal ({hold})", outcome.messages[0])
+                    orca.assert_not_awaited()
+                    self.assertEqual(bindings.get("current"), binding)
+                else:
                     self.assertIn("Terminal: closed current-terminal", outcome.messages[0])
                     saved = bindings.get("current")
                     self.assertIsNone(saved.handle)
                     self.assertEqual(saved.native_session_id, native)
                     self.assertEqual(await runner.release("current", self.wt), "no live terminal is bound to this session")
                     orca.assert_awaited_once_with("terminal", "close", "--terminal", "current-terminal", cwd=self.wt.resolve())
-                else:
-                    self.assertIn("Terminal: kept current-terminal", outcome.messages[0])
-                    orca.assert_not_awaited()
-                    self.assertEqual(bindings.get("current"), binding)
                 self.assertIsNone(self.store.get("task:1"))
                 self.assertEqual(self.gh_state().get("prs", []), [])
                 self.assertTrue(self.wt.is_dir())
