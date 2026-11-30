@@ -27,79 +27,186 @@ hb 用自己的系统用户 `hibernaut`：无 sudo，不在 docker 组，家目�
 | `hibernaut-magpie` | `magpie serve`（127.0.0.1:3425），GPT 模型的网关；它对 ChatGPT 的请求经 Lisa（`magpie-proxy.env`） |
 | `hibernaut-memory-model-proxy` | 记忆整理的模型出口（127.0.0.1:8797），`forward.py` 从 Mac 的 `~/.config/hibernaut/memory-model-proxy/` 拷来，里面没有密钥 |
 | `hibernaut` | `bin/run-hibernaut` → `scripts/run_updating.py`，和 Mac 一样自动快进 main |
-| `hibernaut-workspace-pull.timer` | 快进 `~/workspace` |
+| `hibernaut-workspace-pull.timer` | 快进 `~/workspace`；快进不了就失败并写明原因 |
 | `hibernaut-gemini-gateway`、`hibernaut-gemini-tunnel` | Gemini 的 MCP 入口和它的 Cloudflare 隧道。同一条隧道只能一端在跑，切换（第 4 阶段）时才用 `--with-gemini` 打开 |
 
-Drive 队列的凭据代理是系统服务，用 [`deploy/gdrive-proxy/install.sh`](../gdrive-proxy/README.md) 安装（要 sudo，`--hb-user hibernaut`）。
+GitHub App 的令牌签发方是系统服务，用 [`install-github-app-broker.sh`](install-github-app-broker.sh) 安装（要 sudo，见下节）。Drive 队列的凭据代理也是系统服务，用 [`deploy/gdrive-proxy/install.sh`](../gdrive-proxy/README.md) 安装（要 sudo，`--hb-user hibernaut`）。
 
 `bin/` 里的命令：
 
 | 命令 | 作用 |
 | :--- | :--- |
-| `gh` | 以 GitHub App 身份运行真正的 gh（`/usr/bin/gh`），见下节 |
-| `git-credential-hibernaut` | git 的凭据助手：`https://github.com/<owner>/<repo>` 用 App 的安装令牌 |
+| `gh` | 以 GitHub App 身份运行真正的 gh（`/usr/bin/gh`，2.50.0 以上），令牌来自签发方，见下节 |
+| `git-credential-hibernaut` | git 的凭据助手：访问 `https://github.com/<owner>/<repo>` 时，向签发方要 App 的安装令牌 |
 | `claude` | 读 `claude-proxy.env` 再启动 `~/.local/bin/claude`，让 Claude 只从 Lisa 出去；文件不在就拒绝启动，不会改走本机 IP |
 | `run-hibernaut` | systemd 的启动脚本：Switchboard 令牌来自 `hb.env`（0400，`EnvironmentFile=`），本机令牌读 `mcp-token`、`collaboration-hub.token`；不碰钥匙串 |
-| `workspace-pull` | 干净且在 main 上时 `git merge --ff-only`，否则跳过并说明原因 |
+| `workspace-pull` | 干净且在 main 上时 `git merge --ff-only`；做不到就退出码 1 并说明原因 |
 
 ## GitHub 身份：只有 App
 
-这台机器上不放任何个人令牌（Kun 2026-12-01 定）。hb 的交付（推送、开 PR、合并）、Steward 和 SDE 会话里的 `gh` 和 git，都以 App 身份进行：
+这台机器上不放任何个人令牌（Kun 2026-12-01 定）。hb 的交付（推送、开 PR、合并）、Steward 和 SDE 会话里的 `gh` 和 git，都以 App 身份进行。App 私钥只在一个单独的签发方手里，`hibernaut` 用户和它起的所有进程（包括 agent）都只拿到令牌：
 
-- `gh` 是本目录的 `bin/gh`。它从命令里找出目标仓库（`-R`、`repos/<owner>/<repo>` 接口路径、PR 链接、`GH_REPO`，最后是当前检出的 origin），用 App 私钥签 JWT，换一枚**只含这一个仓库**的安装令牌，以 `GH_TOKEN` 交给真正的 gh。gh 另用一个空的配置目录，碰不到任何别的登录。
-- git 经 `git-credential-hibernaut`（`install.sh` 写进 `~/.gitconfig`，带 `useHttpPath`）。
-- 实现在 `src/agent_runtime/app/github_app_identity.py`，签名复用 Switchboard 的纯标准库 RS256。每次调用是 hb 之外的一个短进程，hb 进程本身不读私钥；令牌缓存在 `~/.cache/hibernaut/github-app/`（0700 目录、0600 文件），剩余不到 15 分钟就换新的。私钥文件对组或其他人可读时拒绝使用。
-- 配置在 `~/.config/hibernaut/github-app.env`（模板 `config/github-app.env.example`）：App ID、私钥文件路径、允许的仓库所有者、真正的 gh 路径，可选的权限收窄。
-- 提交作者设成 App 的机器人账号：`git config --global user.name '<App 名>[bot]'`，`user.email '<bot 用户 ID>+<App 名>[bot]@users.noreply.github.com'`（两个值都是公开的，见 workspace `runtime/tools/agent_github_identity/config.json`）。
+- **签发方**（`hibernaut-github-app.service`，系统服务，用户 `hb-github-app`，代码 `src/switchboard/github_app_broker.py`）：
+  - 只有它能读私钥 `/etc/hibernaut-github-app/app.pem`（属主 `hb-github-app`，0400）。
+  - 代码拷在 root 所有的 `/opt/hibernaut-github-app`，不从 hb 能改的检出里运行。
+  - 在 `/run/hibernaut-github-app/broker.sock` 上收请求 `{"repo": "owner/name"}`，用 `SO_PEERCRED` 核对调用方的 uid：只答复 `ALLOWED_USERS`（`hibernaut`），同机的 `ledger` 等其他用户一律拒绝。
+  - 仓库所有者不在 `OWNERS` 里时拒绝，不问 GitHub；否则签 JWT，换一枚**只含这一个仓库**的安装令牌，在内存里缓存到过期前 10 分钟。
+  - 用 [`install-github-app-broker.sh`](install-github-app-broker.sh) 安装（sudo）。它先确认私钥文件是 0400 或 0600，否则停下；装好后用 `hibernaut` 身份验证读不到私钥。
+- **`gh`** 是本目录的 `bin/gh`：
+  - 从命令里找出目标仓库：`-R`、`repos/<owner>/<repo>` 接口路径、PR 链接、`GH_REPO`，最后是当前检出的 origin。
+  - 向签发方要该仓库的令牌，以 `GH_TOKEN` 交给真正的 gh。
+  - gh 另用一个空的配置目录，碰不到任何别的登录。
+- **git** 经 `git-credential-hibernaut` 向签发方要令牌。`install.sh` 把它写进 `hibernaut` 自己的 `~/.gitconfig`，带 `useHttpPath`。
+- **hb 这边的配置** `~/.config/hibernaut/github-app.env`（模板 `config/github-app.env.example`）是可选的，只写签发方的 socket 和真正的 gh 路径，里面没有任何秘密。签发方的配置在 `/etc/hibernaut-github-app/broker.env`（模板 `config/github-app-broker.env.example`）。
+- **提交作者**设成 App 的机器人账号：
+  - `git config --global user.name '<App 名>[bot]'`
+  - `git config --global user.email '<bot 用户 ID>+<App 名>[bot]@users.noreply.github.com'`
+  - 两个值都是公开的，见 workspace `runtime/tools/agent_github_identity/config.json`。
 
-PR 作者因此变成 App。`kun-g/hibernaut` 已有先例：PR #163 的作者和合并人都是 `app/lambdatheory-agent`，`pull_request` 触发的 CI 照常运行并通过；仓库的 `Main` 规则集是停用状态，`main` 没有分支保护（2026-12-01 读）。Switchboard 丢弃 Bot 写的评论，hb 用 App 发的评论不会回流成新事件。
+PR 作者因此变成 App。`kun-g/hibernaut` 已有先例（2026-12-01 读）：
+- PR #163 的作者和合并人都是 `app/lambdatheory-agent`，`pull_request` 触发的 CI 照常运行并通过。
+- 仓库的 `Main` 规则集是停用状态，`main` 没有分支保护。
+- Switchboard 丢弃 Bot 写的评论，所以 hb 用 App 发的评论不会回流成新事件。
 
-App 做不到的：在个人账号下建仓库（`gh repo create kun-g/...` 需要用户令牌）。Ash 的建仓工具（`[repo_tools]`）在这台机器上会失败，要在 Mac 上由 Kun 建，或者只在 App 装了的组织下建。
+App 做不到的：在个人账号下建仓库（`gh repo create kun-g/...` 需要用户令牌）。Ash 的建仓工具（`[repo_tools]`）在这台机器上会失败。要么在 Mac 上由 Kun 建，要么只在装了 App 的组织下建。
+
+### gh 要 2.50.0 以上
+
+hb 用 `gh pr checks --json name,state,bucket,link` 查合并前的检查。`--json` 是 gh 2.50.0 加的（cli/cli#9079），Ubuntu 24.04 自带的 gh 是 2.45.0，不能用。
+
+gh 要从 GitHub 自己的 apt 源装（之后 `apt upgrade` 会跟着升级）：
+
+```bash
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg >/dev/null
+sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+  | sudo tee /etc/apt/sources.list.d/github-cli.list >/dev/null
+sudo apt update && sudo apt install gh      # 已装 Ubuntu 的 2.45.0 时同样执行，会换成这个源的版本
+gh --version                               # 2.50.0 以上
+```
+
+`install.sh` 会检查这个版本，低于 2.50.0 或找不到 gh 都会停下。
 
 ## 出口：Claude 和 ChatGPT 都经 Lisa
 
-账号只从一个固定出口出去，和 Mac 上一样。`hibernaut-lisa-proxy` 读 `lisa-shadowsocks.json`（0600，模板 `config/lisa-shadowsocks.json.example`），在本机开 HTTP 代理；`claude-proxy.env` 和 `magpie-proxy.env` 指向它，`NO_PROXY` 留给本机的 magpie 和 hb。其他工具（git、uv、apt）直连。Claude Code 不接受 SOCKS 代理，所以本地开的是 HTTP 端口。
+账号只从一个固定出口出去，和 Mac 上一样。
+- `hibernaut-lisa-proxy` 读 `lisa-shadowsocks.json`（0600，模板 `config/lisa-shadowsocks.json.example`），在本机开 HTTP 代理。
+- `claude-proxy.env` 和 `magpie-proxy.env` 指向这个代理，`NO_PROXY` 留给本机的 magpie 和 hb。
+- 其他工具（git、uv、apt）直连。
+
+本地开的是 HTTP 端口，因为 Claude Code 不接受 SOCKS 代理。
+
+## 安装只动 hb 自己的用户
+
+同一台机器上还有 `ledger` 用户。`install.sh` 不碰别人的东西，遇到下面任何一种情况就停下、不写任何文件：
+- 运行它的用户不是 `--user`（默认 `hibernaut`）。
+- `HOME` 不是这个用户在 passwd 里的家目录。
+- 检出不在这个家目录里，或者属主不是这个用户。
+- `~/.config/hibernaut/` 里存放密钥的文件（`hb.env`、`mcp-token`、`collaboration-hub.token`、`lisa-shadowsocks.json`）属主不是这个用户，或者权限不是 0400 或 0600。
+- gh 低于 2.50.0。
+
+所有路径都从 passwd 取，不信 `HOME`。git 设置用 `git config --file <家目录>/.gitconfig` 写，不用 `--global`。
 
 ## Linux 版配置
 
-`make_config.py` 从 Mac 上的 `hibernaut.toml` 生成 Linux 版，注释和其余设置原样保留：家目录换成 `--home`，Homebrew 的 uv 换成 `~/.local/bin/uv`、其他 Homebrew 命令换成 `/usr/bin/`，`max_concurrency` 改成 `--max-concurrency`（默认 2，按 16 GB 内存定，以后改这一行即可），`[runner_pilot]` 关掉（试点 Runner 只支持 macOS）。还有 macOS 路径留下时报错、不写文件。
+`make_config.py` 从 Mac 上的 `hibernaut.toml` 生成 Linux 版，注释和其余设置原样保留。改动如下：
+- 家目录换成 `--home`。
+- Homebrew 的 uv 换成 `~/.local/bin/uv`，其他 Homebrew 命令换成 `/usr/bin/` 下的。
+- `max_concurrency` 改成 `--max-concurrency`（默认 2，按 16 GB 内存定，以后改这一行即可）。
+- `[runner_pilot]` 关掉（试点 Runner 只支持 macOS）。
+
+如果还有 macOS 路径留下，它报错、不写文件。
+
+**默认生成影子配置**：`[switchboard]` 和 `[gdrive]` 设成 `enabled = false`，每个 `[[timers]]` 也都关掉。影子演练时 Mac 上的 hb 还在跑，Linux 上的 hb 因此不从生产队列（GitHub、飞书、Drive）接单，也不自己按定时器派活，只跑发到它自己 `/events` 的单。切换（第 4 阶段）时，先停掉 Mac 上的 hb，再加 `--live` 重新生成，这三类开关就和 Mac 上一样。
 
 ```bash
 python3 deploy/linux/make_config.py ~/workspace/runtime/repos/hibernaut/hibernaut.toml /tmp/hibernaut.linux.toml \
-  --home /home/hibernaut --max-concurrency 2
+  --home /home/hibernaut --max-concurrency 2            # 切换时再加 --live
 ```
 
-在主机上放到 hb 检出里，跑 `PYTHONPATH=src python3 -m agent_runtime.app.main --config hibernaut.toml --check`。配置引用的 workspace 文件（如 Ash 的 `agents/ash/SKILL.md`、`runtime/tools/` 下的 `model_policy`、`idle_work`、`cursor_reviewer`）必须已经提交进 workspace 仓库，否则克隆里没有，`--check` 会指出缺哪个。
+在主机上把生成的文件放到 hb 检出里，跑 `PYTHONPATH=src python3 -m agent_runtime.app.main --config hibernaut.toml --check`。
+
+配置引用的 workspace 文件必须已经提交进 workspace 仓库：
+- Ash 的 `agents/ash/SKILL.md`
+- `runtime/tools/` 下的 `model_policy`、`idle_work`、`cursor_reviewer`
+- idle_work 调用的 `runtime/tools/autointake/autointake/presence.py`
+
+这些文件原来只在 Mac 的工作区里，已经放进 kun-g/workspace 的一个 PR，那个 PR 合并后克隆里才有。少了哪个，`--check` 都会指出来。
 
 空闲派活（`runtime/tools/idle_work`）在 Linux 上不判断人在不在电脑前，只看额度和负载（Kun 2026-12-01）。
 
+`hibernaut-workspace-pull.timer` 快进 `~/workspace`。快进不了时（不在 main、有本地改动、和 origin/main 分叉、fetch 失败），服务以退出码 1 失败，原因写在 journal 里，在 `systemctl --user --failed` 里能看到；不会悄悄停在旧版本。
+
 ## 第 2 阶段：上机步骤
 
-本阶段（第 1 阶段）一步也没在主机上做。顺序如下，标「Kun」的只能本人做：
+本阶段（第 1 阶段）一步也没在主机上做。按下面的顺序做，标「Kun」的只能本人做：
 
-1. 用 `ubuntu` 用户（sudo）：`adduser --disabled-password hibernaut`，`chmod 0700 /home/hibernaut`，`loginctl enable-linger hibernaut`；`apt install git python3 gh`；装 `cloudflared`（Cloudflare 的 apt 源）。
-2. 用 `hibernaut` 用户：装 uv，`uv python install 3.13`（得到 `~/.local/bin/python3.13`）；装 Claude Code（官方 `install.sh`）、`orca-server`（核对 SHA256 后解到 `~/.local/lib/orca-server`，`~/.local/bin/orca` 链到它的 `bin/orca-ide`）、`magpie-cli-linux-arm64`（核对 SHA256SUMS，放成 `~/.local/bin/magpie`）、shadowsocks-rust 的 `sslocal`、grok、cursor-agent。
-3. 克隆 `kun-g/workspace` 到 `~/workspace`，hb 检出到 `~/workspace/runtime/repos/hibernaut`，再克隆各项目检出（克隆要在第 5 步 App 私钥就位之后，走 App 身份）。
-4. `deploy/linux/install.sh`：建 `~/.config/hibernaut/` 下的空文件和模板（不写任何密钥），生成本机令牌，写 git 凭据助手，装并启用单元。`--dry-run` 先看一遍。
-5. Kun：在 App 设置页新生成一枚私钥，`scp` 到主机的 `~/.config/hibernaut/github-app.pem`，`chmod 0400`；填 `github-app.env` 的 App ID。确认 App 装在 `kun-g/workspace`（定时任务要推送，需要 contents 写）、`kun-g/hibernaut`、`kun-g/sure` 和其他纳管仓库上。验证：`~/.local/lib/hibernaut-bin/gh api repos/kun-g/hibernaut --jq .full_name`。
-6. Kun：把 Lisa 的 Shadowsocks 参数填进 `lisa-shadowsocks.json`；`claude` → `/login`（Mac 浏览器授权，码粘回）；`magpie accounts add codex`（同样把跳转地址粘回）；grok、cursor-agent 各登录一次。
-7. Kun：新签 Switchboard 的 relay 和 MCP 令牌、Dokploy 令牌、Drive 服务账号 key，写进 `hb.env`（0400）、`DOKPLOY_ENV_FILE`、Drive 代理安装参数；不复制 Mac 上的。
-8. `make_config.py` 生成配置，`--check` 通过后 `systemctl --user start hibernaut.service`；第 3 阶段的影子演练先不连 Switchboard 和 Drive。
+1. 用 `ubuntu` 用户（sudo）：
+   - `adduser --disabled-password hibernaut`，`chmod 0700 /home/hibernaut`，`loginctl enable-linger hibernaut`。
+   - `apt install git python3`。
+   - 按上面「gh 要 2.50.0 以上」从 GitHub 的 apt 源装 gh。
+   - 装 `cloudflared`（Cloudflare 的 apt 源）。
+2. 用 `hibernaut` 用户：
+   - 装 uv，`uv python install 3.13`（得到 `~/.local/bin/python3.13`）。
+   - 装 Claude Code（官方 `install.sh`）。
+   - 装 `orca-server`：核对 SHA256 后解到 `~/.local/lib/orca-server`，`~/.local/bin/orca` 链到它的 `bin/orca-ide`。
+   - 装 `magpie-cli-linux-arm64`：核对 SHA256SUMS，放成 `~/.local/bin/magpie`。
+   - 装 shadowsocks-rust 的 `sslocal`、grok、cursor-agent。
+3. Kun：
+   - 在 App 设置页新生成一枚私钥，`scp` 到主机，`chmod 0400`。
+   - 用 `ubuntu` 跑 `sudo deploy/linux/install-github-app-broker.sh --key <文件> --app-id <ID> --hb-user hibernaut`，装好后 `shred -u` 原文件。这一步要用 hb 的检出：先用 `ubuntu` 匿名克隆公开的 `kun-g/hibernaut`，或者等第 4 步克隆完再做。
+   - 确认 App 装在 `kun-g/workspace`（定时任务要推送，需要 contents 写）、`kun-g/hibernaut`、`kun-g/sure` 和其他纳管仓库上。
+4. 用 `hibernaut` 用户：
+   - 克隆 `kun-g/workspace` 到 `~/workspace`（走 App 身份）。
+   - hb 检出放到 `~/workspace/runtime/repos/hibernaut`，再克隆各项目的检出。
+   - 跑 `~/.local/lib/hibernaut-bin/gh api repos/kun-g/hibernaut --jq .full_name`，确认身份能用。
+5. 用 `hibernaut` 用户跑 `sudo -iu hibernaut deploy/linux/install.sh`，先加 `--dry-run` 看一遍。它会：
+   - 建 `~/.config/hibernaut/` 下的空文件和模板，不写任何密钥。
+   - 生成本机令牌。
+   - 写 git 凭据助手。
+   - 装并启用单元。
+6. Kun：
+   - 把 Lisa 的 Shadowsocks 参数填进 `lisa-shadowsocks.json`。
+   - `claude` → `/login`（在 Mac 浏览器里授权，把码粘回来）。
+   - `magpie accounts add codex`（同样把跳转地址粘回来）。
+   - grok、cursor-agent 各登录一次。
+7. Kun：新签 Switchboard 的 relay 和 MCP 令牌、Dokploy 令牌、Drive 服务账号 key，分别写进 `hb.env`（0400）、`DOKPLOY_ENV_FILE`、Drive 代理的安装参数。不要复制 Mac 上的。
+8. 用 `make_config.py` 生成影子配置，`--check` 通过后跑 `systemctl --user start hibernaut.service`，开始第 3 阶段的影子演练。切换时停掉 Mac 上的 hb，用 `--live` 重新生成配置。
 
 ## 验收容器
 
-`container/` 在本机容器里重跑第 1 阶段的验收，不登录、不碰任何主机：
+`container/` 在本机容器里重跑第 1 阶段的验收，不登录、不碰任何主机。镜像里的 gh 按上面的步骤从 GitHub 的 apt 源装，另有一个 `ledger` 用户扮演同机的其他用户。
 
 ```bash
 docker build -t hb-linux deploy/linux/container            # 另加 --platform linux/amd64 跑 x86_64
+git clone -q --branch <workspace 分支> <workspace 克隆> /path/ws   # 和服务器一样的真克隆
 docker run --rm -u root --add-host github.com:127.0.0.1 \
-  -v "$PWD":/src:ro -v <放 orca-server-linux-*.tar.gz 的目录>:/dist:ro \
+  -v "$PWD":/src:ro -v <放 orca-server-linux-*.tar.gz 的目录>:/dist:ro -v /path/ws:/ws:ro \
   [-v <Mac 的 hibernaut.toml>:/mac/hibernaut.toml:ro] hb-linux /src/deploy/linux/container/acceptance.sh
 ```
 
-`acceptance.sh` 在容器里给 `github.com` 签一张临时证书，起 `git_https_server.py`（只认假 GitHub API 发出的安装令牌），再以 `hibernaut` 身份跑 `run.sh`：
+`acceptance.sh` 先以 root 身份做下面这些：
+- 给 `github.com` 签一张临时证书。
+- 生成 App 私钥，用 `install-github-app-broker.sh` 装签发方，并以 `hb-github-app` 身份启动它。
+- 验证三件事必须被拒绝：私钥权限 0644 时安装；`ledger` 向签发方要令牌；`ledger` 读私钥。
+- 验证 `ledger` 运行 `install.sh` 会被拒绝，并且它的 `~/.gitconfig` 一字不变。
+- 起 `git_https_server.py`，它只认签发方经假 GitHub API 换来的安装令牌。
 
-1. Linux 冒烟测试：`tests/integration/linux_orca_paths`（建删 worktree、一次性终端、会话门禁、MCP 交接）和 `tests/integration/linux_orca_peer`（peer 交接；假会话像 Claude Code 一样只信任 pidDomain 相同的接收端），加上 ccpeer pidDomain 和 App 身份的测试。冒烟测试只在 Linux、`HB_ORCA_SMOKE=1` 且有 `orca` 时运行，CI 和 Mac 上跳过。
-2. 挂了 `/mac/hibernaut.toml` 时：生成 Linux 配置并 `--check`；缺的 workspace 文件用空文件顶上并逐个列出。
-3. `full_ticket.py`：真正的 hb 进程接一张单，Orca 建 worktree，假 Claude 在 Orca 终端里做 SDE 和评审，本地提交，经凭据助手推送到 `https://github.com/kun-g/demo.git`，经 `bin/gh` 开 PR、等检查、合并，逐项核对用的都是 App 的令牌、hb 日志里没有令牌。
-4. 把 ccpeer 改回写 `sys.platform` 再跑 peer 冒烟，必须失败，证明第 1 项确实检验了 pidDomain。
+然后以 `hibernaut` 身份跑 `run.sh`：
+
+1. 从 `/ws` 克隆 workspace 到 `~/workspace`，hb 检出放进它的 `runtime/repos/hibernaut`。`install.sh` 必须拒绝三种情况：密钥文件 0644、gh 2.45.0、`HOME` 不对。之后正式安装。
+2. Linux 冒烟测试：
+   - `tests/integration/linux_orca_paths`：建删 worktree、一次性终端、会话门禁、MCP 交接。
+   - `tests/integration/linux_orca_peer`：peer 交接；假会话像 Claude Code 一样，只信任 pidDomain 相同的接收端。
+   - 另外有 ccpeer pidDomain、签发方、App 身份、`make_config`、单元顺序、`workspace-pull`、`install.sh` 的测试。
+   - 冒烟测试只在 Linux 上、`HB_ORCA_SMOKE=1` 且有 `orca` 时运行，CI 和 Mac 上跳过。
+3. 挂了 `/mac/hibernaut.toml` 时：
+   - 生成影子配置，核对生产队列和定时器都关着。
+   - 对着 workspace 真克隆跑 `--check`，没有任何替身文件，缺什么就失败。
+   - 在 Linux 上跑 workspace 里 `model_policy` 和 `idle_work` 自己的测试。
+4. `full_ticket.py`：
+   - 真正的 hb 进程接一张单，Orca 建 worktree，假 Claude 在 Orca 终端里做 SDE 和评审，本地提交。
+   - 经凭据助手推送到 `https://github.com/kun-g/demo.git`；经 `bin/gh` 开 PR、等检查、合并。
+   - 逐项核对：`hibernaut` 读不到私钥；用的都是签发方给的 App 令牌；hb 日志里没有令牌。
+5. 把 ccpeer 改回写 `sys.platform`，再跑 peer 冒烟，必须失败。这证明第 2 步确实检验了 pidDomain。

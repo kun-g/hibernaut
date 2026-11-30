@@ -2,7 +2,8 @@
 # "peer"). Same PID namespace as those sessions, so the pidDomain both sides compute agrees (方案 B L1).
 [Unit]
 Description=ccpeer receiver for Hibernaut
-After=default.target
+# No After=default.target: WantedBy=default.target already orders default.target after this unit, and the reverse
+# order made a cycle at boot.
 
 [Service]
 Type=simple

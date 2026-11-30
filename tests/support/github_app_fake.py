@@ -4,8 +4,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import secrets
+import shutil
+import tempfile
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -102,6 +107,7 @@ class FakeGitHubAPI:
     expires_at: str = "2099-01-01T00:00:00Z"
     # Each issued token is appended here too, for a git server in another process that must accept it.
     tokens_file: Path | None = None
+    port: int = 0
 
     def __post_init__(self) -> None:
         api = self
@@ -148,7 +154,7 @@ class FakeGitHubAPI:
                         f.write(token + "\n")
                 return self._reply(201, {"token": token, "expires_at": api.expires_at})
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
         self._thread = threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.05},
                                         daemon=True)
 
@@ -163,3 +169,36 @@ class FakeGitHubAPI:
     def __exit__(self, *exc: object) -> None:
         self._server.shutdown()
         self._server.server_close()
+
+
+@contextmanager
+def running_broker(api: FakeGitHubAPI, *, allowed_uids: tuple[int, ...] | None = None,
+                   permissions: tuple[tuple[str, str], ...] = ()) -> Iterator[Path]:
+    """The GitHub App broker on a Unix socket in this process, holding api's key; yields the socket path."""
+    from switchboard.github_app_broker import Broker, BrokerConfig, load_key, serve
+
+    # A short directory: macOS caps Unix socket paths at 104 bytes.
+    root = Path(tempfile.mkdtemp(prefix="gab", dir="/tmp"))
+    try:
+        key_file = write_key(root / "app.pem", api.key)
+        config = BrokerConfig(app_id=api.app_id, key_file=key_file, owners=("kun-g", "lambdatheory"),
+                              allowed_uids=(os.getuid(),) if allowed_uids is None else allowed_uids,
+                              socket_path=root / "broker.sock", api_url=api.url, permissions=permissions)
+        started = threading.Event()
+        servers: list[Any] = []
+
+        def ready(server: Any) -> None:
+            servers.append(server)
+            started.set()
+
+        thread = threading.Thread(target=serve, args=(Broker(config, load_key(key_file)),),
+                                  kwargs={"ready": ready}, daemon=True)
+        thread.start()
+        assert started.wait(10), "broker did not start"
+        try:
+            yield config.socket_path
+        finally:
+            servers[0].shutdown()
+            thread.join(10)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)

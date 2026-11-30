@@ -137,8 +137,12 @@ RESOURCE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "tests/integration/github_app_shim/test_shim.py",
             "tests/integration/linux_orca_paths/test_orca_paths.py",
             "tests/integration/linux_orca_peer/test_orca_peer.py",
+            "tests/integration/linux_install/test_install.py",
+            "tests/integration/linux_workspace_pull/test_workspace_pull.py",
+            "tests/unit/github_app_broker/test_broker.py",
             "tests/unit/github_app_identity/test_identity.py",
             "tests/unit/linux_make_config/test_make_config.py",
+            "tests/unit/linux_units/test_units.py",
         ),
     ),
     (

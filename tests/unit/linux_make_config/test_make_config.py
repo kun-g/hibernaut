@@ -25,6 +25,23 @@ enabled = true
 [projects.demo]
 checkout = "/Users/someone"
 max_concurrency = 1
+
+[switchboard]
+enabled = true
+mode = "relay"
+
+[gdrive]
+proxy_url = "http://127.0.0.1:9100"
+enabled = true
+
+[[timers]]
+name = "idle-work"
+interval_seconds = 180
+
+[[timers]]
+name = "look-around"
+enabled = true
+interval_seconds = 86400
 """
 
 
@@ -49,6 +66,22 @@ def test_convert_moves_paths_and_runtime_settings(make_config: ModuleType) -> No
     assert data["runner_pilot"]["enabled"] is False
     assert data["projects"]["demo"] == {"checkout": "/home/hibernaut", "max_concurrency": 1}
     assert make_config.leftovers(out) == []
+
+
+def test_shadow_by_default_takes_no_production_work(make_config: ModuleType) -> None:
+    out = make_config.convert(MAC, mac_home="/Users/someone", home="/home/hibernaut", max_concurrency=2)
+    data = tomllib.loads(out)
+    assert data["switchboard"] == {"enabled": False, "mode": "relay"}
+    assert data["gdrive"] == {"enabled": False, "proxy_url": "http://127.0.0.1:9100"}
+    assert [(t["name"], t["enabled"]) for t in data["timers"]] == [("idle-work", False), ("look-around", False)]
+    assert "shadow: production queues and timers off" in out.splitlines()[0]
+
+
+def test_live_keeps_the_queues_and_timers_as_on_the_mac(make_config: ModuleType) -> None:
+    out = make_config.convert(MAC, mac_home="/Users/someone", home="/home/hibernaut", max_concurrency=2, live=True)
+    data = tomllib.loads(out)
+    assert data["switchboard"]["enabled"] is True and data["gdrive"]["enabled"] is True
+    assert [t.get("enabled", True) for t in data["timers"]] == [True, True]
 
 
 def test_leftover_macos_path_refuses_to_write(make_config: ModuleType, tmp_path: Path) -> None:

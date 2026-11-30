@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.support.github_app_fake import FakeGitHubAPI, make_key, write_key
+from tests.support.github_app_fake import FakeGitHubAPI, make_key, running_broker
 
 BIN = Path(__file__).resolve().parents[3] / "deploy" / "linux" / "bin"
 KEY = make_key()
@@ -16,7 +16,7 @@ KEY = make_key()
 
 @pytest.fixture
 def host(tmp_path: Path):
-    with FakeGitHubAPI(KEY, installed={"kun-g/hibernaut": 77}) as api:
+    with FakeGitHubAPI(KEY, installed={"kun-g/hibernaut": 77}) as api, running_broker(api) as broker:
         log = tmp_path / "gh.jsonl"
         real_gh = tmp_path / "real-gh"
         real_gh.write_text(
@@ -27,10 +27,9 @@ def host(tmp_path: Path):
             " 'github_token': 'GITHUB_TOKEN' in os.environ}) + '\\n')\n")
         real_gh.chmod(0o700)
         conf = tmp_path / "github-app.env"
-        conf.write_text(f"HIBERNAUT_GITHUB_APP_ID={api.app_id}\n"
-                        f"HIBERNAUT_GITHUB_APP_KEY_FILE={write_key(tmp_path / 'app.pem', KEY)}\n"
-                        f"HIBERNAUT_GITHUB_APP_OWNERS=kun-g\nHIBERNAUT_GITHUB_APP_GH={real_gh}\n"
-                        f"HIBERNAUT_GITHUB_APP_API_URL={api.url}\nHIBERNAUT_GITHUB_APP_CACHE={tmp_path / 'cache'}\n")
+        # The hb side knows only where the broker listens; the key stays with the broker.
+        conf.write_text(f"HIBERNAUT_GITHUB_APP_BROKER={broker}\nHIBERNAUT_GITHUB_APP_GH={real_gh}\n"
+                        f"HIBERNAUT_GITHUB_APP_GH_CONFIG={tmp_path / 'gh-config'}\n")
         env = {"PATH": f"{BIN}:{os.environ['PATH']}", "HOME": str(tmp_path), "HIBERNAUT_PYTHON": sys.executable,
                "HIBERNAUT_GITHUB_APP_CONFIG": str(conf), "GH_TOKEN": "inherited", "GITHUB_TOKEN": "inherited"}
         yield api, env, log
@@ -45,7 +44,7 @@ def test_gh_runs_the_real_gh_with_an_installation_token(host, tmp_path) -> None:
     done = subprocess.run(["gh", "pr", "list", "-R", "kun-g/hibernaut"], env=env, capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
     [call] = [json.loads(line) for line in log.read_text().splitlines()]
-    assert call == {"args": ["pr", "list", "-R", "kun-g/hibernaut"], "config": str(tmp_path / "cache" / "gh-config"),
+    assert call == {"args": ["pr", "list", "-R", "kun-g/hibernaut"], "config": str(tmp_path / "gh-config"),
                     "token": sha(api.issued[0]), "github_token": False}
 
 
@@ -63,7 +62,7 @@ def test_gh_for_a_repository_outside_the_owners_stops_before_gh(host) -> None:
     _api, env, log = host
     done = subprocess.run(["gh", "pr", "list", "-R", "someone/else"], env=env, capture_output=True, text=True)
     assert done.returncode == 1
-    assert "outside HIBERNAUT_GITHUB_APP_OWNERS" in done.stderr
+    assert "refused someone/else" in done.stderr and "outside" in done.stderr
     assert not log.exists()
 
 

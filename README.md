@@ -166,7 +166,7 @@ python3 scripts/run_updating.py --config hibernaut.toml
 | [`deploy/taskboard/`](deploy/taskboard/README.md) | Switchboard + Taskboard 同域子路径联合部署（`/switchboard`、`/taskboard`，Dokploy / Traefik 或 Caddy）、各服务独立 ref 与配置哈希的按需更新、路由切流与一键回滚、旧域名平滑下线 |
 | [`scripts/prepare_taskboard_deploy.py`](scripts/prepare_taskboard_deploy.py) | `render`：校验两份配置、生成 `TASKBOARD_MCP_TOKEN`（0600 文件，默认打码）、算配置哈希与切流状态；`smoke --base-url https://<域名>`：两个健康检查、`/taskboard/mcp` 无令牌 401、带令牌列出 7 个 `tb_*` 工具 |
 | [`deploy/ccpeer/`](deploy/ccpeer/README.md) | `ccpeer` 接收端的 launchd 常驻部署（登录自启、崩溃拉起）、运行时文件、同名接收端规则与手工排查命令；`handoff = "peer"` 的项目依赖它 |
-| [`deploy/linux/`](deploy/linux/README.md) | hb 在 Linux 主机（`codex-lab-sg-1`）上常驻：systemd 用户服务、GitHub App 身份的 `gh` 与 git 凭据助手、经 Lisa 出口的 Claude 与 magpie、Mac 配置转 Linux 版、容器验收与第 2 阶段上机步骤 |
+| [`deploy/linux/`](deploy/linux/README.md) | hb 在 Linux 主机（`codex-lab-sg-1`）上常驻：systemd 用户服务、GitHub App 身份的 `gh` 与 git 凭据助手（私钥只在独立用户的令牌签发方）、经 Lisa 出口的 Claude 与 magpie、Mac 配置转 Linux 版（默认影子配置）、容器验收与第 2 阶段上机步骤 |
 | [`docs/adr/`](docs/adr) | 架构决策记录 |
 
 ## 开发

@@ -4,7 +4,9 @@ hb (python -m agent_runtime.app.main) takes a task from /events, opens the SDE w
 fake Claude as SDE and as reviewer in Orca terminals, commits, then delivers as the GitHub App: git pushes to
 https://github.com/kun-g/demo.git (git_https_server.py, which accepts only App installation tokens) through
 deploy/linux/bin/git-credential-hibernaut, and gh (deploy/linux/bin/gh in front of tests/support/fake_gh.py) opens
-and merges the PR. The App's tokens come from a local fake GitHub API that checks the JWT against the App key.
+and merges the PR. The App's tokens come from the GitHub App broker, which acceptance.sh installed with
+install-github-app-broker.sh and runs as its own user: this process (the hb user) never sees the key and only holds
+its public half, to serve the fake GitHub API that checks the broker's JWTs.
 Prints one JSON line per check and exits non-zero when any fails.
 """
 from __future__ import annotations
@@ -22,7 +24,7 @@ from pathlib import Path
 
 HB = Path(os.environ.get("HB_CHECKOUT", Path.home() / "workspace/runtime/repos/hibernaut"))
 sys.path[:0] = [str(HB / "src"), str(HB)]
-from tests.support.github_app_fake import FakeGitHubAPI, make_key, write_key  # noqa: E402
+from tests.support.github_app_fake import FakeGitHubAPI, TestKey  # noqa: E402
 
 BIN = HB / "deploy/linux/bin"
 ROOT = Path.home() / "ticket"
@@ -30,6 +32,10 @@ REMOTES = Path(os.environ.get("HB_GIT_REMOTES", Path.home() / "git-remote"))
 TOKENS = Path(os.environ.get("HB_GIT_TOKENS", Path.home() / "issued-tokens"))
 SERVER_LOG = Path(os.environ.get("HB_GIT_LOG", Path.home() / "git-server.jsonl"))
 CONF = Path.home() / ".config/hibernaut"
+APP_PUBLIC = Path(os.environ.get("HB_APP_PUBLIC", Path.home() / "app-public.json"))
+APP_KEY = Path(os.environ.get("HB_APP_KEY", "/etc/hibernaut-github-app/app.pem"))
+BROKER = os.environ.get("HB_APP_BROKER", "/run/hibernaut-github-app/broker.sock")
+API_PORT = int(os.environ.get("HB_FAKE_API_PORT", "18080"))
 REPO = "kun-g/demo"
 FIXED = "def divide(a, b):\n    if b == 0:\n        raise ZeroDivisionError('b must not be zero')\n    return a / b\n"
 RESULTS: list[dict[str, object]] = []
@@ -72,14 +78,15 @@ def wait(predicate, seconds: float, what: str) -> bool:
 def main() -> int:
     shutil.rmtree(ROOT, ignore_errors=True)
     ROOT.mkdir(parents=True)
-    # Tokens of an earlier run belong to an App key that no longer exists.
-    shutil.rmtree(Path.home() / ".cache/hibernaut/github-app", ignore_errors=True)
     TOKENS.write_text("")
-    key = make_key(2048)
+    public = json.loads(APP_PUBLIC.read_text())
+    try:
+        APP_KEY.read_bytes()
+        key_hidden = "readable"
+    except PermissionError:
+        key_hidden = "permission denied"
+    check("hb's user cannot read the App key", key_hidden == "permission denied", f"{APP_KEY}: {key_hidden}")
     CONF.mkdir(mode=0o700, parents=True, exist_ok=True)
-    key_file = CONF / "github-app.pem"
-    key_file.unlink(missing_ok=True)
-    write_key(key_file, key)
     gh_log = ROOT / "gh-calls.jsonl"
     fake_gh = ROOT / "fake-gh"
     fake_gh.write_text(
@@ -90,11 +97,10 @@ def main() -> int:
         f"exec {sys.executable} {HB / 'tests/support/fake_gh.py'} \"$@\"\n")
     fake_gh.chmod(0o700)
 
-    with FakeGitHubAPI(key, installed={REPO: 4242}, tokens_file=TOKENS) as api:
-        (CONF / "github-app.env").write_text(
-            f"HIBERNAUT_GITHUB_APP_ID={api.app_id}\nHIBERNAUT_GITHUB_APP_KEY_FILE={key_file}\n"
-            f"HIBERNAUT_GITHUB_APP_OWNERS=kun-g\nHIBERNAUT_GITHUB_APP_GH={fake_gh}\n"
-            f"HIBERNAUT_GITHUB_APP_API_URL={api.url}\n")
+    key = TestKey(n=int(public["n"]), e=int(public["e"]), pem="")
+    with FakeGitHubAPI(key, app_id=str(public["app_id"]), installed={REPO: 4242}, tokens_file=TOKENS,
+                       port=API_PORT) as api:
+        (CONF / "github-app.env").write_text(f"HIBERNAUT_GITHUB_APP_BROKER={BROKER}\nHIBERNAUT_GITHUB_APP_GH={fake_gh}\n")
 
         # The remote, seeded directly on disk the way GitHub would already hold it.
         bare = REMOTES / f"{REPO}.git"
