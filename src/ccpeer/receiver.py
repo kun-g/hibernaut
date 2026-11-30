@@ -25,6 +25,7 @@ from ccpeer.sessions import (
     default_config_dirs,
     load_json,
     pid_alive,
+    pid_domain,
     registry_dirs,
     scan_registrations,
 )
@@ -142,6 +143,7 @@ class Receiver:
         self._server: socket.socket | None = None
         self._registered: list[Path] = []
         self._proc_start: str | None = None
+        self._pid_domain = pid_domain()
         self._started_ms = int(time.time() * 1000)
         self._session_id = str(uuid.uuid4())
 
@@ -250,7 +252,7 @@ class Receiver:
         reg: dict[str, Any] = {
             "pid": self.pid, "sessionId": self._session_id, "cwd": os.getcwd(), "startedAt": self._started_ms,
             "version": "ccpeer", "peerProtocol": PEER_PROTOCOL, "peerFeatures": [], "kind": "interactive",
-            "entrypoint": "cli", "pidDomain": sys.platform, "messagingSocketPath": self.socket_path,
+            "entrypoint": "cli", "pidDomain": self._pid_domain, "messagingSocketPath": self.socket_path,
             "name": self.config.name, "nameSource": "explicit", "nameSince": self._started_ms, "status": "idle",
             "updatedAt": now, "statusUpdatedAt": now, "standalone": True}
         if self._proc_start is not None:
@@ -260,7 +262,7 @@ class Receiver:
     def _register(self) -> None:
         # Rewritten on every heartbeat too, so a registration swept by someone else comes back.
         reg = self._registration()
-        key: dict[str, Any] = {"peerToken": self._token, "pidDomain": sys.platform}
+        key: dict[str, Any] = {"peerToken": self._token, "pidDomain": self._pid_domain}
         if self._proc_start is not None:
             key["procStart"] = self._proc_start
         for sdir in self.registry:

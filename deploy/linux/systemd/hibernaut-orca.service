@@ -1,0 +1,17 @@
+# Headless Orca: the terminals hb opens for SDE, reviewers, Steward and Ash. Terminals inherit this environment, not
+# hb's (方案 B L8): PATH puts the hb shims (gh as the GitHub App, claude through Lisa) first.
+[Unit]
+Description=Orca server for Hibernaut terminals
+After=network-online.target hibernaut-lisa-proxy.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PATH=@BIN@:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-%h/.config/hibernaut/orca.env
+ExecStart=%h/.local/bin/orca serve --bind 127.0.0.1 --no-pairing --supervise
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

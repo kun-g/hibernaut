@@ -1,0 +1,14 @@
+# Cloudflare tunnel for the Gemini gateway. One tunnel runs at one place: stop the Mac's before starting this (K11).
+[Unit]
+Description=Cloudflare tunnel for the Hibernaut Gemini gateway
+After=network-online.target hibernaut-gemini-gateway.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=cloudflared tunnel --no-autoupdate --config %h/.config/hibernaut/tunnel.yml --protocol http2 run
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

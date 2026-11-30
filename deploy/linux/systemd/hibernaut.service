@@ -1,0 +1,19 @@
+# Hibernaut itself, through scripts/run_updating.py (fast-forwards from origin/main and re-execs in place).
+# A first SIGTERM lets runs in progress drain; peer rounds stay with their sessions and are picked up after restart.
+[Unit]
+Description=Hibernaut
+After=network-online.target hibernaut-orca.service hibernaut-ccpeer.service hibernaut-magpie.service
+Wants=network-online.target hibernaut-orca.service hibernaut-ccpeer.service hibernaut-magpie.service
+
+[Service]
+Type=simple
+Environment=PATH=@BIN@:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=%h/.config/hibernaut/hb.env
+ExecStart=@CHECKOUT@/deploy/linux/bin/run-hibernaut
+KillMode=mixed
+TimeoutStopSec=15min
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

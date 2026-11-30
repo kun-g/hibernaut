@@ -1,0 +1,17 @@
+# ccpeer receiver "hibernaut": SDE and reviewer sessions in Orca terminals hand their results back to it (handoff =
+# "peer"). Same PID namespace as those sessions, so the pidDomain both sides compute agrees (方案 B L1).
+[Unit]
+Description=ccpeer receiver for Hibernaut
+After=default.target
+
+[Service]
+Type=simple
+Environment=PATH=@BIN@:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONPATH=@CHECKOUT@/src
+WorkingDirectory=%h
+ExecStart=/usr/bin/python3 -m ccpeer serve --as hibernaut --config-dir %h/.claude
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

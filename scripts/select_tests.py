@@ -49,6 +49,8 @@ STATIC_DEPS: dict[str, tuple[str, ...]] = {
         "src/agent_runtime/adapters/executor_whitebox/executor.py",
     ),
     "tests/integration/test_switchboard_relay.py": ("src/switchboard/relay_agent.py",),
+    # Runs deploy/linux/bin/gh and git-credential-hibernaut, which start `python -m agent_runtime.app.github_app_identity`.
+    "tests/integration/github_app_shim/test_shim.py": ("src/agent_runtime/app/github_app_identity.py",),
     "tests/unit/test_switchboard_bridge.py": ("src/switchboard/app.py",),
     "tests/unit/test_webhooks.py": ("src/agent_runtime/adapters/channels/channels.py",),
     "tests/unit/test_mcp_server.py": ("src/agent_runtime/adapters/channels/mcp_server.py",),
@@ -129,6 +131,16 @@ RESOURCE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
     ("deploy/ccpeer/**", ("tests/integration/test_ccpeer.py", "tests/unit/test_ccpeer.py")),
+    (
+        "deploy/linux/**",
+        (
+            "tests/integration/github_app_shim/test_shim.py",
+            "tests/integration/linux_orca_paths/test_orca_paths.py",
+            "tests/integration/linux_orca_peer/test_orca_peer.py",
+            "tests/unit/github_app_identity/test_identity.py",
+            "tests/unit/linux_make_config/test_make_config.py",
+        ),
+    ),
     (
         "schemas/taskboard/**",
         (

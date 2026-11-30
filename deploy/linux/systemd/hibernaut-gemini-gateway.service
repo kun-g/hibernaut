@@ -1,0 +1,12 @@
+# Gemini's MCP entry (OAuth in front of hb's MCP), reached through hibernaut-gemini-tunnel. Cut over at stage 4.
+[Unit]
+Description=Hibernaut Gemini MCP gateway
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I %h/.config/hibernaut/gemini_gateway.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

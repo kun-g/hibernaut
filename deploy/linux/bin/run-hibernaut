@@ -1,0 +1,16 @@
+#!/bin/sh
+# Starts hb under systemd (hibernaut.service), the Linux counterpart of the macOS run-supervisor.sh.
+# Secrets come from 0400 files, never a keychain: hb.env (Switchboard tokens) arrives through EnvironmentFile=, and the
+# local tokens hb itself checks are read here. scripts/run_updating.py keeps the checkout on origin/main.
+set -eu
+here=$(dirname "$(readlink -f "$0")")
+checkout=$(cd "$here/../../.." && pwd)
+conf="$HOME/.config/hibernaut"
+read_token() { [ -r "$1" ] || { echo "run-hibernaut: $1 is missing (deploy/linux/install.sh creates it)" >&2; exit 78; }; head -n1 "$1"; }
+: "${HIBERNAUT_MCP_TOKEN:=$(read_token "$conf/mcp-token")}"
+: "${HIBERNAUT_COLLABORATION_TOKEN:=$(read_token "$conf/collaboration-hub.token")}"
+: "${SWITCHBOARD_RELAY_TOKEN:?not set: put it in $conf/hb.env (mode 0400)}"
+: "${SWITCHBOARD_MCP_TOKEN:?not set: put it in $conf/hb.env (mode 0400)}"
+export HIBERNAUT_MCP_TOKEN HIBERNAUT_COLLABORATION_TOKEN SWITCHBOARD_RELAY_TOKEN SWITCHBOARD_MCP_TOKEN
+cd "$checkout"
+exec "${HIBERNAUT_PYTHON:-$HOME/.local/bin/python3.13}" scripts/run_updating.py --config "${HIBERNAUT_CONFIG:-hibernaut.toml}"

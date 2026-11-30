@@ -1,0 +1,14 @@
+#!/bin/sh
+# ~/workspace on this host only follows origin/main (Kun 2026-12-01): fast-forward when the checkout is clean, never
+# merge, commit or push. Jobs that write the workspace commit and push their own files.
+set -eu
+ws="${HIBERNAUT_WORKSPACE:-$HOME/workspace}"
+cd "$ws"
+branch=$(git symbolic-ref --quiet --short HEAD || echo detached)
+[ "$branch" = main ] || { echo "workspace-pull: on $branch, not main; skipped"; exit 0; }
+if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+  echo "workspace-pull: tracked files changed locally; skipped"; exit 0
+fi
+GIT_TERMINAL_PROMPT=0 git fetch --quiet --no-tags origin main
+GIT_TERMINAL_PROMPT=0 git merge --ff-only --quiet FETCH_HEAD || { echo "workspace-pull: origin/main is not a fast-forward; skipped"; exit 0; }
+echo "workspace-pull: at $(git rev-parse --short HEAD)"
