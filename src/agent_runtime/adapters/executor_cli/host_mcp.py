@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from agent_runtime.adapters.host_mcp import entry, name_for
+from agent_runtime.adapters.host_mcp import approval_entry, entry, name_for
 
 
 def native_entry_exists(command: str, alias: str, cwd: Path, env: Mapping[str, str]) -> bool:
@@ -27,8 +27,12 @@ def native_entry_exists(command: str, alias: str, cwd: Path, env: Mapping[str, s
     raise ValueError("could not inspect the client's existing MCP configuration")
 
 
-def install(profile: Path, client: str, alias: str) -> None:
-    spec = entry(profile, "scys")
+def install(profile: Path, client: str, alias: str, *, permission_prompt: bool = False) -> None:
+    if permission_prompt and client != "claude":
+        raise ValueError("the native permission prompt belongs to Claude Code")
+    if permission_prompt:
+        alias += "_approval"
+    spec = approval_entry(profile) if permission_prompt else entry(profile, "scys")
     if native_entry_exists(client, alias, Path.cwd(), os.environ):
         raise ValueError("MCP name already registered; use a free --name when registering the host profile")
     if client == "claude":

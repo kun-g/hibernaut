@@ -80,9 +80,10 @@ async def query(client, proc, cwd):
                                 arguments={"keyword": KEYWORD}, check_permissions=True, result_not_for_model=True)
 
 
-async def native_call(client, mode, env, cwd, profile):
+async def native_call(client, mode, env, cwd, profile, *, extra_args=()):
     args = (["app-server", "--stdio"] if client == "codex" else
             ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
+    args.extend(extra_args)
     if mode == "manual":
         proc = await asyncio.create_subprocess_exec(client, *args, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE,
                                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)

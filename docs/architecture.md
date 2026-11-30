@@ -501,4 +501,4 @@
 
 ## 本机主机级 MCP
 
-本地 CLI 执行器按 `[runtime] host_mcp_profile` 注入服务入口。手动客户端登记相同的 stdio 入口。客户端通过私有 Unix socket 把工具调用交给 `HostBroker`，后者校验本地 grant、具体工具名和参数，并经 `PermissionPort.check()` 判定。SCYS 仅开放 `contentSearch`。Codex 凭据代理使用现有 app-server 的控制协议、自己的临时只读线程与原生 MCP 注册，OAuth 刷新留在原 daemon。试点默认关闭。登记、配置作用域、限流和撤销见[本机 SCYS MCP 试点](host-mcp.md)。
+本地 CLI 执行器按 `[runtime] host_mcp_profile` 注入服务入口。手动客户端登记相同的 stdio 入口。客户端通过私有 Unix socket 把工具调用交给 `HostBroker`，后者校验本地 grant、具体工具名和参数，并经 `PermissionPort.check()` 判定。SCYS 仅开放 `contentSearch`。Codex 凭据代理使用现有 app-server 的控制协议、自己的临时只读线程与原生 MCP 注册，OAuth 刷新留在原 daemon。Claude 打印模式可显式使用独立的原生审批工具，把单次搜索询问传到前台 broker 的控制终端。批准只回答原请求，搜索仍经过相同的授权门禁。试点默认关闭。登记、配置作用域、限流和撤销见[本机 SCYS MCP 试点](host-mcp.md)。

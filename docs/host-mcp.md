@@ -46,11 +46,26 @@ args = ["exec", "{prompt}"]
 
 本机 `LocalCLIExecutor` 在启动或续接时给 Claude 合并 `--mcp-config`，给 Codex 追加单个服务器的 `-c` 配置。磁盘上的客户端配置继续由客户端管理；同名原有项优先。该试点针对本机原生 CLI 子进程。Runner、Orca 自管启动和角色专用执行器沿用各自的工具策略。
 
+## Claude 本人逐次审批
+
+交互式 Claude 在自己的界面显示权限提示。对于手动或 HB 模板启动的 `claude -p`，可以让同一台主机上的使用者在专用终端逐次决定 SCYS 搜索。先在该客户端项目目录、同一隔离 `CLAUDE_CONFIG_DIR` 下登记独立的原生审批工具；若已有审批处理器，继续使用原处理器。
+
+```sh
+python -m agent_runtime.app.main host-mcp install "$P" claude --approval-prompt
+python -m agent_runtime.app.main host-mcp serve "$P" --claude-approvals
+```
+
+Claude 每个打印模式进程只使用一个审批处理器。请将这个处理器限定在试点专用会话或执行器模板；它拒绝其他工具的询问。先在该隔离项目核对搜索入口指向本次 HB profile。
+
+在另一终端的 Claude 命令，或该项目 HB 的 `[executors.claude].args` 中显式添加 `--permission-prompt-tool mcp__hb_scys_approval__confirm`。自定义登记名时把 `hb_scys` 换成实际名称。审批工具必须登记在 Claude 启动时的项目目录和 profile。同名登记会报错。普通 `serve` 和其他执行器继续沿用自己的审批设置。
+
+Claude 只有在原生策略要求询问时才调用处理器。审批终端显示搜索词和本次确认码。输入确认码并回车仅批准这一次，直接回车拒绝；40 秒未答、关闭终端、撤权或其他工具的请求均拒绝。收到明确拒绝后结束该次请求。实际搜索仍须通过 HB 授权和 Codex 原生授权。关于原生交互见 [Claude 审批文档](https://code.claude.com/docs/en/agent-sdk/user-input)。
+
 ## 退出
 
 1. 执行 `python -m agent_runtime.app.main host-mcp revoke "$P"`。在途请求可能完成，后续请求被拒绝。停止前台 `serve` 进程。
 2. 从 HB 配置移除 `host_mcp_profile`，让后续启动退出试点。
-3. 在原 profile 和 Claude 的原项目目录执行 `claude mcp get hb_scys`、`codex mcp get hb_scys`。只移除仍指向本次 HB profile 的试点入口，命令分别是 `claude mcp remove hb_scys --scope local`、`codex mcp remove hb_scys`。使用自定义名称时换为登记名。保留原生 `scys-mcp` 及其账号授权。
+3. 在原 profile 和 Claude 的原项目目录执行 `claude mcp get hb_scys`、`codex mcp get hb_scys`。只移除仍指向本次 HB profile 的试点入口，命令分别是 `claude mcp remove hb_scys --scope local`、`codex mcp remove hb_scys`。使用自定义名称时换为登记名。如另登记了本人审批入口，再执行 `claude mcp remove hb_scys_approval --scope local`，并从模板移除对应的 `--permission-prompt-tool`。保留原生 `scys-mcp` 及其账号授权。
 
 ## 验证
 

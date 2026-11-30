@@ -78,7 +78,7 @@ curl -s localhost:8080/events -H 'Content-Type: application/json' -d @docs/dispa
 
 在 Claude Code 等客户端里接入 MCP：`python3 -m agent_runtime.app.main --mcp-stdio --config <hibernaut.toml>`；远程接入设 `mcp_enabled = true`，用 `Authorization: Bearer <HIBERNAUT_MCP_TOKEN>` 访问 `POST /mcp`。
 
-本机还可把已授权的 SCYS 搜索共享给手动启动和 HB 托管的 Claude Code、Codex。入口为 `python -m agent_runtime.app.main host-mcp`，安装与退出见[本机 SCYS MCP 试点](docs/host-mcp.md)。
+本机还可把已授权的 SCYS 搜索共享给手动启动和 HB 托管的 Claude Code、Codex。入口为 `python -m agent_runtime.app.main host-mcp`，Claude 打印模式可把逐次审批交给本机前台终端，安装与退出见[本机 SCYS MCP 试点](docs/host-mcp.md)。
 
 ## 配置
 

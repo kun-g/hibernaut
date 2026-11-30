@@ -66,3 +66,28 @@ def test_register_preserves_existing_profile(tmp_path):
     with pytest.raises((FileExistsError, ValueError)):
         register(tmp_path, tmp_path, "hb_scys")
     assert list(tmp_path.iterdir()) == []
+
+
+def test_operator_decision_never_dispatches_a_search(host):
+    broker, upstream = host
+    request = {"operation": "claude-confirm", "confirm_tool": "contentSearch", "tool": None}
+    assert call(broker, **request)["isError"]
+    broker.confirm = AsyncMock(return_value=True)
+    assert call(broker, **request, grant="wrong")["isError"]
+    assert call(broker, **{**request, "confirm_tool": "other"})["isError"]
+    broker.confirm.assert_not_awaited()
+    assert call(broker, **request) == {"approved": True}
+    broker.confirm.assert_awaited_once_with("query")
+    upstream.call.assert_not_awaited()
+
+
+def test_revoke_while_operator_is_deciding(host):
+    broker, upstream = host
+
+    async def confirm(keyword):
+        (broker.profile / "grant").unlink()
+        return True
+
+    broker.confirm = confirm
+    assert call(broker, operation="claude-confirm", confirm_tool="contentSearch", tool=None)["isError"]
+    upstream.call.assert_not_awaited()

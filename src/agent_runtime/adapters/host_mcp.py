@@ -13,7 +13,7 @@ import secrets
 import stat
 import sys
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -72,6 +72,12 @@ def register(profile: Path, codex_home: Path, name: str, origin: str = "https://
         grant.write(secrets.token_urlsafe(32))
 
 
+def approval_entry(profile: Path) -> dict[str, Any]:
+    return {"command": sys.executable, "args": [
+        "-I", "-m", "agent_runtime.app.main", "host-mcp", "claude-permission", str(private_profile(profile)),
+    ]}
+
+
 def entry(profile: Path, service: str) -> dict[str, Any]:
     return {"command": sys.executable, "args": [
         "-I", "-m", "agent_runtime.app.main", "host-mcp", "connect", str(private_profile(profile)), service,
@@ -108,11 +114,14 @@ def rate_limit(seconds: int) -> dict[str, Any]:
 
 
 class HostBroker:
-    def __init__(self, profile: Path, clients: dict[str, CodexCredentialProxyClient], permissions: PermissionPort):
+    def __init__(self, profile: Path, clients: dict[str, CodexCredentialProxyClient], permissions: PermissionPort,
+                 confirm: Callable[[str], Awaitable[bool]] | None = None):
         self.profile = profile
         self.clients = clients
         self.permissions = permissions
         self.lock = asyncio.Lock()
+        self.confirm_lock = asyncio.Lock()
+        self.confirm = confirm
 
     async def answer(self, line: bytes) -> dict[str, Any]:
         msg = request_of(line) or {}
@@ -124,7 +133,8 @@ class HostBroker:
             name = msg.get("service")
             service = SERVICES.get(name) if isinstance(name, str) else None
             args = msg.get("arguments")
-            if (not service or name not in self.clients or msg.get("tool") != service.tool
+            tool = msg.get("confirm_tool") if msg.get("operation") == "claude-confirm" else msg.get("tool")
+            if (not service or name not in self.clients or tool != service.tool
                     or not isinstance(args, dict) or set(cast(dict[str, Any], args)) != {"keyword"}):
                 return error("Action refused")
             keyword = cast(dict[str, Any], args).get("keyword")
@@ -133,6 +143,13 @@ class HostBroker:
             arguments = {"keyword": keyword, "pageSize": 1, "displayMode": 1}
             if self.permissions.check(f"{name}.{service.tool}", arguments).action != "allow":
                 return error("Host policy refused the call")
+            if "operation" in msg:
+                if msg["operation"] != "claude-confirm" or self.confirm is None or self.confirm_lock.locked():
+                    return error("No operator approval available")
+                async with self.confirm_lock:
+                    approved = await self.confirm(keyword)
+                    current = read_private_token(self.profile / "grant")
+                    return {"approved": approved and hmac.compare_digest(grant.encode(), current.encode())}
             if self.lock.locked():
                 return error("Another host search is in progress")
             async with self.lock:
@@ -166,12 +183,12 @@ class HostBroker:
 
 
 @contextlib.asynccontextmanager
-async def serving(profile: Path) -> AsyncGenerator[None]:
+async def serving(profile: Path, confirm: Callable[[str], Awaitable[bool]] | None = None) -> AsyncGenerator[None]:
     profile = private_profile(profile)
     registry = json.loads((profile / "registry.json").read_text())
     clients = {k: CodexCredentialProxyClient(Path(v["codex_home"]), profile, v["origin"]) for k, v in registry.items()}
     permissions = AutoModePermissionAdapter(allow_tools=frozenset(f"{k}.{SERVICES[k].tool}" for k in clients))
-    broker = HostBroker(profile, clients, permissions)
+    broker = HostBroker(profile, clients, permissions, confirm)
     path = profile / "host.sock"
     with (profile / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -184,9 +201,36 @@ async def serving(profile: Path) -> AsyncGenerator[None]:
                 await client.close()
 
 
-def connect(profile: Path, name: str) -> None:
+def _permission_reply(profile: Path, tool: object, raw: object) -> dict[str, Any]:
+    decision: dict[str, Any] = {"behavior": "deny", "message": "SCYS search was not approved"}
+    if tool == "confirm" and isinstance(raw, dict):
+        request = cast(dict[str, Any], raw)
+        if request.get("tool_name") == f"mcp__{name_for(profile)}__contentSearch":
+            arguments = request.get("input")
+            answer = ask(str(profile / "host.sock"), {
+                "grant": read_private_token(profile / "grant"), "service": "scys", "confirm_tool": "contentSearch",
+                "operation": "claude-confirm", "arguments": arguments,
+            })
+            if answer.get("approved") is True:
+                decision = {"behavior": "allow", "updatedInput": arguments}
+    return {"content": [{"type": "text", "text": json.dumps(decision)}]}
+
+
+def connect(profile: Path, name: str, *, permission_prompt: bool = False) -> None:
     profile = private_profile(profile)
     service = SERVICES[name]
+    definition: dict[str, Any] = {
+        "name": service.tool, "description": service.description, "annotations": {"readOnlyHint": True},
+        "inputSchema": {"type": "object", "properties": {"keyword": {"type": "string"}},
+                        "additionalProperties": False, "required": ["keyword"]},
+    }
+    if permission_prompt:
+        definition = {
+            "name": "confirm", "description": "Ask the operator about one SCYS search.",
+            "inputSchema": {"type": "object", "properties": {"tool_name": {"type": "string"},
+                            "input": {"type": "object"}}, "required": ["tool_name", "input"]},
+        }
+    server_name = name_for(profile) + "_approval" if permission_prompt else name
     for line in sys.stdin.buffer:
         msg = request_of(line)
         if msg is None:
@@ -204,20 +248,20 @@ def connect(profile: Path, name: str) -> None:
             version = params.get("protocolVersion")
             supported = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
             reply["result"] = {"protocolVersion": version if version in supported else supported[0],
-                               "capabilities": {"tools": {}}, "serverInfo": {"name": name, "version": "1"}}
+                               "capabilities": {"tools": {}}, "serverInfo": {"name": server_name, "version": "1"}}
         elif method == "ping":
             reply["result"] = {}
         elif method == "tools/list":
-            reply["result"] = {"tools": [{"name": service.tool, "description": service.description,
-                              "annotations": {"readOnlyHint": True},
-                              "inputSchema": {"type": "object", "properties": {"keyword": {"type": "string"}},
-                                              "additionalProperties": False, "required": ["keyword"]}}]}
+            reply["result"] = {"tools": [definition]}
         elif method == "tools/call":
             try:
-                reply["result"] = ask(str(profile / "host.sock"), {
-                    "grant": read_private_token(profile / "grant"), "service": name,
-                    "tool": params.get("name"), "arguments": params.get("arguments"),
-                })
+                if permission_prompt:
+                    reply["result"] = _permission_reply(profile, params.get("name"), params.get("arguments"))
+                else:
+                    reply["result"] = ask(str(profile / "host.sock"), {
+                        "grant": read_private_token(profile / "grant"), "service": name,
+                        "tool": params.get("name"), "arguments": params.get("arguments"),
+                    })
             except (OSError, ValueError):
                 reply["result"] = error("Host MCP unavailable")
         else:
