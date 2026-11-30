@@ -1837,6 +1837,9 @@ def start_switchboard(
 ) -> SwitchboardHandle | None:
     # audit reaches only the in-process Switchboard (Stage A); a relay's audits stay with the remote hub.
     if not link.enabled:
+        # Nothing connects, yet the tokens still leave the environment that executors and delivery checks inherit
+        # (a shadow hb on Linux must not hand production tokens to its agents). Changing [switchboard] needs a restart.
+        take_switchboard_secrets(environ)
         return None
     credentials = EnvCredentialBroker(take_switchboard_secrets(environ))
     if link.mode == "relay":

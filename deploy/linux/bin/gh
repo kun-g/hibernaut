@@ -1,0 +1,7 @@
+#!/bin/sh
+# gh as the GitHub App: hb, the Orca terminals and every agent on this host find this one first on PATH.
+# The installation token, for the one repository the command targets, comes from the GitHub App broker
+# (/run/hibernaut-github-app/broker.sock); this user never holds the App key. See deploy/linux/README.md.
+here=$(dirname "$(readlink -f "$0")")
+PYTHONPATH="$here/../../../src${PYTHONPATH:+:$PYTHONPATH}" exec "${HIBERNAUT_PYTHON:-/usr/bin/python3}" \
+  -m agent_runtime.app.github_app_identity gh "$@"

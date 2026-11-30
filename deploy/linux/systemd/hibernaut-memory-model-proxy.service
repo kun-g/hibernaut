@@ -1,0 +1,14 @@
+# Memory tidy's model route ([credential_proxy] url = http://127.0.0.1:8797): forwards one fixed request shape to
+# magpie with magpie's caller key, which never reaches hb. forward.py is copied from the Mac's ~/.config.
+[Unit]
+Description=Hibernaut memory tidy model proxy
+After=hibernaut-magpie.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.config/hibernaut/memory-model-proxy/forward.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
