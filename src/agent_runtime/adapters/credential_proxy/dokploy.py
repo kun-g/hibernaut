@@ -39,19 +39,27 @@ READS = frozenset({
     "docker.getContainers", "settings.health", "settings.getDokployVersion",
 })
 # The only keys that come back, at any depth. Settings that may hold a credential (env, buildArgs, passwords, git URLs,
-# registries, mounts, commands) are not here, and SECRET_FIELD drops whatever looks like one even if it were.
+# registries, mounts, commands) are not here, and SECRET_FIELD drops whatever looks like one even if it were. Nor is
+# free text (descriptions, deployment titles, error messages): a person or Dokploy may have put a token in it.
 FIELDS = frozenset({
     "projectId", "environmentId", "applicationId", "composeId", "postgresId", "mysqlId", "mariadbId", "mongoId",
     "redisId", "deploymentId", "domainId", "serverId", "containerId",
-    "name", "appName", "description", "title", "isDefault",
+    "name", "appName", "isDefault",
     "status", "state", "applicationStatus", "composeStatus", "databaseStatus",
     "createdAt", "startedAt", "finishedAt",
     "project", "environment", "environments", "applications", "compose", "postgres", "mysql", "mariadb", "mongo",
     "redis",
     "host", "port", "https", "path", "certificateType", "domainType",
     "image", "ports", "sourceType", "branch", "buildType", "autoDeploy",
-    "message", "code",
 })
+_ERROR_KINDS = {400: "bad_request", 401: "unauthorized", 403: "forbidden", 404: "not_found", 409: "conflict",
+                413: "too_large", 429: "rate_limited"}
+
+
+def error_summary(status: int) -> bytes:
+    # What goes back for an error, whatever Dokploy wrote: the status and its kind only.
+    kind = _ERROR_KINDS.get(status, "upstream_error" if status >= 500 else "client_error")
+    return json.dumps({"error": kind, "status": status}).encode()
 SECRET_FIELD = re.compile(r"(?i)pass|secret|token|key|credential|private|auth|env$|args|cert(?!ificateType)")
 _URL_CREDENTIALS = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@")
 
@@ -119,22 +127,34 @@ def load_config(path: Path) -> DokployProxyConfig:
     port = values.get("PORT", str(DEFAULT_PORT))
     if not port.isdigit() or not 0 < int(port) < 65536:
         raise DokployProxyError(f"{path}: PORT must be 1-65535, got {port!r}")
-    # Without a uid the proxy cannot tell hb from any other local user: it does not start.
-    uid = values.get("ALLOWED_UID", "")
-    if not uid.isdigit():
-        raise DokployProxyError(f"{path}: ALLOWED_UID must be the hb user's uid, got {uid!r}")
-    writer = values.get("WRITER_UID")
-    if writer is not None and (not writer.isdigit() or writer == uid):
-        raise DokployProxyError(f"{path}: WRITER_UID must be a uid other than ALLOWED_UID, got {writer!r}")
+    # Without a uid the proxy cannot tell hb from any other local user: it does not start. Compared as numbers, so
+    # one uid written two ways (01003 and 1003) cannot become a second account.
+    uid = _uid(values.get("ALLOWED_UID", ""))
+    if uid is None:
+        raise DokployProxyError(f"{path}: ALLOWED_UID must be the hb user's uid, got {values.get('ALLOWED_UID')!r}")
+    writer: int | None = None
+    if "WRITER_UID" in values:
+        writer = _uid(values["WRITER_UID"])
+        if writer is None or writer == uid:
+            raise DokployProxyError(f"{path}: WRITER_UID must be a uid other than ALLOWED_UID, "
+                                    f"got {values['WRITER_UID']!r}")
     return DokployProxyConfig(
         base_url=_check_base_url(values["BASE_URL"]),
-        allowed_uid=int(uid),
+        allowed_uid=uid,
         port=int(port),
-        writer_uid=int(writer) if writer is not None else None,
+        writer_uid=writer,
         token_file=Path(values.get("TOKEN_FILE", str(DEFAULT_DIR / "token"))),
         client_token_file=Path(values.get("CLIENT_TOKEN_FILE", str(DEFAULT_DIR / "client.token"))),
         writer_token_file=Path(values.get("WRITER_TOKEN_FILE", str(DEFAULT_DIR / "writer.token"))),
     )
+
+
+def _uid(text: str) -> int | None:
+    # ASCII digits only (str.isdigit also takes other scripts' digits), within what a uid can be; None otherwise.
+    if not re.fullmatch(r"[0-9]{1,10}", text):
+        return None
+    value = int(text)
+    return value if value < 2**32 - 1 else None
 
 
 def load_secret(path: Path, *, owner_uid: int) -> str:
@@ -188,6 +208,8 @@ def serve(config: DokployProxyConfig, *, real_token: str, client_token: str, wri
           uid_of: Callable[[Address, Address], int | None] = peer_uid) -> ThreadingHTTPServer:
     if (config.writer_uid is None) != (writer_token is None):
         raise DokployProxyError("a writer account needs both WRITER_UID and its token")
+    if config.writer_uid == config.allowed_uid:
+        raise DokployProxyError("WRITER_UID must be a uid other than ALLOWED_UID")
     # uid -> (its token, whether it may change anything)
     callers = {config.allowed_uid: (client_token.encode(), False)}
     if config.writer_uid is not None and writer_token is not None:
@@ -237,17 +259,21 @@ def serve(config: DokployProxyConfig, *, real_token: str, client_token: str, wri
                 with _opener.open(request, timeout=_TIMEOUT) as response:
                     status, raw = response.status, response.read(_MAX_RESPONSE_BYTES + 1)
             except urllib.error.HTTPError as exc:
-                status, raw = exc.code, exc.read(_MAX_RESPONSE_BYTES + 1)
-            except (urllib.error.URLError, OSError) as exc:
-                reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-                return self._reply(502, f"Dokploy unreachable: {type(reason).__name__}\n".encode())
+                exc.close()
+                return self._reply(exc.code, error_summary(exc.code), "application/json")
+            except (urllib.error.URLError, OSError):
+                return self._reply(502, json.dumps({"error": "unreachable", "status": 502}).encode(),
+                                   "application/json")
             if len(raw) > _MAX_RESPONSE_BYTES:
                 return self._reply(502, b"Dokploy answer too large\n")
+            if status >= 400:
+                return self._reply(status, error_summary(status), "application/json")
             try:
                 answer: object = json.loads(raw)
             except ValueError:
-                # Only what can be filtered goes back: an HTML error page may carry anything.
-                return self._reply(502, f"Dokploy answered {status} without JSON\n".encode())
+                # Only what can be filtered goes back.
+                return self._reply(502, json.dumps({"error": "not_json", "status": status}).encode(),
+                                   "application/json")
             self._reply(status, json.dumps(filtered(answer)).encode(), "application/json")
 
         do_GET = do_POST = _forward

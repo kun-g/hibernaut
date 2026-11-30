@@ -31,7 +31,7 @@ HB_UID, WRITER_UID, OTHER_UID = 1003, 1005, 1004
 
 APPLICATION = {
     "applicationId": "app-1", "name": "web", "appName": "web-x1", "applicationStatus": "done",
-    "description": "clone from https://deploy:hunter2@git.example.com/web.git",
+    "description": "clone from https://deploy:hunter2@git.example.com/web.git; key real-dokploy-token-123",
     "env": "DATABASE_URL=postgres://u:s3cret-env@db/web", "buildArgs": "NPM_TOKEN=s3cret-build",
     "password": "s3cret-pw", "customGitUrl": "https://u:s3cret-git@git.example.com/x.git",
     "registry": {"registryName": "r", "username": "bot", "password": "s3cret-registry"},
@@ -56,13 +56,17 @@ class FakeDokploy:
                                       "body": self.rfile.read(size).decode() if size else ""})
                 status, kind = 200, "application/json"
                 if "missing" in self.path:
-                    status, raw = 404, json.dumps({"message": "Application not found", "code": "NOT_FOUND"}).encode()
+                    # An error message is free text: Dokploy may echo anything into it, the token included.
+                    status, raw = 404, json.dumps({"message": f"Application not found ({REAL})",
+                                                   "code": "NOT_FOUND"}).encode()
                 elif "broken" in self.path:
                     status, kind, raw = 500, "text/html", b"<html>stack trace with s3cret-trace</html>"
                 elif self.path.startswith("/api/application.one"):
                     raw = json.dumps(APPLICATION).encode()
                 else:
-                    raw = json.dumps([{"deploymentId": "d1", "status": "done", "logPath": "/s3cret"}]).encode()
+                    raw = json.dumps([{"deploymentId": "d1", "status": "done", "logPath": "/s3cret",
+                                       "title": f"commit message with {REAL}",
+                                       "errorMessage": f"build failed: {REAL}"}]).encode()
                 self.send_response(status)
                 self.send_header("content-type", kind)
                 self.send_header("content-length", str(len(raw)))
@@ -121,12 +125,25 @@ def test_passwords_and_environment_variables_never_leave_the_proxy(upstream) -> 
     server, url = start(upstream)
     status, body = call(url, "/api/application.one?applicationId=app-1")
     server.shutdown()
-    assert status == 200 and "s3cret" not in body and "hunter2" not in body
+    assert status == 200 and "s3cret" not in body and "hunter2" not in body and REAL not in body
     assert json.loads(body) == {
         "applicationId": "app-1", "name": "web", "appName": "web-x1", "applicationStatus": "done",
-        "description": "clone from https://<redacted>@git.example.com/web.git",
         "environment": {"environmentId": "env-1", "name": "production"},
     }
+
+
+def test_free_text_never_leaves_the_proxy(upstream) -> None:
+    # Descriptions, deployment titles and error messages are written by people or echoed by Dokploy: a token in them
+    # would go out as it is, so none of them is on the list.
+    server, url = start(upstream)
+    reads = [call(url, "/api/deployment.all?applicationId=app-1"),
+             call(url, "/api/application.one?applicationId=app-1"),
+             call(url, "/api/application.one?applicationId=missing")]
+    server.shutdown()
+    assert [status for status, _ in reads] == [200, 200, 404]
+    assert all(REAL not in body for _, body in reads)
+    for free in ("description", "title", "message", "errorMessage", "code"):
+        assert free not in FIELDS
 
 
 def test_no_listed_field_looks_like_a_secret() -> None:
@@ -219,8 +236,9 @@ def test_upstream_errors_come_back_filtered(upstream) -> None:
     missing = call(url, "/api/application.one?applicationId=missing")
     broken = call(url, "/api/application.one?applicationId=broken")
     server.shutdown()
-    assert missing == (404, json.dumps({"message": "Application not found", "code": "NOT_FOUND"}))
-    assert broken[0] == 502 and "s3cret" not in broken[1]
+    # Errors come back as a fixed summary: the status and its kind, nothing Dokploy wrote.
+    assert missing == (404, json.dumps({"error": "not_found", "status": 404}))
+    assert broken == (500, json.dumps({"error": "upstream_error", "status": 500}))
 
 
 def test_peer_uid_reads_the_kernels_socket_table(tmp_path: Path) -> None:
@@ -271,6 +289,16 @@ def test_config_file(tmp_path: Path) -> None:
     ("BASE_URL=https://flashflock.com\n", "ALLOWED_UID"),
     ("BASE_URL=https://flashflock.com\nALLOWED_UID=\n", "ALLOWED_UID"),
     ("BASE_URL=https://flashflock.com\nALLOWED_UID=1003\nWRITER_UID=1003\n", "WRITER_UID"),
+    # The same uid written another way must not become a second account with write access.
+    ("BASE_URL=https://flashflock.com\nALLOWED_UID=1003\nWRITER_UID=01003\n", "WRITER_UID"),
+    ("BASE_URL=https://flashflock.com\nALLOWED_UID=01003\nWRITER_UID=1003\n", "WRITER_UID"),
+    ("BASE_URL=https://flashflock.com\nALLOWED_UID=1003\nWRITER_UID= 1003 \n", "WRITER_UID"),
+    ("BASE_URL=https://flashflock.com\nALLOWED_UID=1003\nWRITER_UID=+1003\n", "WRITER_UID"),
+    ("BASE_URL=https://flashflock.com\nALLOWED_UID=1003\nWRITER_UID=\u0661\u0660\u0660\u0663\n", "WRITER_UID"),
+    ("BASE_URL=https://flashflock.com\nALLOWED_UID=1003\nWRITER_UID=1e3\n", "WRITER_UID"),
+    ("BASE_URL=https://flashflock.com\nALLOWED_UID=-1\n", "ALLOWED_UID"),
+    ("BASE_URL=https://flashflock.com\nALLOWED_UID=1003 1005\n", "ALLOWED_UID"),
+    ("BASE_URL=https://flashflock.com\nALLOWED_UID=99999999999\n", "ALLOWED_UID"),
     ("BASE_URL=https://flashflock.com\nALLOWED_UID=1003\nALLOW_CHANGES=1\n", "ALLOW_CHANGES"),
 ])
 def test_a_config_that_would_leave_anything_open_is_refused(tmp_path: Path, text: str, message: str) -> None:
@@ -278,6 +306,21 @@ def test_a_config_that_would_leave_anything_open_is_refused(tmp_path: Path, text
     conf.write_text(text)
     with pytest.raises(DokployProxyError, match=message):
         load_config(conf)
+
+
+def test_one_uid_is_never_both_reader_and_writer(upstream) -> None:
+    config = DokployProxyConfig(base_url=upstream.url, allowed_uid=HB_UID, port=0, writer_uid=HB_UID)
+    with pytest.raises(DokployProxyError, match="WRITER_UID"):
+        serve(config, real_token=REAL, client_token=CLIENT, writer_token=WRITER)
+
+
+@pytest.mark.parametrize("text", ["BASE_URL=https://flashflock.com\n",
+                                  "BASE_URL=https://flashflock.com\nALLOWED_UID=1003\nWRITER_UID=01003\n"])
+def test_a_bad_uid_stops_the_proxy_from_starting(tmp_path: Path, capsys: pytest.CaptureFixture[str], text: str) -> None:
+    conf = tmp_path / "proxy.env"
+    conf.write_text(text)
+    assert main(["--config", str(conf)]) == 2
+    assert "UID" in capsys.readouterr().err
 
 
 def test_without_a_uid_the_proxy_does_not_start(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
