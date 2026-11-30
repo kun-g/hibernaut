@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -60,7 +61,7 @@ def _node_daemon(tmp_path: Path, runner_id: str, repo: Path, *, max_concurrent: 
             executor_id="slow",
             driver_kind="custom",
             command=py,
-            args=("-c", "import pathlib, sys, time; pathlib.Path(sys.argv[1]).touch(); time.sleep(10)", "{prompt}"),
+            args=("-c", "import time; print('ready', flush=True); time.sleep(10)"),
         ),
     }
     return RunnerDaemon(cfg, drivers=drivers)
@@ -117,7 +118,6 @@ def test_stage2_multinode_affinity_offline_drift_interrupt_reclaim_and_epoch(tmp
         assert queried is not None and queried.run_id == "run_s2_1" and queried.status == "succeeded"
 
         # 3. Cross-network interrupt kills live subprocess on remote node
-        started = tmp_path / "slow-cli-started"
         slow_task = asyncio.create_task(
             hub.run(
                 RunRequest(
@@ -128,13 +128,15 @@ def test_stage2_multinode_affinity_offline_drift_interrupt_reclaim_and_epoch(tmp
                     work_key="gh#99",
                     executor_id="slow",
                     readonly=True,
-                    prompt=str(started),
+                    prompt="",
                     timeout_seconds=10.0,
                 )
             )
         )
+        # The supervisor flushes child output to this run's log only after it starts watching the process.
+        logs = tmp_path / "logs_vps-01"
         async with asyncio.timeout(10):
-            while not started.exists():
+            while not any(p.read_bytes() == b"ready\n" for p in logs.glob("*/run_s2_slow.log")):
                 if slow_task.done():
                     pytest.fail(f"CLI exited before interrupt: {slow_task.result()}")
                 await asyncio.sleep(0.01)
@@ -143,6 +145,7 @@ def test_stage2_multinode_affinity_offline_drift_interrupt_reclaim_and_epoch(tmp
         assert ires.state == "cancelling"
         slow_res = await slow_task
         assert slow_res.status == "interrupted"
+        assert slow_res.exit_code in (-signal.SIGTERM, -signal.SIGKILL)
 
         # 4. conn_epoch anti-split-brain: second agent with same runner_id supersedes old with Close 4009
         mac_agent_new = RunnerRelayAgent(daemon=mac_daemon, hub_url=url, token="secret-relay-token")
