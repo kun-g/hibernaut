@@ -54,3 +54,35 @@ def test_metrics_validation_and_thread_safety() -> None:
     for t in threads:
         t.join()
     assert "hb_concurrent_total 500" in reg.render_prometheus()
+
+
+def test_registry_rejects_histogram_sample_name_collisions() -> None:
+    reg = MetricsRegistry()
+    reg.histogram("items", "Items")
+    with pytest.raises(ValueError, match="already registered"):
+        reg.gauge("items_count", "Clashes with the histogram count series")
+    reg2 = MetricsRegistry()
+    reg2.counter("jobs_sum", "Clashes with the histogram sum series")
+    with pytest.raises(ValueError, match="already registered"):
+        reg2.histogram("jobs", "Jobs")
+
+
+@pytest.mark.parametrize("name", ["hb_runs_total\n", "hb runs"])
+def test_metric_and_label_names_reject_trailing_newline(name: str) -> None:
+    reg = MetricsRegistry()
+    with pytest.raises(ValueError, match="invalid prometheus metric name"):
+        reg.counter(name, "Bad")
+    with pytest.raises(ValueError, match="invalid prometheus label name"):
+        reg.counter("hb_ok_total", "Bad label", (name,))
+
+
+def test_histogram_rejects_nan_bucket_and_exposes_zero_samples() -> None:
+    reg = MetricsRegistry()
+    with pytest.raises(ValueError, match="NaN"):
+        reg.histogram("hb_bad_seconds", "Bad", buckets=(1.0, float("nan")))
+    reg.histogram("hb_wait_seconds", "Wait", buckets=(1.0,))
+    text = reg.render_prometheus()
+    assert 'hb_wait_seconds_bucket{le="1"} 0' in text
+    assert 'hb_wait_seconds_bucket{le="+Inf"} 0' in text
+    assert "hb_wait_seconds_sum 0" in text
+    assert "hb_wait_seconds_count 0" in text

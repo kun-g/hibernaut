@@ -113,3 +113,37 @@ def test_formatter_instances_direct() -> None:
     assert json.loads(json_line)["event"] == "demo.error"
     text_line = TextLogFormatter(service="taskboard").format(record)
     assert "[taskboard]" in text_line
+
+
+def test_json_log_redacts_sensitive_fields_and_explicit_secrets_everywhere() -> None:
+    clear_log_context()
+    buf = io.StringIO()
+    configure_logging("hb", level="INFO", log_format="json", secrets=("S3CR3T_VALUE",), stream=buf)
+    logger = logging.getLogger("telemetry.test.fields")
+    with log_context(run_id="run_S3CR3T_VALUE"):
+        emit_event(
+            logger,
+            logging.INFO,
+            "run.finished",
+            "done",
+            err_kind="auth S3CR3T_VALUE",
+            fields={"token": "demoOpaqueValue", "password": 123456, "ratio": float("inf"), "attempt": 2},
+        )
+    line = buf.getvalue().strip()
+    payload = json.loads(line)
+    assert "S3CR3T_VALUE" not in line
+    assert "demoOpaqueValue" not in line
+    assert payload["password"] == "[REDACTED]"
+    assert payload["ratio"] == "inf"
+    assert payload["attempt"] == 2
+
+
+def test_configure_logging_rejects_bad_level_before_replacing_handlers() -> None:
+    root = logging.getLogger()
+    sentinel = logging.NullHandler()
+    root.handlers[:] = [sentinel]
+    with pytest.raises(ValueError, match="unsupported log level"):
+        configure_logging("hb", level="LOUD", stream=io.StringIO())
+    assert root.handlers == [sentinel]
+    configure_logging("hb", level="debug", stream=io.StringIO())
+    assert root.level == logging.DEBUG

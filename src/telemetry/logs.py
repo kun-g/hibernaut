@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import sys
 from collections.abc import Generator, Mapping, Sequence
@@ -11,7 +12,7 @@ from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import IO, Any, cast
 
-from telemetry.scrub import clip_message, scrub_text
+from telemetry.scrub import REDACTED, clip_message, is_sensitive_key, scrub_text
 
 DEFAULT_MAX_MESSAGE_CHARS = 500
 CONTEXT_FIELDS: tuple[str, ...] = (
@@ -73,19 +74,21 @@ def _clean_fields(
     secrets: tuple[str, ...],
     max_message_chars: int,
 ) -> dict[str, Any]:
+    def safe(text: str) -> str:
+        return clip_message(scrub_text(text, secrets=secrets), limit=max_message_chars)
+
     raw_msg = record.getMessage()
     if record.exc_info and record.exc_info[1] is not None:
         exc = record.exc_info[1]
         exc_line = f"{type(exc).__name__}: {exc}"
         raw_msg = f"{raw_msg} | {exc_line}" if raw_msg else exc_line
-    safe_msg = clip_message(scrub_text(raw_msg, secrets=secrets), limit=max_message_chars)
 
     entry: dict[str, Any] = {
         "ts": _utc_iso_ms(record.created),
         "level": record.levelname,
         "service": service,
-        "event": _record_event(record),
-        "msg": safe_msg,
+        "event": safe(_record_event(record)),
+        "msg": safe(raw_msg),
     }
 
     ctx = _CONTEXT.get()
@@ -94,15 +97,15 @@ def _clean_fields(
         if not isinstance(val, str) or not val:
             val = ctx.get(key)
         if isinstance(val, str) and val:
-            entry[key] = val
+            entry[key] = safe(val)
 
     duration_ms = getattr(record, "hb_duration_ms", None)
-    if isinstance(duration_ms, (int, float)) and not isinstance(duration_ms, bool):
+    if isinstance(duration_ms, (int, float)) and not isinstance(duration_ms, bool) and math.isfinite(duration_ms):
         entry["duration_ms"] = round(float(duration_ms), 2)
 
     err_kind = getattr(record, "hb_err_kind", None)
     if isinstance(err_kind, str) and err_kind.strip():
-        entry["err_kind"] = err_kind.strip()
+        entry["err_kind"] = safe(err_kind.strip())
 
     extra_fields = getattr(record, "hb_fields", None)
     if isinstance(extra_fields, Mapping):
@@ -111,13 +114,13 @@ def _clean_fields(
             k = str(raw_k)
             if k in entry or raw_v is None:
                 continue
-            if isinstance(raw_v, (int, float, bool)):
+            if is_sensitive_key(k):
+                entry[k] = REDACTED
+            elif isinstance(raw_v, bool) or (isinstance(raw_v, (int, float)) and math.isfinite(raw_v)):
                 entry[k] = raw_v
             else:
-                entry[k] = clip_message(
-                    scrub_text(str(raw_v), secrets=secrets),
-                    limit=max_message_chars,
-                )
+                # Strings, objects and inf/nan (json.dumps would emit non-standard Infinity/NaN).
+                entry[k] = safe(str(raw_v))
     return entry
 
 
@@ -193,6 +196,11 @@ def configure_logging(
     resolved_level: str | int = (
         level if level is not None else os.environ.get("HB_LOG_LEVEL", "INFO").strip().upper()
     )
+    # Validate before touching the root logger so a bad level leaves existing handlers in place.
+    if isinstance(resolved_level, str):
+        resolved_level = resolved_level.strip().upper()
+    if isinstance(resolved_level, str) and resolved_level not in logging.getLevelNamesMapping():
+        raise ValueError(f"unsupported log level {resolved_level!r}")
     formatter: logging.Formatter = (
         JsonLogFormatter(service=service, secrets=secrets, max_message_chars=max_message_chars)
         if fmt_name == "json"

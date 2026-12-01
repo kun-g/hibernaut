@@ -13,7 +13,7 @@ DEFAULT_BUCKETS: tuple[float, ...] = (0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 
 
 def _validate_metric_name(name: str) -> str:
-    if not _METRIC_NAME_RE.match(name):
+    if not _METRIC_NAME_RE.fullmatch(name):
         raise ValueError(f"invalid prometheus metric name: {name!r}")
     return name
 
@@ -22,7 +22,7 @@ def _validate_label_names(label_names: Sequence[str], *, reserved: Sequence[str]
     seen: set[str] = set()
     cleaned: list[str] = []
     for raw in label_names:
-        if not _LABEL_NAME_RE.match(raw) or raw.startswith("__") or raw in reserved:
+        if not _LABEL_NAME_RE.fullmatch(raw) or raw.startswith("__") or raw in reserved:
             raise ValueError(f"invalid prometheus label name: {raw!r}")
         if raw in seen:
             raise ValueError(f"duplicate prometheus label name: {raw!r}")
@@ -145,6 +145,8 @@ class Histogram:
         self.name = _validate_metric_name(name)
         self.help_text = help_text
         self.label_names = _validate_label_names(label_names, reserved=("le",))
+        if any(math.isnan(b) for b in buckets):
+            raise ValueError("histogram buckets must not be NaN")
         sorted_buckets = tuple(sorted(set(float(b) for b in buckets if not math.isinf(b))))
         if not sorted_buckets:
             raise ValueError("histogram requires at least one finite bucket")
@@ -153,6 +155,11 @@ class Histogram:
         self._counts: dict[tuple[str, ...], list[int]] = {}
         self._totals: dict[tuple[str, ...], int] = {}
         self._sums: dict[tuple[str, ...], float] = {}
+        if not self.label_names:
+            # Like an unlabelled Counter/Gauge, expose zero samples before the first observation.
+            self._counts[()] = [0] * len(self.buckets)
+            self._totals[()] = 0
+            self._sums[()] = 0.0
 
     def observe(self, value: float, *, labels: Mapping[str, str] | None = None) -> None:
         if math.isnan(value) or math.isinf(value):
@@ -192,16 +199,26 @@ class Histogram:
         return lines
 
 
+def _sample_names(metric: Counter | Gauge | Histogram) -> set[str]:
+    if isinstance(metric, Histogram):
+        return {metric.name, f"{metric.name}_bucket", f"{metric.name}_sum", f"{metric.name}_count"}
+    return {metric.name}
+
+
 class MetricsRegistry:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._metrics: dict[str, Counter | Gauge | Histogram] = {}
+        self._sample_names: set[str] = set()
 
     def _register(self, metric: Counter | Gauge | Histogram) -> None:
+        names = _sample_names(metric)
         with self._lock:
-            if metric.name in self._metrics:
+            # A histogram `x` and a gauge `x_count` would emit two families for one series name.
+            if metric.name in self._metrics or names & self._sample_names:
                 raise ValueError(f"metric already registered: {metric.name}")
             self._metrics[metric.name] = metric
+            self._sample_names |= names
 
     def counter(self, name: str, help_text: str, label_names: Sequence[str] = ()) -> Counter:
         metric = Counter(name, help_text, label_names)
