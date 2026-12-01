@@ -261,7 +261,7 @@ docker run --rm -u root --add-host github.com:127.0.0.1 \
 2. Linux 冒烟测试：
    - `tests/integration/linux_orca_paths`：建删 worktree、一次性终端、会话门禁、MCP 交接。
    - `tests/integration/linux_orca_peer`：peer 交接；假会话像 Claude Code 一样，只信任 pidDomain 相同的接收端。
-   - 另外有 ccpeer pidDomain、签发方、App 身份、`make_config`、单元顺序、`workspace-pull`、`install.sh`、签发方安装脚本、影子模式删令牌（`run-hibernaut` 和 `start_switchboard`）的测试。
+   - 另外有 ccpeer pidDomain 和 procStart（`tests/unit/ccpeer_proc_start/`：Linux 上取 `/proc/<pid>/stat` 第 22 字段，写成 `ps -o lstart` 时真实 Claude Code 报 hibernaut 不可达，影子演练实测）、签发方、App 身份、`make_config`、单元顺序、`workspace-pull`、`install.sh`、签发方安装脚本、影子模式删令牌（`run-hibernaut` 和 `start_switchboard`）的测试。
    - 冒烟测试只在 Linux 上、`HB_ORCA_SMOKE=1` 且有 `orca` 时运行，CI 和 Mac 上跳过。
 3. 用 `/mac/hibernaut.toml`：
    - 生成影子配置，核对生产队列和定时器都关着。
