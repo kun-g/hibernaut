@@ -27,5 +27,8 @@ command = "/opt/homebrew/bin/claude" # 绝对路径
 # model = "sonnet"                   # 不填 = CLI 的默认模型
 
 [relay]
-url = "ws://127.0.0.1:8790/ws/runner" # 固定为 127.0.0.1：加密隧道在本机的入口
+url = "ws://127.0.0.1:8790/ws/runner" # 隧道：127.0.0.1 是加密隧道在本机的入口
 token_file = "/Users/YOU/.config/hibernaut/runner-agent.token"
+# 直连（REMOTE.md「直连」）：换成 Hub 的私网主机名，并只信签发 Hub 证书的私有 CA。
+# url = "wss://hibernaut-host.example:8790/ws/runner"
+# ca_file = "/Users/YOU/.config/hibernaut/runner-hub-ca.pem"
