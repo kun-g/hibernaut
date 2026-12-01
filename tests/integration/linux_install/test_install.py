@@ -2,8 +2,10 @@
 and only with a gh new enough for `gh pr checks --json`. Linux only (the script refuses anything else)."""
 import getpass
 import os
+import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -11,6 +13,28 @@ import pytest
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / "deploy" / "linux" / "install.sh"
 HOME = Path(os.path.expanduser("~")).resolve()
+
+
+def cut_over_without_live_config() -> bool:
+    # install.sh reads hb.env from the account's own home (no override, by design) and stops when it sets
+    # SWITCHBOARD_* while this checkout's hibernaut.toml is not live: true on a cut-over host's task worktrees.
+    try:
+        env = (HOME / ".config" / "hibernaut" / "hb.env").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    if not re.search(r"^[ \t]*(?:export[ \t]+)?SWITCHBOARD_\w*[ \t]*=[ \t]*[^\s#]", env, flags=re.M):
+        return False
+    try:
+        config = tomllib.loads((ROOT / "hibernaut.toml").read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return True
+    return config.get("switchboard", {}).get("enabled") is not True
+
+
+past_token_check = pytest.mark.skipif(
+    cut_over_without_live_config(),
+    reason="this account's hb.env holds the Switchboard tokens and this checkout has no live hibernaut.toml",
+)
 
 pytestmark = [
     pytest.mark.skipif(not sys.platform.startswith("linux"), reason="install.sh runs on Linux only"),
@@ -31,6 +55,7 @@ def install(tmp_path: Path, *args: str, gh_version: str = "2.62.0", **env: str) 
     return subprocess.run([str(SCRIPT), "--dry-run", "--no-enable", *args], env=full, capture_output=True, text=True)
 
 
+@past_token_check
 def test_dry_run_for_this_account_writes_only_its_own_git_config(tmp_path) -> None:
     done = install(tmp_path, "--user", getpass.getuser())
     assert done.returncode == 0, done.stderr
@@ -57,6 +82,7 @@ def test_a_borrowed_home_is_refused(tmp_path) -> None:
     assert done.returncode == 1 and "run it in a login shell" in done.stderr
 
 
+@past_token_check
 @pytest.mark.parametrize(("version", "ok"), [("2.45.0", False), ("2.49.9", False), ("2.50.0", True), ("2.83.1", True)])
 def test_gh_must_have_pr_checks_json(tmp_path, version, ok) -> None:
     done = install(tmp_path, "--user", getpass.getuser(), gh_version=version)

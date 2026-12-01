@@ -54,6 +54,11 @@ def make_config() -> ModuleType:
     return module
 
 
+def no_hb_env(tmp_path: Path) -> list[str]:
+    # The default is this account's real hb.env, which holds the Switchboard tokens on a host after the cutover.
+    return ["--hb-env", str(tmp_path / "absent-hb.env")]
+
+
 def test_convert_moves_paths_and_runtime_settings(make_config: ModuleType) -> None:
     out = make_config.convert(MAC, mac_home="/Users/someone", home="/home/hibernaut", max_concurrency=2)
     data = tomllib.loads(out)
@@ -87,14 +92,14 @@ def test_live_keeps_the_queues_and_timers_as_on_the_mac(make_config: ModuleType)
 def test_leftover_macos_path_refuses_to_write(make_config: ModuleType, tmp_path: Path) -> None:
     source, target = tmp_path / "mac.toml", tmp_path / "linux.toml"
     source.write_text(MAC + '\n[extra]\napp = "/Applications/Thing.app"  # /Library/ in a comment is fine\n')
-    assert make_config.main([str(source), str(target)]) == 1
+    assert make_config.main([str(source), str(target), *no_hb_env(tmp_path)]) == 1
     assert not target.exists()
 
 
 def test_main_writes_owner_only_file(make_config: ModuleType, tmp_path: Path) -> None:
     source, target = tmp_path / "mac.toml", tmp_path / "linux.toml"
     source.write_text(MAC)
-    assert make_config.main([str(source), str(target), "--max-concurrency", "3"]) == 0
+    assert make_config.main([str(source), str(target), "--max-concurrency", "3", *no_hb_env(tmp_path)]) == 0
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
     assert tomllib.loads(target.read_text())["runtime"]["max_concurrency"] == 3
 
@@ -115,9 +120,9 @@ def test_anything_left_on_after_conversion_stops_the_run(make_config: ModuleType
     source, target = tmp_path / "mac.toml", tmp_path / "linux.toml"
     source.write_text('gdrive.enabled = true\ntimers = [{ name = "idle-work", interval_seconds = 180 }]\n\n'
                       '[runtime]\nmax_concurrency = 5\n')
-    assert make_config.main([str(source), str(target)]) == 1
+    assert make_config.main([str(source), str(target), *no_hb_env(tmp_path)]) == 1
     assert not target.exists()
-    assert make_config.main([str(source), str(target), "--live"]) == 0
+    assert make_config.main([str(source), str(target), "--live", *no_hb_env(tmp_path)]) == 0
     assert make_config.still_live(tomllib.loads(target.read_text())) == ["gdrive", "timers[0] idle-work"]
 
 
