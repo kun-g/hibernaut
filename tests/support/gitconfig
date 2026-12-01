@@ -8,3 +8,6 @@
 	auto = false
 [gc]
 	auto = 0
+[receive]
+	# git 2.43 (Ubuntu 24.04) starts `gc --auto` from receive-pack after every push, gc.auto = 0 or not; 2.54 does not.
+	autogc = false
