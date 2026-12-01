@@ -215,14 +215,16 @@ def test_interrupted_work_left_by_a_rollback_is_not_run_elsewhere(pilot: Deploym
 def test_an_unusable_relay_holds_the_pilot_inbox_and_nothing_else(pilot: Deployment) -> None:
     (pilot.root / "relay.token").chmod(0o644)
     pilot.write(enabled=True)
-    pilot.start_hb()
+    pilot.start_hb(fast_retry=True)
     waiting = pilot.check()
     pilot.assert_original_path(OTHER)
     assert pilot.status(waiting) == "pending" and not pilot.relay_open()
     assert "chmod 600" in pilot.hb_log.read_text()
     # Fixed: any reload opens it, and the held task runs.
     (pilot.root / "relay.token").chmod(0o600)
-    pilot.start_runner()
+    pilot.start_runner(fast_retry=True)
+    # The first dial must reach the closed relay before the reload lets the queued check run.
+    pilot.until(lambda: "relay connection lost" in pilot.runner_log.read_text())
     pilot.write(enabled=True, extra='[executors.extra]\ncommand = "true"\n')
     pilot.finished(waiting)
     assert pilot.runs()[-1]["emit_status"] == "done"

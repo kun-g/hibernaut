@@ -247,7 +247,7 @@ class PeerCase(unittest.IsolatedAsyncioTestCase):
                   "register_timeout": 5.0, "exit_timeout": 5.0, **overrides}
         return PeerHandoffConfig(**values)
 
-    def make_runner(self, db: SQLiteDatabase | None = None, **overrides) -> OrcaVisibleRunner:
+    def make_runner(self, db: SQLiteDatabase | None = None, *, trust_check=None, **overrides) -> OrcaVisibleRunner:
         db = db or self.db
         config = self.config(**overrides)
         return OrcaVisibleRunner(
@@ -255,6 +255,7 @@ class PeerCase(unittest.IsolatedAsyncioTestCase):
             handoff_root=self.root / "handoff",
             peer=PeerHandoff(config, SQLitePeerMailbox(db, config.receiver)),
             notify=lambda inbox, text: self.notes.append((inbox, text)),
+            trust_check=trust_check,
         )
 
     def profile(self) -> ClaudeCodeProfile:
@@ -262,11 +263,13 @@ class PeerCase(unittest.IsolatedAsyncioTestCase):
                                  timeout_seconds=20.0)
 
     async def converse(self, runner: OrcaVisibleRunner | None = None, *, session_id: str | None = "sess-1",
-                       prompt: str = "## Task requirements\ndivide must reject a zero divisor"):
+                       prompt: str = "## Task requirements\ndivide must reject a zero divisor",
+                       workspace: str | None = None):
         return await (runner or self.runner).converse(
             self.profile(), title="sde · task:1", workdir=self.workdir, prompt=prompt, schema=SDE_SCHEMA,
             role_args=("--allowedTools", "Read,Bash", "--append-system-prompt", "contract"),
             is_interrupted=lambda: False, session_id=session_id, schema_name="sde-report", inbox_id="proj:x",
+            workspace=workspace,
         )
 
     def tasks(self, session: FakeClaude) -> list[Incoming]:

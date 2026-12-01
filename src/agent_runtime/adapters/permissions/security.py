@@ -52,6 +52,10 @@ class AutoModePermissionAdapter:
             "dokploy.read",
             "dokploy.change",
             "dokploy.deploy",
+            # Offered only to the Steward of a project with [projects.<name>.release]: a staging tag deploys
+            # pre-release; a production tag is judged release.production, deferred below.
+            "release_tag",
+            "release.staging",
             # Each is granted per project in [projects.<name>.delivery] (open_pr, auto_merge); move one to the
             # defer list to also ask a person every time.
             "delivery.open_pr",
@@ -62,6 +66,7 @@ class AutoModePermissionAdapter:
         {
             "send_email",
             "deploy_production",
+            "release.production",
             "transfer_funds",
             "delete_resource",
             # Puts a queued memory proposal into effect; an agent approving its own would undo the queue.

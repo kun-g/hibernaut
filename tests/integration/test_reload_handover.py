@@ -121,15 +121,15 @@ class TestReloadKeepsServing(unittest.IsolatedAsyncioTestCase):
         self.assertLess(time.monotonic() - reload_started, 10)
         self.assertFalse(self.gate.exists())
 
+        # Queue the follow-up first so delivery in the other inbox witnesses progress past it.
+        status, follow_up = self.post(BLOCKED, "follow-up")
+        self.assertEqual(status, 202)
         status, other = self.post(OTHER, "other-1")
         self.assertEqual(status, 202)
         self.assertEqual(self.event_status(other["event_id"]), "pending")
         await self.wait_for(lambda: self.outbox(OTHER) == [("other-1 by gen 2", "sent")])
         self.assertIn(("other-1", "2"), self.runs())
 
-        status, follow_up = self.post(BLOCKED, "follow-up")
-        self.assertEqual(status, 202)
-        await asyncio.sleep(0.3)
         self.assertEqual(self.event_status(follow_up["event_id"]), "pending")
         self.assertNotIn("follow-up", [text for text, _ in self.runs()])
         self.assertEqual(self.event_status(blocked_id), "processing")
@@ -152,11 +152,10 @@ class TestReloadKeepsServing(unittest.IsolatedAsyncioTestCase):
         await self.reload(2)
         await self.reload(3)
 
-        self.assertEqual(self.post(OTHER, "other-3")[0], 202)
-        await self.wait_for(lambda: self.outbox(OTHER) == [("other-3 by gen 3", "sent")])
         status, follow_up = self.post(BLOCKED, "follow-up")
         self.assertEqual(status, 202)
-        await asyncio.sleep(0.3)
+        self.assertEqual(self.post(OTHER, "other-3")[0], 202)
+        await self.wait_for(lambda: self.outbox(OTHER) == [("other-3 by gen 3", "sent")])
         self.assertEqual(self.event_status(follow_up["event_id"]), "pending")
 
         self.gate.touch()

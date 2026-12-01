@@ -1,0 +1,9 @@
+{
+  "server": "LISA_HOST",
+  "server_port": 0,
+  "method": "LISA_CIPHER",
+  "password": "FILL_ON_THE_HOST",
+  "locals": [
+    {"local_address": "127.0.0.1", "local_port": 7890, "protocol": "http"}
+  ]
+}

@@ -126,6 +126,19 @@ class TestCoderReviewerExecutor(ReviewerCase):
         assert isinstance(outcome, Emit)
         self.assertIn("verdict=pass", outcome.messages[0])
 
+    def test_the_review_names_the_task_workspace_only_for_its_recorded_worktree(self):
+        # Linux trusts a reviewer's directory only as the worktree of the task named here; an explicit one never.
+        self.workspaces.reserve_creating(work_key="dev:1", repo_checkout=str(self.repo), workdir=str(self.repo), branch="feature")
+        self.workspaces.mark_ready("dev:1", workdir=str(self.repo), branch="feature")
+        executor = self.executor()
+        recorded = executor._review_input(
+            [event({"executor_id": "coder-reviewer", "text": "t", "review_of": "dev:1", "base_ref": "main"})], None)
+        self.assertEqual(recorded.workspace, "dev:1")
+        explicit = executor._review_input(
+            [event({"executor_id": "coder-reviewer", "text": "t", "review_of": "dev:1", "base_ref": "main",
+                    "explicit_workdir": str(self.repo)})], None)
+        self.assertEqual(explicit.workspace, "")
+
     async def test_missing_requirements_or_changes_are_rejected_before_launch(self):
         outcome = await self.executor().execute([event(self.payload(text=""))], None, self.caps)
         assert isinstance(outcome, Emit)

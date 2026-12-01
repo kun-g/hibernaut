@@ -1,0 +1,30 @@
+# GitHub App token broker (system service, user hb-github-app): the only process that reads the App key. hb's gh and
+# git credential helper ask it over /run/hibernaut-github-app/broker.sock and get a token for one repository.
+# Installed by deploy/linux/install-github-app-broker.sh, which copies the code to root-owned /opt.
+[Unit]
+Description=Hibernaut GitHub App token broker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hb-github-app
+Group=hb-github-app
+RuntimeDirectory=hibernaut-github-app
+RuntimeDirectoryMode=0755
+ExecStartPre=/opt/hibernaut-github-app/bin/hibernaut-github-app-broker --config /etc/hibernaut-github-app/broker.env --check
+ExecStart=/opt/hibernaut-github-app/bin/hibernaut-github-app-broker --config /etc/hibernaut-github-app/broker.env
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

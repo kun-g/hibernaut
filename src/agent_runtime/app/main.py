@@ -71,7 +71,7 @@ from agent_runtime.adapters.executor_cli.reclaim_sweep import (
     SweepTarget,
     WorktreeReclaimSweeper,
 )
-from agent_runtime.adapters.executor_cli.worktree import ReclaimResult
+from agent_runtime.adapters.executor_cli.worktree import ReclaimResult, task_worktree_refusal
 from agent_runtime.adapters.storage_sqlite.workspaces import WorkspaceRecord
 from agent_runtime.adapters.executor_cli.peer import DeveloperPeerResolver, registry_dirs
 from agent_runtime.adapters.executor_cli.claude_code import ClaudeCodeError
@@ -152,7 +152,8 @@ from agent_runtime.app.projects import (
     project_memory_key,
 )
 from agent_runtime.app.reload import ReloadStatus
-from agent_runtime.app.ops_tools import DokployTools
+from agent_runtime.app.ops_tools import DokployProxyClient, DokployTools
+from agent_runtime.app.release_tools import ReleaseTagTools
 from agent_runtime.app.repo_tools import DriveSources, RepoCreator
 from agent_runtime.app.system_tools import RuntimeStatus, SystemToolbox
 from agent_runtime.core.models import Event, InboxBinding, InboxRoute, NewEventPolicy
@@ -1253,7 +1254,10 @@ def build_daemon_from_config(
         # Instantiate all configured [executors.<id>] per project so AgentWorker can sticky-route.
         # Role executors are rebuilt with each config reload, so the next run uses the new profile and launcher.
         terminal_bindings = SQLiteTerminalBindingStore(daemon.db)
-        terminal_runner = OrcaVisibleRunner(bindings=terminal_bindings)
+        def _trust_check(workdir: Path, workspace: str) -> str | None:
+            return task_worktree_refusal(daemon.workspaces, workdir, workspace)
+
+        terminal_runner = OrcaVisibleRunner(bindings=terminal_bindings, trust_check=_trust_check)
 
         def _notify(inbox_id: str, text: str) -> None:
             daemon.outbox.enqueue(inbox_id, text, metadata={"kind": "peer_notice"})
@@ -1263,7 +1267,7 @@ def build_daemon_from_config(
 
         # Projects with handoff = "peer" share one runner; the receiver's inbox and cursor live outside any Run.
         peer_runner = OrcaVisibleRunner(
-            bindings=terminal_bindings, notify=_notify,
+            bindings=terminal_bindings, notify=_notify, trust_check=_trust_check,
             peer=PeerHandoff(config.peer, SQLitePeerMailbox(daemon.db, config.peer.receiver)),
         )
         cli_terminal = OrcaCommandTerminal()
@@ -1300,6 +1304,21 @@ def build_daemon_from_config(
                 workdir=role.workdir,
                 branch=role.branch,
                 group=_project_group,
+                release=_release_tools(project),
+            )
+
+        def _release_tools(project: ProjectConfig | None) -> ReleaseTagTools | None:
+            if project is None or project.release is None or project.delivery is None:
+                return None
+            delivery = project.delivery
+            return ReleaseTagTools(
+                project=project.name, repo=project.repo, checkout=str(Path(project.checkout).expanduser()),
+                inbox_id=project.inbox_id, config=project.release,
+                events_url=f"http://{config.channels.host}:{config.channels.port}/events",
+                # Queued when the deployment has come to something; the handler exists by then.
+                report=lambda event: daemon.handler.queue(event),
+                base_branch=delivery.base_branch, remote=delivery.remote,
+                git_command=delivery.git_command, gh_command=delivery.gh_command,
             )
 
         def _project_group(inbox_id: str) -> GroupRoster | None:
@@ -1393,6 +1412,9 @@ def build_daemon_from_config(
                         script=config.ops_tools.dokploy_script, workdir=bound.workdir,
                         staging=config.ops_tools.staging_environments, timeout=config.ops_tools.timeout_seconds,
                         allowed=lambda: targets.has_ops_tools(inbox),
+                        proxy=DokployProxyClient(url=config.ops_tools.dokploy_proxy_url,
+                                                 token_file=config.ops_tools.dokploy_proxy_token_file)
+                        if config.ops_tools.dokploy_proxy_url else None,
                     ) if bound.ops_tools else None,
                 ),
             )
@@ -1840,6 +1862,9 @@ def start_switchboard(
 ) -> SwitchboardHandle | None:
     # audit reaches only the in-process Switchboard (Stage A); a relay's audits stay with the remote hub.
     if not link.enabled:
+        # Nothing connects, yet the tokens still leave the environment that executors and delivery checks inherit
+        # (a shadow hb on Linux must not hand production tokens to its agents). Changing [switchboard] needs a restart.
+        take_switchboard_secrets(environ)
         return None
     credentials = EnvCredentialBroker(take_switchboard_secrets(environ))
     if link.mode == "relay":

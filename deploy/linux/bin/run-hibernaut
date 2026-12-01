@@ -1,0 +1,31 @@
+#!/bin/sh
+# Starts hb under systemd (hibernaut.service), the Linux counterpart of the macOS run-supervisor.sh.
+# Secrets come from 0400 files, never a keychain: hb.env (Switchboard tokens) arrives through EnvironmentFile=, and the
+# local tokens hb itself checks are read here. scripts/run_updating.py keeps the checkout on origin/main.
+# The Switchboard tokens belong to the cutover only: a live config ([switchboard] on) needs both, and a shadow config
+# (off) refuses to start while hb.env still holds any, since the shadow tasks run as this same user and could read it.
+set -eu
+here=$(dirname "$(readlink -f "$0")")
+checkout=$(cd "$here/../../.." && pwd)
+conf="$HOME/.config/hibernaut"
+python="${HIBERNAUT_PYTHON:-$HOME/.local/bin/python3.13}"
+config="${HIBERNAUT_CONFIG:-hibernaut.toml}"
+read_token() { [ -r "$1" ] || { echo "run-hibernaut: $1 is missing (deploy/linux/install.sh creates it)" >&2; exit 78; }; head -n1 "$1"; }
+: "${HIBERNAUT_MCP_TOKEN:=$(read_token "$conf/mcp-token")}"
+: "${HIBERNAUT_COLLABORATION_TOKEN:=$(read_token "$conf/collaboration-hub.token")}"
+export HIBERNAUT_MCP_TOKEN HIBERNAUT_COLLABORATION_TOKEN
+cd "$checkout"
+switchboard=$("$python" -I -c 'import sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    print("on" if tomllib.load(f).get("switchboard", {}).get("enabled", False) is True else "off")' "$config") \
+  || { echo "run-hibernaut: cannot read $config" >&2; exit 78; }
+if [ "$switchboard" = on ]; then
+  : "${SWITCHBOARD_RELAY_TOKEN:?not set: [switchboard] is on; put it in $conf/hb.env (mode 0400)}"
+  : "${SWITCHBOARD_MCP_TOKEN:?not set: [switchboard] is on; put it in $conf/hb.env (mode 0400)}"
+  export SWITCHBOARD_RELAY_TOKEN SWITCHBOARD_MCP_TOKEN
+else
+  held=$(env | sed -n 's/^\(SWITCHBOARD_[A-Za-z0-9_]*\)=..*/\1/p' | tr '\n' ' ')
+  [ -z "$held" ] || { echo "run-hibernaut: [switchboard] is off (shadow) but $conf/hb.env sets $held; remove them, they come back at the cutover (deploy/linux/README.md)" >&2; exit 78; }
+  for name in $(env | sed -n 's/^\(SWITCHBOARD_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$name"; done
+fi
+exec "$python" scripts/run_updating.py --config "$config"

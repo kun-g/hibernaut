@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -60,7 +61,7 @@ def _node_daemon(tmp_path: Path, runner_id: str, repo: Path, *, max_concurrent: 
             executor_id="slow",
             driver_kind="custom",
             command=py,
-            args=("-c", "import time; time.sleep(10)"),
+            args=("-c", "import time; print('ready', flush=True); time.sleep(10)"),
         ),
     }
     return RunnerDaemon(cfg, drivers=drivers)
@@ -132,12 +133,19 @@ def test_stage2_multinode_affinity_offline_drift_interrupt_reclaim_and_epoch(tmp
                 )
             )
         )
-        await asyncio.sleep(0.25)
+        # The supervisor flushes child output to this run's log only after it starts watching the process.
+        logs = tmp_path / "logs_vps-01"
+        async with asyncio.timeout(10):
+            while not any(p.read_bytes() == b"ready\n" for p in logs.glob("*/run_s2_slow.log")):
+                if slow_task.done():
+                    pytest.fail(f"CLI exited before interrupt: {slow_task.result()}")
+                await asyncio.sleep(0.01)
         ires = await hub.interrupt(InterruptRequest(run_id="run_s2_slow", reason="user_cancel", grace_seconds=0.5))
         assert ires.accepted is True
         assert ires.state == "cancelling"
         slow_res = await slow_task
         assert slow_res.status == "interrupted"
+        assert slow_res.exit_code in (-signal.SIGTERM, -signal.SIGKILL)
 
         # 4. conn_epoch anti-split-brain: second agent with same runner_id supersedes old with Close 4009
         mac_agent_new = RunnerRelayAgent(daemon=mac_daemon, hub_url=url, token="secret-relay-token")
@@ -148,7 +156,9 @@ def test_stage2_multinode_affinity_offline_drift_interrupt_reclaim_and_epoch(tmp
 
         # 5. 2A Offline affinity rule: stop vps-01 -> write task for gh#42 raises NodeAffinityOfflineError
         await vps_agent.stop()
-        await asyncio.sleep(0.15)
+        async with asyncio.timeout(3):
+            while any(node.runner_id == "vps-01" for node in hub.registry.list_online()):
+                await asyncio.sleep(0.01)
         with pytest.raises(NodeAffinityOfflineError):
             await hub.run(
                 RunRequest(

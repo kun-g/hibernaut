@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import urllib.parse
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -40,6 +41,24 @@ def registry_dirs(config_dirs: Iterable[PathLike] | None) -> tuple[Path, ...]:
             seen.add(real)
             out.append(sdir)
     return tuple(out)
+
+
+def pid_domain(platform: str | None = None, *, machine_id_file: PathLike = "/etc/machine-id",
+               pid_ns: PathLike = "/proc/self/ns/pid") -> str:
+    # Claude Code trusts a registration only when its pidDomain equals its own. On Linux (and WSL) that is
+    # "linux:<trimmed machine-id>:<readlink /proc/self/ns/pid>", each part "" when unreadable; elsewhere the platform.
+    platform = sys.platform if platform is None else platform
+    if not platform.startswith("linux"):
+        return platform
+    try:
+        machine = Path(machine_id_file).read_text(encoding="utf-8").strip()
+    except OSError:
+        machine = ""
+    try:
+        namespace = os.readlink(pid_ns)
+    except OSError:
+        namespace = ""
+    return f"linux:{machine}:{namespace}"
 
 
 def pid_alive(pid: int) -> bool:

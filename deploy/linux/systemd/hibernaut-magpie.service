@@ -1,0 +1,17 @@
+# magpie gateway on 127.0.0.1:3425: the GPT models of sde-gpt, Steward, Ash and the GPT reviewer. Its own calls to
+# ChatGPT leave through Lisa (magpie-proxy.env); sign in once with `magpie accounts add codex`.
+[Unit]
+Description=magpie model gateway for Hibernaut
+After=network-online.target hibernaut-lisa-proxy.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PATH=@BIN@:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=%h/.config/hibernaut/magpie-proxy.env
+ExecStart=%h/.local/bin/magpie serve
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
