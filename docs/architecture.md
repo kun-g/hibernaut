@@ -326,6 +326,7 @@
 
 - [ADR-0001：跨项目协议采用 JSON Schema（暂不引入 Protobuf）](adr/0001-cross-project-protocol-schema.md)
 - [ADR-0002：连接器层（`src/connectors/`）——薄连接器、PDP/PEP 二分与渐进收口](adr/0002-connector-layer.md)
+- [ADR-0003：可观测性与遥测底座（`src/telemetry/`）——分服务指标、结构化日志与分级只读观测](adr/0003-observability-and-telemetry.md)。目前只交付了基础包（`scrub`、`logs`、`metrics`）；各服务接入 `configure_logging()`、暴露 `/metrics` 与远端只读观测接口尚未实现
 
 ## 9. ccpeer：与本机 Claude Code 会话收发消息
 
