@@ -26,7 +26,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 from agent_runtime.adapters.gdrive_contract import (
     ATTACHMENTS_FOLDER_NAME,
@@ -39,6 +39,7 @@ from agent_runtime.adapters.gdrive_contract import (
 )
 
 _GDRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
+_GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
 _GOOGLE_API_BASE = "https://www.googleapis.com"
 _GOOGLE_DOC_MIME = "application/vnd.google-apps.document"
 _GOOGLE_FOLDER_MIME = "application/vnd.google-apps.folder"
@@ -52,6 +53,18 @@ _MIN_TOKEN_CHARS = 16
 # 100 MiB: room for a code bundle or a scanned PDF. The proxy holds a download in memory while relaying it, and
 # Hibernaut holds it again while writing it out, so the bound is per-request memory as much as transfer size.
 DEFAULT_MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
+# A request folder: `YYYY-MM-DD-<slug>`, holding README.md and patches; nothing else is written.
+_REQUEST_NAME = re.compile(r"^\d{4}-\d{2}-\d{2}-[a-z0-9][a-z0-9-]{0,63}$")
+_REQUEST_FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+_REQUEST_FILE_TYPES = {
+    ".md": "text/markdown",
+    ".patch": "text/plain",
+    ".diff": "text/plain",
+    ".txt": "text/plain",
+    ".log": "text/plain",
+    ".json": "application/json",
+}
+_MAX_REQUEST_FILES = 20
 
 HttpRequestFn = Callable[[str, str, Mapping[str, str], bytes | None], bytes]
 
@@ -168,6 +181,63 @@ class ServiceAccountTokenProvider:
         return token
 
 
+class AuthorizedUserTokenProvider:
+    # A Google account's own OAuth refresh token (the `authorized_user` JSON Google's tools write). Used only for
+    # request uploads, where the service account has no storage of its own to create files with.
+    def __init__(
+        self,
+        *,
+        credential_path: str | Path,
+        http_request: HttpRequestFn | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        raw = json.loads(Path(credential_path).read_text(encoding="utf-8"))
+        self._client_id = str(raw["client_id"])
+        self._client_secret = str(raw["client_secret"])
+        self._refresh_token = str(raw["refresh_token"])
+        self._token_uri = str(raw.get("token_uri") or _GOOGLE_TOKEN_URI)
+        self._http = http_request or _default_http_request
+        self._clock = clock
+        self._cached_token: str | None = None
+        self._expires_at: float = 0.0
+        self._lock = threading.Lock()
+
+    def __repr__(self) -> str:
+        return "AuthorizedUserTokenProvider()"
+
+    def get_token(self) -> str:
+        with self._lock:
+            now = float(self._clock())
+            if self._cached_token is not None and now < self._expires_at - 60.0:
+                return self._cached_token
+            form = urllib.parse.urlencode(
+                {
+                    "grant_type": "refresh_token",
+                    "client_id": self._client_id,
+                    "client_secret": self._client_secret,
+                    "refresh_token": self._refresh_token,
+                }
+            ).encode("utf-8")
+            raw_resp = self._http("POST", self._token_uri, {"Content-Type": "application/x-www-form-urlencoded"}, form)
+            payload = json.loads(raw_resp.decode("utf-8"))
+            self._cached_token = str(payload["access_token"])
+            self._expires_at = now + float(payload.get("expires_in", 3600))
+            return self._cached_token
+
+
+class TokenProvider(Protocol):
+    def get_token(self) -> str: ...
+
+
+class RequestDriveProtocol(Protocol):
+    def find_subfolders(self, parent_id: str) -> dict[str, str]: ...
+    def create_folder(self, name: str, parent_id: str) -> str: ...
+    def upload_text(self, name: str, parent_id: str, text: str, mime_type: str) -> str: ...
+    def trash(self, file_id: str) -> None: ...
+    # The folder and whether this credential may add files to it.
+    def folder_meta(self, folder_id: str) -> tuple[DriveFileMeta, bool]: ...
+
+
 def _meta_from_drive(item: Mapping[str, Any]) -> DriveFileMeta:
     return DriveFileMeta(
         file_id=str(item["id"]),
@@ -183,7 +253,7 @@ class GoogleDriveHTTPClient:
     def __init__(
         self,
         *,
-        token_provider: ServiceAccountTokenProvider,
+        token_provider: TokenProvider,
         http_request: HttpRequestFn | None = None,
         api_base: str = _GOOGLE_API_BASE,
     ) -> None:
@@ -215,7 +285,9 @@ class GoogleDriveHTTPClient:
 
     def find_subfolders(self, parent_id: str) -> dict[str, str]:
         query = f"'{parent_id}' in parents and mimeType = '{_GOOGLE_FOLDER_MIME}' and trashed = false"
-        items = self._list_all({"q": query, "fields": "nextPageToken,files(id,name)"})
+        # Shared-drive flags: without them a folder on a shared drive lists as empty.
+        items = self._list_all({"q": query, "fields": "nextPageToken,files(id,name)", "supportsAllDrives": "true",
+                                "includeItemsFromAllDrives": "true"})
         return {str(item["name"]): str(item["id"]) for item in items}
 
     def list_files(self, folder_id: str) -> list[DriveFileMeta]:
@@ -277,6 +349,38 @@ class GoogleDriveHTTPClient:
         url = f"{self._files_url}/{urllib.parse.quote(file_id)}?{params}"
         self._http("PATCH", url, self._auth_headers({"Content-Type": "application/json"}), b"{}")
 
+    # Request uploads: supportsAllDrives lets the same calls reach a folder on a shared drive.
+    def create_folder(self, name: str, parent_id: str) -> str:
+        url = f"{self._files_url}?{urllib.parse.urlencode({'supportsAllDrives': 'true', 'fields': 'id'})}"
+        body = json.dumps({"name": name, "mimeType": _GOOGLE_FOLDER_MIME, "parents": [parent_id]}).encode("utf-8")
+        reply = self._http("POST", url, self._auth_headers({"Content-Type": "application/json"}), body)
+        return str(json.loads(reply.decode("utf-8"))["id"])
+
+    def upload_text(self, name: str, parent_id: str, text: str, mime_type: str) -> str:
+        # Multipart: metadata and content in one request. The metadata names no Google type, so Drive stores the
+        # bytes as they are instead of converting them into a Google Doc.
+        boundary = f"hb-{os.urandom(12).hex()}"
+        metadata = json.dumps({"name": name, "parents": [parent_id], "mimeType": mime_type})
+        body = (
+            f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n"
+            f"--{boundary}\r\nContent-Type: {mime_type}; charset=UTF-8\r\n\r\n{text}\r\n--{boundary}--\r\n"
+        ).encode()
+        query = urllib.parse.urlencode({"uploadType": "multipart", "supportsAllDrives": "true", "fields": "id"})
+        headers = self._auth_headers({"Content-Type": f"multipart/related; boundary={boundary}"})
+        reply = self._http("POST", f"{self._upload_url}?{query}", headers, body)
+        return str(json.loads(reply.decode("utf-8"))["id"])
+
+    def trash(self, file_id: str) -> None:
+        url = f"{self._files_url}/{urllib.parse.quote(file_id)}?{urllib.parse.urlencode({'supportsAllDrives': 'true'})}"
+        self._http("PATCH", url, self._auth_headers({"Content-Type": "application/json"}), b'{"trashed": true}')
+
+    def folder_meta(self, folder_id: str) -> tuple[DriveFileMeta, bool]:
+        params = urllib.parse.urlencode(
+            {"supportsAllDrives": "true", "fields": "id,name,mimeType,modifiedTime,parents,capabilities/canAddChildren"}
+        )
+        item = self._get_json(f"{self._files_url}/{urllib.parse.quote(folder_id)}?{params}")
+        return _meta_from_drive(item), bool(item.get("capabilities", {}).get("canAddChildren"))
+
 
 class ProxyRefused(Exception):
     def __init__(self, status: int, reason: str) -> None:
@@ -309,7 +413,8 @@ _NOT_LISTED = "only the folders in source_folder_ids can be read"
 
 
 class DriveQueueGuard:
-    OPS = ("subfolders", "list", "meta", "read", "append", "move", "download", "source_folder", "source_download")
+    OPS = ("subfolders", "list", "meta", "read", "append", "move", "download", "source_folder", "source_download",
+           "request_create")
 
     def __init__(
         self,
@@ -329,10 +434,14 @@ class DriveQueueGuard:
         max_read_bytes: int = 2 * 1024 * 1024,
         max_append_bytes: int = 256 * 1024,
         max_download_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
+        requests_folder_id: str = "",
+        requests_drive: RequestDriveProtocol | None = None,
     ) -> None:
         if allow_any_source_folder and source_folder_ids:
             raise ValueError(_EXCLUSIVE_SOURCES)
         self._drive = drive
+        self._requests = requests_folder_id
+        self._requests_drive = requests_drive
         self._root = root_folder_id
         self._explicit = (pending_folder_id, in_progress_folder_id, done_folder_id, failed_folder_id)
         self._explicit_attachments = attachments_folder_id
@@ -472,6 +581,34 @@ class DriveQueueGuard:
             raise ProxyRefused(403, "file is outside the task queue")
         return meta
 
+    def create_request(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        if not self._requests or self._requests_drive is None:
+            raise ProxyRefused(403, "request uploads are not configured on this proxy")
+        unknown = sorted(set(args) - {"name", "files"})
+        if unknown:
+            raise ProxyRefused(400, f"unexpected field(s): {', '.join(unknown)}")
+        name = args.get("name")
+        if not isinstance(name, str) or not _REQUEST_NAME.fullmatch(name):
+            raise ProxyRefused(400, "'name' must look like YYYY-MM-DD-<lowercase-slug>")
+        files = _request_files(args.get("files"))
+        drive = self._requests_drive
+        if name in drive.find_subfolders(self._requests):
+            raise ProxyRefused(409, f"requests/ already has a folder named '{name}'")
+        folder_id = drive.create_folder(name, self._requests)
+        written: list[dict[str, str]] = []
+        try:
+            for file_name, text in files:
+                mime = _REQUEST_FILE_TYPES[Path(file_name).suffix.lower()]
+                written.append({"id": drive.upload_text(file_name, folder_id, text, mime), "name": file_name})
+        except Exception:
+            # Upstream reads every folder in requests/ as a request; a half-written one must not stay there.
+            try:
+                drive.trash(folder_id)
+            except Exception as exc:  # noqa: BLE001
+                _log(f"request_create: could not trash half-written folder {folder_id}: {type(exc).__name__}")
+            raise
+        return {"folder": {"id": folder_id, "name": name}, "files": written}
+
     @staticmethod
     def _require_text_file(meta: DriveFileMeta) -> None:
         if not (
@@ -523,6 +660,8 @@ class DriveQueueGuard:
             return {"ok": True}
         if op == "source_folder":
             return self.source_folder(args)
+        if op == "request_create":
+            return self.create_request(args)
         raise ProxyRefused(404, f"unknown operation '{op}'")
 
     def check(self) -> list[str]:
@@ -536,7 +675,41 @@ class DriveQueueGuard:
             lines.append(f"{ATTACHMENTS_FOLDER_NAME} = {f.attachments_id} ({len(self._drive.list_files(f.attachments_id))} files)")
         else:
             lines.append(f"{ATTACHMENTS_FOLDER_NAME} = (none: tasks cannot reference attachments)")
+        if self._requests and self._requests_drive is not None:
+            meta, can_add = self._requests_drive.folder_meta(self._requests)
+            if meta.mime_type != _GOOGLE_FOLDER_MIME:
+                raise ValueError(f"requests_folder_id {self._requests} is not a folder")
+            if not can_add:
+                raise ValueError(f"the requests credential cannot add files to the requests folder {self._requests}")
+            lines.append(f"requests = {self._requests} ({meta.name}, can add files)")
         return lines
+
+
+def _request_files(raw: object) -> list[tuple[str, str]]:
+    if not isinstance(raw, list) or not raw:
+        raise ProxyRefused(400, "'files' must be a non-empty list of {name, text}")
+    items = cast(list[object], raw)
+    if len(items) > _MAX_REQUEST_FILES:
+        raise ProxyRefused(400, f"at most {_MAX_REQUEST_FILES} files per request")
+    files: list[tuple[str, str]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise ProxyRefused(400, "each file must be an object with 'name' and 'text'")
+        entry = cast(dict[str, object], item)
+        name, text = entry.get("name"), entry.get("text")
+        if not isinstance(name, str) or not _REQUEST_FILE_NAME.fullmatch(name):
+            raise ProxyRefused(400, "file names are letters, digits, '.', '_' and '-', starting with a letter or digit")
+        if Path(name).suffix.lower() not in _REQUEST_FILE_TYPES:
+            raise ProxyRefused(400, f"'{name}': only {', '.join(_REQUEST_FILE_TYPES)} files are accepted")
+        if not isinstance(text, str) or not text.strip():
+            raise ProxyRefused(400, f"'{name}': 'text' must be a non-empty string")
+        files.append((name, text))
+    names = [n for n, _ in files]
+    if len(set(names)) != len(names):
+        raise ProxyRefused(400, "file names must be unique")
+    if "README.md" not in names:
+        raise ProxyRefused(400, "a request needs a README.md")
+    return files
 
 
 def _log(message: str) -> None:
@@ -726,6 +899,8 @@ _CONFIG_KEYS = frozenset(
         "allow_any_source_folder",
         "source_folder_ids",
         "max_download_bytes",
+        "requests_folder_id",
+        "requests_credential_file",
     }
 )
 
@@ -747,6 +922,9 @@ class DriveProxyConfig:
     allow_any_source_folder: bool = False
     source_folder_ids: tuple[str, ...] = ()
     max_download_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES
+    requests_folder_id: str = ""
+    # None: request uploads use the service account.
+    requests_credential_file: Path | None = None
 
 
 def load_proxy_config(path: str | Path) -> DriveProxyConfig:
@@ -782,7 +960,7 @@ def load_proxy_config(path: str | Path) -> DriveProxyConfig:
 
     ids: dict[str, str] = {}
     for key in ("root_folder_id", "pending_folder_id", "in_progress_folder_id", "done_folder_id", "failed_folder_id",
-                "attachments_folder_id", "sources_folder_id"):
+                "attachments_folder_id", "sources_folder_id", "requests_folder_id"):
         value = str(raw.get(key, "")).strip()
         if value and not _DRIVE_ID.fullmatch(value):
             raise ValueError(f"{key} must be a Drive folder ID")
@@ -798,6 +976,9 @@ def load_proxy_config(path: str | Path) -> DriveProxyConfig:
         return _private_file(p if p.is_absolute() else cfg_path.resolve().parent / p, key)
 
     key_file = _file("service_account_key_file")
+    requests_credential = _file("requests_credential_file") if str(raw.get("requests_credential_file", "")).strip() else None
+    if requests_credential is not None and not ids["requests_folder_id"]:
+        raise ValueError("requests_credential_file needs requests_folder_id")
     token = _file("client_token_file").read_text(encoding="utf-8").strip()
     if not token:
         raise ValueError("client_token_file is empty")
@@ -812,6 +993,7 @@ def load_proxy_config(path: str | Path) -> DriveProxyConfig:
         max_download_bytes=max_download,
         allow_any_source_folder=allow_any,
         source_folder_ids=tuple(cast(list[str], listed)),
+        requests_credential_file=requests_credential,
         **ids,
     )
 
@@ -822,6 +1004,12 @@ def build_guard(config: DriveProxyConfig, *, api_base: str = _GOOGLE_API_BASE) -
         token_provider=tokens,
         api_base=api_base,
     )
+    requests_drive = drive
+    if config.requests_credential_file is not None:
+        requests_drive = GoogleDriveHTTPClient(
+            token_provider=AuthorizedUserTokenProvider(credential_path=config.requests_credential_file),
+            api_base=api_base,
+        )
     return DriveQueueGuard(
         drive,
         root_folder_id=config.root_folder_id,
@@ -835,6 +1023,8 @@ def build_guard(config: DriveProxyConfig, *, api_base: str = _GOOGLE_API_BASE) -
         source_folder_ids=config.source_folder_ids,
         client_email=tokens.client_email,
         max_download_bytes=config.max_download_bytes,
+        requests_folder_id=config.requests_folder_id,
+        requests_drive=requests_drive if config.requests_folder_id else None,
     )
 
 
