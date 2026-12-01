@@ -363,6 +363,11 @@ class DeliveryRecord:
     comment_head: str = ""
     comment_url: str = ""
     comment: str = ""
+    # state abandoned: why, by whom, when, and the worktree HEAD then; the reclaim keeps that HEAD in a local ref.
+    abandon_reason: str = ""
+    abandon_by: str = ""
+    abandon_at: str = ""
+    abandon_head: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {f.name: getattr(self, f.name) for f in dataclasses.fields(self)}
@@ -388,8 +393,12 @@ class DeliveryRecord:
         return f"{self.base_version} -> {self.version} ({self.bump}{source})"
 
     def render(self) -> list[str]:
-        label = {"local": "local commits only (no PR)", "pr_open": "PR created", "merged": "merged"}[self.state]
+        label = {"local": "local commits only (no PR)", "pr_open": "PR created", "merged": "merged",
+                 "abandoned": "abandoned (nothing pushed)"}[self.state]
         lines = [f"Delivery: {self.state} - {label}"]
+        if self.state == "abandoned":
+            lines.append(f"Abandoned by {self.abandon_by} at {self.abandon_at}: {self.abandon_reason} "
+                         f"(HEAD {self.abandon_head[:12] or 'unknown'})")
         if self.pr_url:
             lines.append(f"PR: {self.pr_url}")
         lines.append(f"Version: {self.version_line()}")
@@ -547,6 +556,13 @@ def merged_head(config: DeliveryConfig | None, store: SQLiteDeliveryStore, work_
     return rec.pushed_sha if rec.state == "merged" and rec.pushed_sha else None
 
 
+def abandoned_head(store: SQLiteDeliveryStore, work_key: str) -> str | None:
+    # The worktree HEAD a person abandoned the delivery at: the only HEAD whose unpushed commits a reclaim may leave
+    # behind in a local ref. None when the delivery is not abandoned or the HEAD was not known then.
+    rec = DeliveryRecord.from_dict(store.get(work_key))
+    return rec.abandon_head if rec.state == "abandoned" and rec.abandon_head else None
+
+
 class PRDelivery:
     # Hibernaut's delivery step for a finished SDE task: merge the latest remote base into the task branch, set the
     # SemVer version from the reported change kind, run the configured checks, push without force, create or reuse
@@ -635,6 +651,9 @@ class PRDelivery:
     ) -> DeliveryRecord:
         # Raises DeliveryDetached at a checkpoint once should_detach() is true; every step before it is recorded.
         rec = self.record(req.work_key)
+        if rec.state == "abandoned":
+            # A later task on this work_key delivers afresh; the abandonment stays in the history.
+            rec = DeliveryRecord(history=rec.history)
 
         def stop() -> bool:
             if should_detach():
