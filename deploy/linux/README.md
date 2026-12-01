@@ -9,7 +9,7 @@ hb 用自己的系统用户 `hibernaut`：无 sudo，不在 docker 组，家目�
 | 路径 | 内容 |
 | :--- | :--- |
 | `~/workspace` | `kun-g/workspace` 的克隆，只跟随 origin/main（`hibernaut-workspace-pull.timer`，每 10 分钟快进一次）。`raw/` 等不进 git 的资料不上这台机器 |
-| `~/workspace/runtime/repos/hibernaut` | hb 的检出，也是 `projects.hibernaut` 的主检出；`hibernaut.toml`、`hibernaut.db` 在这里 |
+| `~/workspace/runtime/repos/hibernaut` | hb 的检出，也是 `projects.hibernaut` 的主检出；`hibernaut.toml`、`hibernaut.db` 在这里。检出里只放 git 跟踪或已忽略的文件；备份等临时文件放在检出外面，否则自动更新会跳过（日志 `Skipping update: expected a clean main checkout`） |
 | `~/workspace/runtime/repos/<项目>` | 其他纳管项目的主检出 |
 | `~/orca/workspaces/` | Orca 建的任务 worktree |
 | `~/.config/hibernaut/` | 0700。令牌和环境文件，见下表 |
