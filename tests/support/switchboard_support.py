@@ -125,7 +125,9 @@ class Harness:
         self.tmp.cleanup()
 
 
-def make_harness(*, start_http: bool = True, **sections: Mapping[str, Any]) -> Harness:
+def make_harness(
+    *, start_http: bool = True, credentials: StaticCredentials | None = None, **sections: Mapping[str, Any]
+) -> Harness:
     tmp = tempfile.TemporaryDirectory()
     clock = FakeClock()
     audit = RecordingAuditSink()
@@ -133,7 +135,7 @@ def make_harness(*, start_http: bool = True, **sections: Mapping[str, Any]) -> H
     config = make_config(tmp.name, **sections)
     config = replace(config, http=replace(config.http, port=0))
     board = build_switchboard(
-        config, credentials=StaticCredentials(), audit=audit, http_client=http, clock=clock
+        config, credentials=credentials or StaticCredentials(), audit=audit, http_client=http, clock=clock
     )
     if start_http:
         with patch.object(http_server._Server, "serve_forever", serve_with_short_poll):
@@ -196,11 +198,16 @@ def send_github(
     return post(f"{url}/webhooks/github", raw, github_headers(raw, event, delivery))
 
 
-def mcp_call(url: str, tool: str, arguments: Mapping[str, Any], token: str = MCP_TOKEN) -> tuple[int, dict[str, Any]]:
+def mcp_call(
+    url: str, tool: str, arguments: Mapping[str, Any], token: str = MCP_TOKEN, consumer: str | None = None
+) -> tuple[int, dict[str, Any]]:
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    if consumer is not None:
+        headers["X-Switchboard-Consumer"] = consumer
     return post(
         f"{url}/mcp",
         {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": dict(arguments)}},
-        {"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        headers,
     )
 
 

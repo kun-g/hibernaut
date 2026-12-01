@@ -19,7 +19,7 @@ FAKE_CLI = textwrap.dedent(
     """
     import json, os, pathlib, sys, time
 
-    events = json.loads(sys.argv[-1].split("## events\\n", 1)[1])
+    events = json.loads((sys.stdin.read() or sys.argv[-1]).split("## events\\n", 1)[1])
     text = events[-1]["payload"]["text"]
     cwd = os.getcwd()
     pathlib.Path(cwd, f"marker-{text}.txt").write_text(text)

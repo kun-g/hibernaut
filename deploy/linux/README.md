@@ -40,7 +40,7 @@ GitHub App 的令牌签发方是系统服务，用 [`install-github-app-broker.s
 | `git-credential-hibernaut` | git 的凭据助手：访问 `https://github.com/<owner>/<repo>` 时，向签发方要 App 的安装令牌 |
 | `claude` | 读 `claude-proxy.env` 再启动 `~/.local/bin/claude`，让 Claude 只从 Lisa 出去；文件不在就拒绝启动，不会改走本机 IP |
 | `run-hibernaut` | systemd 的启动脚本：Switchboard 令牌来自 `hb.env`（0400，`EnvironmentFile=`，切换时才写），本机令牌读 `mcp-token`、`collaboration-hub.token`；不碰钥匙串 |
-| `workspace-pull` | 干净且在 main 上时 `git merge --ff-only`；做不到就退出码 1 并说明原因 |
+| `workspace-pull` | 干净且在 main 上时 `git merge --ff-only`；做不到就退出码 1 并说明原因。设了 `HIBERNAUT_WORKSPACE_PULL_STATUS` 时每次把结果写成一行（`ok <sha>` 或 `fail <原因>`），单元默认写到 `~/.local/state/hibernaut/workspace-pull.status`，供看板的 `/healthz` 读 |
 
 ## GitHub 身份：只有 App
 
@@ -187,6 +187,46 @@ python3 deploy/linux/make_config.py ~/workspace/runtime/repos/hibernaut/hibernau
 
 `hibernaut-workspace-pull.timer` 快进 `~/workspace`。快进不了时（不在 main、有本地改动、和 origin/main 分叉、fetch 失败），服务以退出码 1 失败，原因写在 journal 里，在 `systemctl --user --failed` 里能看到；不会悄悄停在旧版本。
 
+## 外部监控：看板的 `/healthz`
+
+活性告警交给外部监控（Uptime Kuma / Prometheus），仓库里不另写 Watchdog。只看端口通不通会漏掉「进程活着、队列卡死」，所以探活打只读看板（`src/dashboard/`）的 `GET /healthz`。看板是独立进程，只用 `mode=ro` 读 `hibernaut.db` 与 `ledger.db`，hb 卡死时照样应答。
+
+```bash
+PYTHONPATH=src python3 -m dashboard --config hibernaut.toml --host 127.0.0.1 --port 8877 \
+  --workspace-pull-status ~/.local/state/hibernaut/workspace-pull.status
+```
+
+返回码约定（结果缓存 4 秒，响应里 `cached` 标明；`?force=1` 重新检查）：
+
+| 情况 | HTTP | `status` |
+| :--- | :--- | :--- |
+| 四项硬检查都没有 `fail`，也没有业务告警 | 200 | `ok` |
+| 只有业务问题：失败事件、待处理事件、挂起等审批、24 小时内失败的 Run、发送失败的 Outbox，或某项检查为 `warn`（如 relay 刚断不到宽限期） | 200 | `degraded` |
+| 任一硬检查 `fail` | 503 | `unhealthy` |
+
+硬检查（`checks` 里逐项给 `status`：`ok` / `warn` / `fail` / `skipped`，和 `detail`）：
+
+- `hb_db`：`hibernaut.db` 能只读打开，且有 `event_inbox`、`sessions`、`worker_leases`。
+- `switchboard`：Hub 的 `/switchboard/healthz` 返回 200；`[switchboard] mode = "relay"` 时还看 hb daemon 有没有连到 relay 端口的 TCP 连接（`ps` + `lsof`），断开超过 `--relay-grace`（默认 300 秒）才算 `fail`，没装 `lsof` 时记 `warn`。没启用 Switchboard 也没有 Hub 地址时 `skipped`。
+- `worker_leases`：租约过期超过 `--lease-grace`（默认 300 秒）而它的 Inbox 还有 `pending` / `processing` 事件，即没人接手的卡死队列。hb 崩溃后留下的过期租约行在下一次取租约前一直在，Inbox 没有待办时不算故障，只计入 `stale_idle`。
+- `workspace_pull`：配了 `--workspace-pull-status`（或 `$HIBERNAUT_WORKSPACE_PULL_STATUS`）才检查：文件缺失、最后一次是 `fail`、或超过 `--workspace-pull-max-age`（默认 1800 秒，即错过约 3 次定时）都是 `fail`；没配是 `skipped`。
+
+响应体固定有 `status`、`checked_at`、`cached`、`checks`、`degraded`（各业务计数：`failed_events`、`pending_events`、`pending_approvals`、`failed_outbox`、`failed_runs_24h`）与 `warnings`，不含任何 token 或密钥。
+
+Uptime Kuma 接入：新建监控，类型 **HTTP(s)**，URL 填 `http://127.0.0.1:8877/healthz`（Kuma 不在本机时经 SSH 隧道或内网地址，看板默认只听回环），「接受的状态码」保持 `200-299`，心跳间隔 60 秒：只有 503 告警，`degraded` 仍是绿的。想在 `degraded` 时也看到提示，另建一个 **HTTP(s) - Keyword** 监控，关键字 `"status": "ok"`，通知发到不会半夜打扰的渠道。Prometheus 用 blackbox exporter 的 `http_2xx` 模块抓同一地址即可。
+
+## 每个纳管项目都要在 Orca 里登记
+
+Steward 在项目检出里开 Orca 终端，SDE 让 Orca 在它下面建 worktree；Orca 只认 `orca repo list` 里登记过的路径，没登记的目录（哪怕在已登记的目录下面）回 `selector_not_found`，Steward 报「Orca could not open a terminal」后整个 Run 挂起等审批。2026-12-01 切换后就是这样：验收只走了 kun-g/hibernaut，另外两个纳管项目一个检出没登记，一个连克隆都没有。
+
+所以克隆完各项目、每次加项目或改 `checkout` 之后，都以 hb 用户跑：
+
+```bash
+python3 deploy/linux/check_orca_repos.py --open-terminal
+```
+
+它读 `hibernaut.toml`（默认 `~/workspace/runtime/repos/hibernaut/hibernaut.toml`，`--config` 可改），逐个核对每个项目的 `checkout`，以及 Steward、SDE 绑定或 agent 的 `workdir`：目录在、项目检出在它的 `branch`（默认 main）上、Orca 里登记的正是这个路径；`--open-terminal` 再在每个目录里开一个终端并关掉。只读，缺登记时打印该跑的 `orca repo add --path <目录>`。退出码 0 全齐、1 有缺、2 Orca 没应答。
+
 ## 第 2 阶段：上机步骤
 
 本阶段（第 1 阶段）一步也没在主机上做。按下面的顺序做，标「Kun」的只能本人做：
@@ -211,6 +251,7 @@ python3 deploy/linux/make_config.py ~/workspace/runtime/repos/hibernaut/hibernau
    - 跑 `/opt/hibernaut-github-app/bin/gh api repos/kun-g/workspace --jq .full_name`，确认身份能用。
    - 克隆 `kun-g/workspace` 到 `~/workspace`，走的就是上一步的助手。
    - hb 检出克隆到 `~/workspace/runtime/repos/hibernaut`，再克隆各项目的检出。
+   - `hibernaut-orca` 起来后，把各项目的检出和 `~/workspace` 用 `orca repo add --path <目录>` 登记进 Orca，再跑 `check_orca_repos.py --open-terminal`，见上文「每个纳管项目都要在 Orca 里登记」。
 5. 用 `hibernaut` 用户跑 `~/workspace/runtime/repos/hibernaut/deploy/linux/install.sh`，先加 `--dry-run` 看一遍。它会：
    - 建 `~/.config/hibernaut/` 下的空文件和模板，不写任何密钥。
    - 生成本机令牌。
@@ -237,6 +278,7 @@ python3 deploy/linux/make_config.py ~/workspace/runtime/repos/hibernaut/hibernau
    - Kun 这时才为这台主机新签 Switchboard 的 relay 和 MCP 令牌，写进 `hb.env`（0400）。
    - 要经代理改 Dokploy 时，`ubuntu` 先建一个不是 `hibernaut` 的写账号，再跑 `sudo ~/hibernaut-admin/deploy/dokploy-proxy/install.sh --hb-user hibernaut --writer-user <写账号>`。不用给 `--token-file`：第 7 步的原文件已经销毁，安装脚本沿用代理里存的那份；客户端令牌也不变。hb 仍然只能读，见上文「未定」。
    - 重启 `hibernaut.service`。
+   - 用 `--live` 配置跑 `check_orca_repos.py --open-terminal`，全过再开始验收；验收要覆盖每个纳管项目，不只 kun-g/hibernaut。
 
 ## 验收容器
 

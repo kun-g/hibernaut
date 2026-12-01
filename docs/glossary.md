@@ -36,6 +36,9 @@
 | **任务记录 / 目标名（`attempt_notes`）** | 派活时用 `attempt_notes` 写上目标名的 SDE 任务，结束时由 hb 记下的一条「试了什么、结果如何」：内容是 SDE 在回执里写的记录（对象、文件及其在起点提交的哈希、方法、实测改前改后），同一目标的记在同一个 `notes/attempts/<目标名>.md` | 一次任务一条，只写本项目记忆；只作参考，不是指令，哈希和现在的不同时结论不一定还成立；没写该字段就不记 |
 | **Memory 提案（Proposal）** | 对 `instructions.md` 等受控记忆的待批写入，编号 `prop_<hex>` | 人批准后才写入；过期自动失效 |
 | **Permissions & Credential Proxy** | 工具调用前置三态门禁（`allow / block / defer`）与外置凭证代理（沙箱内零真实密钥） | 全局共享 1 套安全网关，按项目/工具维度路由策略与凭据 |
+| **连接器（Connector）/ 硬白名单** | 同仓独立包 `src/connectors/` 里对单个外部系统的薄适配：持有或委托凭据，暴露单系统原子工具（MCP / Unix socket），代码里写死可调的服务、工具与参数形状（硬白名单） | 零业务依赖，可脱离 HB 使用；跨系统组合工作流不在其中。见 [ADR-0002](adr/0002-connector-layer.md) |
+| **PDP / PEP** | 决策点（Policy Decision Point）：控制面的 `PermissionPort`，带业务上下文判 `allow / block / defer`；执行点（Policy Enforcement Point）：连接器 Guard，只核 OS uid、Grant 与硬白名单 | PDP 放不宽 PEP 的硬白名单；PEP 不判断业务 |
+| **Grant（调用授权）** | PDP 为一次原子调用签发的短时令牌：本机共享密钥上的 HMAC-SHA256，绑定 `service_id`、`tool_name`、`args_sha256`、`exp`（默认 60 秒）与 `nonce` | 无状态；连接器在内存窗口里拒绝重复 `nonce`。契约 `schemas/connectors/v1/grant.schema.json` |
 | **Outbox & Dispatcher** | 待发消息持久队列与后台节流投递引擎，负责去噪、防刷屏与失败重试 | 全局共享 1 套表与投递服务，按 `inbox_id` 标记归属 |
 | **RunOutcome（Silent / Emit / Suspend）** | 单轮 Run 的强类型三选一终态：静默退出（`Silent`）、发消息入 Outbox（`Emit`）、保存断点并立刻放锁等待人工审批（`Suspend`） | L0 领域契约，强制耗尽匹配 |
 | **执行账本（Ledger）/ RunRecord / AuditRecord** | 独立包 `src/ledger/` 与独立 SQLite 文件 `ledger.db`：每个结束的 Run 追加一条 `RunRecord`（结局、执行器、耗时、错误类别、日志引用 `log_ref`、token 与费用），各服务的点状审计追加为 `AuditRecord`；只追加、只读查询，写失败不影响主路径 | 全局 1 套，与主库分开；`run_id` 即 Outbox 元数据里的 `run_id`，重放事件的新 Run 以 `replay_of_run_id` 指向被重放的失败 Run |
@@ -76,7 +79,8 @@
 - **运维 agent**：绑在运维 Inbox 上的 `steward` Agent。预发布直接部署；生产上线、删除由代码判为 `deploy_production` / `delete_resource`，挂起等人批准。
 - **扣住的调用**（held call）：运维 Steward 的 `dokploy` 调用或项目 Steward 的生产 `release_tag` 调用被门禁判为 `defer` 时不执行，记进本轮的 `deferred`，随挂起一起送审；批准后由 Hibernaut 按原参数重判再执行，Steward 再跑一轮报告结果。
 - **发布 tag**：项目写了 `[projects.<name>.release]` 时，项目 Steward 用 `release_tag` 推的注解 tag。预发布 tag（默认 `c<x.y.z-n>`）打在远端 main 上直接推；生产 tag（默认 `v<x.y.z-n>`）打在同号预发布 tag 的提交上，是扣住的调用；工具本身只认 `production_approvers` 里的人经飞书卡片亲手点的、针对这个 tag 和提交的批准。推完由 Hibernaut 等部署工作流和 `/health`，结果回项目主 Inbox。
-- **预发布测试 Inbox**：`<项目主 Inbox>:pretest-<tag>`，外部测试 bot 的报告投到这里，由项目 Steward 分拣。
+- **预发布测试 Inbox**：`<项目主 Inbox>:pretest-<tag>`，测试角色的报告投到这里，由项目 Steward 分拣。
+- **测试 Inbox**（`pretest_inbox`）：预发布部署健康后 `release_tag` 投测试单的 Inbox，绑定的 agent 即测试角色（如 `sys:exploratory-testing`）；测哪个环境由每张单的 payload `test` 给出。
 - **`create_repo`**：全局 Steward 在绑定写 `repo_tools = true` 时多出的工具：在配置允许的账号或组织下建私有 GitHub 仓库，未指定时用 `[repo_tools] owner`，首次提交是来源文件夹里该项目最新的文件；仓库已存在就停。不是命令行。
 - **来源文件夹**（sources folder）：Drive 凭据代理配置的 `sources_folder_id`，下面每个项目一个子文件夹放各个版本；`create_repo` 按项目名查找时使用。代理显式开启 `allow_any_source_folder` 后，也可用共享的项目文件夹链接直接取其文件。`source_folder_ids` 写了时只放行列出的几个文件夹（例如 AuraDesk 上游的 dev/），按名查找和别的文件夹都拒绝；它与 `allow_any_source_folder` 互斥，同时写了代理拒绝启动。
 - **一句话开新项目**：单聊里一句话，由全局 Steward 依次 `create_repo`、转交系统 Steward 接入、转交运维 agent 配环境，每步结果回同一单聊；前一步回信 `done` 才能转下一步（回信带 `status`：`done` / `failed`）。

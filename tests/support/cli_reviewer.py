@@ -72,8 +72,8 @@ class TerminalCase(unittest.IsolatedAsyncioTestCase):
         fields = {"name": "grok", "command": cli_command(self.root), "args": ("-p",), "terminal": "orca", **overrides}
         return CLIReviewer(template=CLITemplate(**fields), terminal=self.terminal if runner is _RUNNER else runner)
 
-    def request(self, label="review of task-1 round 1"):
-        return ReviewRequest(workdir=self.repo, requirements="divide must reject a zero divisor",
+    def request(self, label="review of task-1 round 1", requirements="divide must reject a zero divisor"):
+        return ReviewRequest(workdir=self.repo, requirements=requirements,
                              test_evidence=EVIDENCE, base_ref="main", pin=GuidancePin(str(self.repo), "head", "test"), label=label)
 
     def handles(self):

@@ -19,6 +19,18 @@ class SQLiteWorkUsage:
         self._db = db
 
     def blockers(self, work_key: str) -> list[str]:
+        out = self.activity(work_key)
+        row = self._db.fetchone("SELECT record_json FROM deliveries WHERE work_key = ?", (work_key,))
+        if row is not None:
+            raw: object = json.loads(str(row["record_json"]))
+            record = cast(dict[str, Any], raw) if isinstance(raw, dict) else {}
+            # An abandoned delivery is finished: a person gave it up, so it no longer holds the worktree.
+            if record.get("problem") and record.get("state") != "abandoned":
+                out.append(f"delivery is unfinished: {record['problem']}")
+        return out
+
+    def activity(self, work_key: str) -> list[str]:
+        # Everything blockers() counts except the delivery itself: what must be settled before it may be abandoned.
         out = self.peers(work_key)
         rows = self._db.fetchall(
             """
@@ -39,12 +51,6 @@ class SQLiteWorkUsage:
             (work_key,),
         )
         out += [f"run of session {r['session_id']} is open" for r in runs]
-        row = self._db.fetchone("SELECT record_json FROM deliveries WHERE work_key = ?", (work_key,))
-        if row is not None:
-            raw: object = json.loads(str(row["record_json"]))
-            problem = cast(dict[str, Any], raw).get("problem") if isinstance(raw, dict) else None
-            if problem:
-                out.append(f"delivery is unfinished: {problem}")
         return out
 
     def peers(self, work_key: str) -> list[str]:

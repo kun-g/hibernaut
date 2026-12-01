@@ -160,7 +160,11 @@ def build_switchboard(
     )
     transport = InProcessTransport()
     transport.register(OUTBOUND_CONSUMER, gateway.consume_event)
-    relay = RelayHub(config.relay, credentials, audit=sink) if config.relay.enabled else None
+    relay = (
+        RelayHub(config.relay, credentials, audit=sink, consumer_tokens=config.auth.relay)
+        if config.relay.enabled
+        else None
+    )
     mode = config.relay.transport
     delivery_transport: ConsumerTransport = transport
     if relay is not None and mode != "in_process":
@@ -209,7 +213,9 @@ def build_switchboard(
             bot_open_id=config.feishu.bot_open_id,
             clock=clock,
         ),
-        "/mcp": MCPInboundAdapter(credentials, pipeline, scopes, worker.replay_delivery, clock=clock),
+        "/mcp": MCPInboundAdapter(
+            credentials, pipeline, scopes, worker.replay_delivery, clock=clock, consumer_tokens=config.auth.mcp
+        ),
     }
     http = SwitchboardHTTPServer(
         pipeline,

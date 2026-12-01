@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from collections.abc import Mapping, Sequence
 
-from runner.protocol import RunRequest, RunnerCapabilities, utc_now_iso
+from runner.protocol import PINNED_RUNNER_KEY, RunRequest, RunnerCapabilities, utc_now_iso
 
 
 class NodeAffinityOfflineError(RuntimeError):
@@ -18,6 +18,11 @@ class NodeAffinityOfflineError(RuntimeError):
 
 
 class NoEligibleRunnerError(RuntimeError):
+    pass
+
+
+class AffinityBusyError(NoEligibleRunnerError):
+    # The workspace is bound to a node that is online but has no free slot: the run waits for that node only.
     pass
 
 
@@ -254,6 +259,14 @@ class RunnerRouter:
 
     def select_node(self, req: RunRequest, *, exclude: set[str] | None = None) -> str:
         excluded = exclude or set()
+        pinned = req.metadata.get(PINNED_RUNNER_KEY)
+        if isinstance(pinned, str):
+            rec = self._registry.get(pinned)
+            if rec is not None and rec.online and pinned not in excluded and self._matches(rec, req) and (
+                rec.effective_available > 0
+            ):
+                return pinned
+            raise NoEligibleRunnerError(f"run is pinned to runner {pinned!r}, which cannot take it now")
         bound = self._affinity.lookup(
             namespace=req.namespace,
             project_key=req.project_key,
@@ -265,7 +278,7 @@ class RunnerRouter:
             if rec is not None and rec.online and bound not in excluded and self._matches(rec, req):
                 if rec.effective_available > 0:
                     return bound
-                raise NoEligibleRunnerError(f"affinity runner {bound!r} has no available slots")
+                raise AffinityBusyError(f"affinity runner {bound!r} has no available slots")
             # 2A: Write tasks (and local-dependent readonly tasks) strictly wait for their affinity node.
             if not (req.readonly and req.remote_readonly_ok):
                 raise NodeAffinityOfflineError(bound, req.work_key)

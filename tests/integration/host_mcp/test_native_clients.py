@@ -60,7 +60,7 @@ async def claude_control(proc, rid, subtype, **params):
     return reply["response"]
 
 
-async def query(client, proc, cwd):
+async def query(client, proc, cwd, *, approval):
     if client == "codex":
         await rpc(proc, 1, "initialize", {"clientInfo": {"name": "hb_fixture", "version": "1"},
                                          "capabilities": {"experimentalApi": True}})
@@ -71,11 +71,15 @@ async def query(client, proc, cwd):
         return result["content"]
     init = await claude_control(proc, "1", "initialize")
     assert "mcp_call_check_permissions_v1" in init["capabilities"]
+    required = {"hb_scys", "hb_scys_approval"} if approval else {"hb_scys"}
     for i in range(60):
         status = await claude_control(proc, f"s{i}", "mcp_status")
-        if any(s.get("name") == "hb_scys" and s.get("status") == "connected" for s in status["mcpServers"]):
+        connected = {s["name"] for s in status["mcpServers"] if s.get("status") == "connected"}
+        if required <= connected:
             break
         await asyncio.sleep(0.1)
+    else:
+        raise TimeoutError(f"MCP servers not connected: {sorted(required - connected)}")
     return await claude_control(proc, "2", "mcp_call", tool="mcp__hb_scys__contentSearch",
                                 arguments={"keyword": KEYWORD}, check_permissions=True, result_not_for_model=True)
 
@@ -88,7 +92,7 @@ async def native_call(client, mode, env, cwd, profile, *, extra_args=()):
         proc = await asyncio.create_subprocess_exec(client, *args, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE,
                                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         try:
-            return await query(client, proc, cwd)
+            return await query(client, proc, cwd, approval="--permission-prompt-tool" in extra_args)
         finally:
             proc.kill()
             await proc.communicate()
@@ -97,19 +101,19 @@ async def native_call(client, mode, env, cwd, profile, *, extra_args=()):
     # Supply the operator's control input over a pipe, in place of a keyboard or a paid model turn.
     args += ["-c", "developer_instructions={prompt}"] if client == "codex" else ["--append-system-prompt", "{prompt}"]
     cfg = parse_config({"runtime": {"host_mcp_profile": str(profile)},
-                        "executors": {client: {"command": client, "args": args, "env": env}}})
+                        "executors": {client: {"command": client, "args": args, "env": env, "prompt_via": "argv"}}})
     executor = LocalCLIExecutor(worktree_manager=Mock(), inbox_checkout_map={}, templates=cfg.executors,
                                 default_executor=client, bound_workdir=cwd, host_mcp_profile=cfg.runtime.host_mcp_profile)
     spawn = asyncio.create_subprocess_exec
 
     async def with_input(*argv, **kwargs):
         # Inherit only the isolated test environment, including for HB-managed children.
-        kwargs["env"] = env
-        return await spawn(*argv, **kwargs, stdin=asyncio.subprocess.PIPE)
+        kwargs.update(env=env, stdin=asyncio.subprocess.PIPE)
+        return await spawn(*argv, **kwargs)
 
     async def control(proc, **kwargs):
         try:
-            result = await query(client, proc, cwd)
+            result = await query(client, proc, cwd, approval="--permission-prompt-tool" in extra_args)
             return json.dumps(result).encode(), b"", 0
         finally:
             proc.kill()
@@ -136,10 +140,17 @@ def environment(root):
     root.mkdir()
     for child in ("codex", "claude"):
         (root / child).mkdir()
+    # The Linux wrapper normally resolves both its client and proxy file under HOME.
+    # Keep the binary across nested fixture homes, but never load the operator's proxy file.
+    client = os.environ.get("HIBERNAUT_CLAUDE", str(Path.home() / ".local/bin/claude"))
+    proxy = {"HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1",
+             "NO_PROXY": "localhost,127.0.0.1"}
+    proxy_file = root / "claude-proxy.env"
+    proxy_file.write_text("".join(f"{key}={value}\n" for key, value in proxy.items()))
     return {"PATH": os.environ["PATH"], "HOME": str(root), "CODEX_HOME": str(root / "codex"),
             "CLAUDE_CONFIG_DIR": str(root / "claude"), "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-            "HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1",
-            "NO_PROXY": "localhost,127.0.0.1", "LANG": "en_US.UTF-8"}
+            "HIBERNAUT_CLAUDE": client, "HIBERNAUT_CLAUDE_PROXY_ENV": str(proxy_file),
+            **proxy, "LANG": "en_US.UTF-8"}
 
 
 def existing_entry(client, name, cwd, env, action):

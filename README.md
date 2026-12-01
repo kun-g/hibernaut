@@ -21,7 +21,7 @@ Hibernaut 是常驻型 Agent（Always-on Agent）的运行时：平时休眠、�
 | 代码评审 | 评审者可以是只读的 Claude Code 角色 `code-reviewer`，也可以是任意 CLI 执行器（如 grok，模板写 `terminal = "orca"` 可在 Orca 终端里旁观评审，命令结束、结果读回后立即关闭该终端，且不让 Orca 登记并续接这次会话，评审记录留终端句柄与 CLI 会话 ID）；按需求、实际 diff 和测试证据给出 `pass` / `changes_requested`；CLI 中途没正常结束（如 grok 的这一轮被取消）时不取输出里的结论，`pass` 的 summary 为空或是占位（placeholder、TODO、before a real verdict 之类）不算通过，都按评审没有有效结论处理（CLI 评审者先带原因重试一次）；SDE 内置评审第 1 轮通审，第 2 轮起只做增量复核：只有上一轮没修好的项和之后改动引入的新问题能打回，其余由程序降为跟进，交付时列在 PR 正文「跟进」小节和完成消息里。评审者可写成有序列表（评审候选）：按可用表取第一个可用的，任务内不换；报额度用完（`quota_errors`）才自动换下一个重跑这一轮并通知一次，全不可用则挂起等人 |
 | PR 交付 | SDE 完成后由 Hibernaut 合入主干、按改动类型定版本号、跑检查、推分支、开 PR，可选在评审通过且 CI 绿后自动合并。等待 CI 或 GitHub 要求的人工评审时释放 Inbox 租约和 Worker 名额。Switchboard 按仓库、PR 编号和提交唤醒原任务，截止时再查一次；合入主干冲突（版本号以外）或合入后检查失败时交回同一开发会话解决；PR 的 CI 失败时先用 hb 的 gh 身份在同一提交上重跑失败的检查一次，通过就合并，仍失败（或没有重跑权限）也交回同一开发会话，附失败的检查、用例与日志链接，开启评审时，手工解决冲突后一律复审上次通过的快照到合并结果的完整变更（含主干改动），检查失败后的修复按增量复审，超过次数上限才挂起等人；远端连接中断（含 HTTP EOF 和 TLS 握手中断）、其他网络故障、GitHub 查询服务内部错误、5xx 或限流时，依次等 1、5、15 分钟自动续交，仍失败再请人处理；合并后删除源分支并结案；任务要求在 PR 上回报时，SDE 在回执 `pr_comment` 写好评论（可用 `{head_sha}`、`{pr_url}` 等占位），推送并建好或复用 PR 后由 hb 的 gh 身份替换占位发到 PR，同一 head 只发一次，发送失败只记进交付记录和通知、不影响交付结果；与任务来源无关 |
 | 可见终端 | 运行在 Orca 终端里打开，Claude Code 角色收到会话初始化报告便开始校验。人可以旁观、回答提问，后续事件回到同一对话。PR 交付达到项目目标，或开发者报告无需改动且核实无新提交、工作树干净时，默认退出本会话的终端并保留续接 ID。显式设置 `delivery.close_terminal = false` 可保留终端；有待处理工作、在线评审交流或缺少续接 ID 时也保留。项目设 `handoff = "peer"` 时任务、返工与结果经 ccpeer 消息往来，结果落在 launchd 常驻接收端的收件箱，hb 重启不丢 |
-| 工作区管理 | 按任务自动建 `hb-*` worktree、复用，证据齐全（PR 已合并、无未提交改动等）后才回收；交付合并 PR 后自动关闭会话并回收 worktree 和本地分支；当时被排队事件或在线会话挡住的，由后台清扫（启动时一轮，之后默认每 5 分钟，`[runtime] worktree_sweep_interval_seconds`）在其结束后回收；目录已被人手或 Orca 删掉的记录，在没有排队事件、未结束的 Run 等占用时清除，并关闭引用它的会话、发一条告警 |
+| 工作区管理 | 按任务自动建 `hb-*` worktree、复用，证据齐全（PR 已合并、无未提交改动等）后才回收；交付合并 PR 后自动关闭会话并回收 worktree 和本地分支；当时被排队事件或在线会话挡住的，由后台清扫（启动时一轮，之后默认每 5 分钟，`[runtime] worktree_sweep_interval_seconds`）在其结束后回收；目录已被人手或 Orca 删掉的记录，在没有排队事件、未结束的 Run 等占用时清除，并关闭引用它的会话、发一条告警；作废的一单（重复、已在别处修好）用 MCP `hibernaut_abandon_delivery` 放弃交付（不推送，有开着的 PR、未提交改动或仍在用时拒绝），之后清扫把它的 `HEAD` 存进 `refs/hb-abandoned/<branch>` 再回收 |
 | 项目规范注入 | 读取被改仓库的 `AGENTS.md` 与 `guidance.toml`，按任务类型挑选规范文档，从固定 commit 读取 |
 | 人工审批 | 权限门禁返回 `defer`、开发需要人决定或交付受阻时挂起。开发的实现取舍先由派活的 Steward 回答，可沿转交链继续向上问。本机 `/events` 派单可设 `payload.question_to` 为接收问题的 Steward Inbox（如 `user:main`），直接派单且未指定时由用户回答。超出派单边界才发开发提问卡，用任务标题、背景和卡住的原因说明要决定什么，列出建议和两个按钮的具体后果。可先回复任务补充要求，再点批准继续开发，点拒绝则停止。交付审批卡首句说明哪个任务卡在哪一步、为什么。批准后重试交付，拒绝则保留已有提交或 PR，任务按现状结束。命令、路径等收在「详情」里 |
 | 安全 | agent 进程不持有真实密钥（运营者在 `env` 里显式写的除外）：API key 由外置代理注入，Drive 密钥由独立系统用户保管，GitHub 走宿主机凭据 |
@@ -29,10 +29,11 @@ Hibernaut 是常驻型 Agent（Always-on Agent）的运行时：平时休眠、�
 | 执行账本 | 同仓的独立包 `src/ledger/`：每个 Run 记一条档案（结局、执行器、耗时、错误类别、日志、token 与费用），同进程 Switchboard 的审计也记入，存在独立的 `ledger.db`；执行器失败按类别分流（瞬时故障 5/15/45 秒退避重试，配置或权限错误第 1 次即停，执行故障不重试），最终失败发告警；MCP 只读工具查询 Run、日志、审计与执行器统计，`hibernaut_replay_event` 重放失败事件。设计见 [`docs/observability-ledger-design.md`](docs/observability-ledger-design.md) |
 | Memory Hub | 同仓的独立包 `src/memory_hub/`：项目记忆，同一项目的 Inbox 共用；基线按 token 预算加载，稳定部分排在 Prompt Cache 断点前；改 `instructions.md` 要人批准；全文检索记忆与只读知识库挂载（白盒执行器、Steward 与只读的 SDE 会话）；失败复盘两段式沉淀，定期清理。旧的按 Inbox 记忆首次访问时自动并入项目目录。见 [`docs/architecture.md`](docs/architecture.md) §14 |
 | 个人人机协作 | 同仓的独立包 `src/collaboration/`，默认关闭：`user:main` 的薄幕僚长（Skill `builtin:chief-of-staff`）、项目按需抽调的共享专家（单项目读写记忆 + `role://` 角色记忆 + 只读共享与知识库）、收口卡确认后幂等回流到幕僚长、Taskboard 与记忆提案队列、飞书只推审批与阻塞、按需拉取的态势看板与审批页。见 [`docs/architecture.md`](docs/architecture.md) §15 |
+| 连接器层 | 同仓的独立包 `src/connectors/`，只依赖标准库：凭据隔离、协议适配、单系统原子工具（MCP / Unix socket）与不可绕过的硬白名单；业务审批仍由 `PermissionPort` 决定，可为单次调用签发 60 秒的 HMAC Grant，连接器验签、防重放并写只含哈希的回执。新接外部系统一律走这里，首个样板是本机 SCYS（HostBroker）。见 [ADR-0002](docs/adr/0002-connector-layer.md) |
 | Switchboard | 同仓的独立包：外部事件归一、去重、路由、统一出站。飞书文字回复和 GitHub 评论只显示正文，审批卡显示标题。可与 Hibernaut 同进程运行，或经 Relay 连到公网的 Switchboard；`--check` 在发版前无副作用地校验配置，停机时先结清在途请求、投递和发送 |
 | Taskboard | 同仓的独立包：多来源任务归集（一个任务可挂多个来源）、5 态状态机、DAG 依赖与环检测、上游完成后自动解锁下游，经 Switchboard 发 `work.ready` 或给人发待办通知；SQLite 存储。独立常驻服务 `python -m taskboard.app` 经 Relay 消费 Switchboard 事件、经 Switchboard `/mcp` 上行，并以 HTTP `/mcp`（可挂同域子路径，如 `/taskboard/mcp`）或 `--mcp-stdio` 提供 7 个 `tb_*` MCP 工具；Hibernaut 接 `work.ready` 执行，并以 `execution.reported` 回报 `claim` / `update_stage` / `complete` / `release`（审批挂起后恢复仍回写同一任务）。设计见 [`docs/taskboard.md`](docs/taskboard.md) |
-| Runner | 同仓的独立包，只依赖标准库：代码执行宿主，负责 worktree 隔离与安全回收、子进程监管（硬超时与静默看门狗）、多 CLI 驱动与会话续接；本机同进程直调，或经反向 WebSocket 由控制面按工作区亲和调度多个节点。`agent_runtime.adapters.runner_bridge.RunnerExecutorBridge` 把它适配为 `ExecutorPort`，CLI 里每次工具调用先经 `PermissionPort` 判定（放行、拒绝、挂起问人）。由 `hibernaut.toml` 的 `[runner]` 启用（`in_process` 或 `relay`），默认关闭，执行器不变。另有一条互不依赖、同样默认关闭的只读试点路由（`[runner_pilot]`），把一个任务级 Inbox 交给本机独立的 Runner 服务（`python -m runner.service`），启用与回退见 [`deploy/runner/README.md`](deploy/runner/README.md)；另一台 macOS 可作只读 Agent 节点（`python -m runner.agent_service`），只执行显式指名的专用 agent，见 [`deploy/runner/REMOTE.md`](deploy/runner/REMOTE.md)。设计见 [`docs/runner.md`](docs/runner.md) |
-| Dashboard | 同仓的独立包 `src/dashboard/`：只读本地 Web 看板，用于实时查看 Hibernaut、Taskboard 与 Switchboard 运转状态（拓扑与延迟、活跃 Run、挂起/异常告警、事件队列、PR 交付与 worktree、Taskboard 任务、Switchboard 路由与流量、执行账本、`ccpeer` 与 Outbox 报告）。运行 `PYTHONPATH=src python3 -m dashboard --config hibernaut.toml` 访问 `http://127.0.0.1:8877` |
+| Runner | 同仓的独立包，只依赖标准库：代码执行宿主，负责 worktree 隔离与安全回收、子进程监管（硬超时与静默看门狗）、多 CLI 驱动与会话续接；本机同进程直调，或经反向 WebSocket 由控制面按工作区亲和调度多个节点。`agent_runtime.adapters.runner_bridge.RunnerExecutorBridge` 把它适配为 `ExecutorPort`，CLI 里每次工具调用先经 `PermissionPort` 判定（放行、拒绝、挂起问人）。由 `hibernaut.toml` 的 `[runner]` 启用（`in_process` 或 `relay`），默认关闭，执行器不变。另有一条互不依赖、同样默认关闭的只读试点路由（`[runner_pilot]`），把一个任务级 Inbox 交给本机独立的 Runner 服务（`python -m runner.service`），启用与回退见 [`deploy/runner/README.md`](deploy/runner/README.md)；另一台 macOS 可作只读 Agent 节点（`python -m runner.agent_service`，经 SSH 隧道或私网 TLS 直连），只执行显式指名的专用 agent，节点不在线时可回落到本机以同样的只读形状执行，见 [`deploy/runner/REMOTE.md`](deploy/runner/REMOTE.md)。设计见 [`docs/runner.md`](docs/runner.md) |
+| Dashboard | 同仓的独立包 `src/dashboard/`：只读本地 Web 看板，用于实时查看 Hibernaut、Taskboard 与 Switchboard 运转状态（拓扑与延迟、活跃 Run、挂起/异常告警、事件队列、PR 交付与 worktree、Taskboard 任务、Switchboard 路由与流量、执行账本、`ccpeer` 与 Outbox 报告）。运行 `PYTHONPATH=src python3 -m dashboard --config hibernaut.toml` 访问 `http://127.0.0.1:8877`；`GET /healthz` 给外部监控探活，仅基础设施硬故障（数据库、Switchboard/relay、卡死租约、`workspace-pull`）返回 503，业务失败返回 200 与 `status: "degraded"`（见 [`deploy/linux/README.md`](deploy/linux/README.md)） |
 
 ## 工作方式
 
@@ -48,7 +49,7 @@ Hibernaut 是常驻型 Agent（Always-on Agent）的运行时：平时休眠、�
 
 一轮 Run：事件写入 Event Inbox 并立即 ACK → 找到或新建会话、选定 Agent → 执行，每次工具调用先过权限门禁 → 写回状态与结果，释放租约后休眠。术语定义见 [`docs/glossary.md`](docs/glossary.md)。
 
-运行时初始化 SQLite 数据库时会一次提交基础表和索引。若这一步失败，本次新增的表和索引会一起回滚。
+运行时主库和执行账本（`ledger.db`）各自在一个 SQLite 事务内创建基础表和索引。若建库失败，该库本次新增的表和索引会一起回滚。重新打开结构已完整的账本时，无需等待其他连接提交正在写入的记录。
 
 ## 快速开始
 
@@ -78,7 +79,7 @@ curl -s localhost:8080/events -H 'Content-Type: application/json' -d @docs/dispa
 
 在 Claude Code 等客户端里接入 MCP：`python3 -m agent_runtime.app.main --mcp-stdio --config <hibernaut.toml>`；远程接入设 `mcp_enabled = true`，用 `Authorization: Bearer <HIBERNAUT_MCP_TOKEN>` 访问 `POST /mcp`。
 
-本机还可把已授权的 SCYS 搜索共享给手动启动和 HB 托管的 Claude Code、Codex。入口为 `python -m agent_runtime.app.main host-mcp`，Claude 打印模式可把逐次审批交给本机前台终端，安装与退出见[本机 SCYS MCP 试点](docs/host-mcp.md)。
+本机还可把已授权的 SCYS 搜索共享给手动启动和 HB 托管的 Claude Code、Codex。入口为 `python -m agent_runtime.app.main host-mcp`（不装 HB 时用独立连接器 `python -m connectors`），Claude 打印模式可把逐次审批交给本机前台终端，安装与退出见[本机 SCYS MCP 试点](docs/host-mcp.md)。
 
 手动启动或 HB 托管的 Claude Code、Codex 也可通过权限中心申请合并指定 GitLab MR 的一个 head，并用原申请 ID 查询结果。中心要求该 head 的流水线在申请和执行前均已通过。默认关闭。部署、本人审批、会话恢复和回退见[GitLab 合并试点](docs/gitlab-merge-mcp.md)。
 
@@ -97,7 +98,7 @@ Hibernaut 的配置在 `hibernaut.toml`，带注释的模板是 [`hibernaut.exam
 | `[ops_tools]` | 运维 Inbox 的 `dokploy` 工具（绑定写 `ops_tools = true` 时必填）：`dokploy_script` Dokploy 脚本路径，`staging_environments` 算预发布的环境名（默认 `["staging"]`，其余按生产、上线等批准），`timeout_seconds`；Linux 上另写 `dokploy_proxy_url` 与 `dokploy_proxy_token_file`（两项同写，见 [`deploy/dokploy-proxy/`](deploy/dokploy-proxy/README.md)） |
 | `[onboarding]` | 系统 Steward 接入项目：`label_owners` 列出可以在其仓库上建标签的 GitHub owner，默认空 = 不建，列为待人做 |
 | `[channels]` | HTTP 端口、MCP 的密钥环境变量名；`outbox_dir` 设置后每条 Outbox 消息另存为该目录下一个带任务上下文的 Markdown 文件；配置了 `auto_merge` 却停在 PR 未合并时，状态为「待合并」并写明 PR 链接与未合并原因 |
-| `[executors.<id>]` | 底层驱动：CLI 模板（写 `command`），或供 Agent 引用的 Claude Code 启动器与计费（都不写）。旧写法仍可用：写 `role` 或 `command` 即同时是同名 Agent。可选 `max_concurrency` 限制同时跑该执行器的 Inbox 数（跨项目、跨引用它的 Agent 合计；只限某个 Agent 就写在 `[agents.<id>]`） |
+| `[executors.<id>]` | 底层驱动：CLI 模板（写 `command`），或供 Agent 引用的 Claude Code 启动器与计费（都不写）。旧写法仍可用：写 `role` 或 `command` 即同时是同名 Agent。可选 `max_concurrency` 限制同时跑该执行器的 Inbox 数（跨项目、跨引用它的 Agent 合计；只限某个 Agent 就写在 `[agents.<id>]`）。CLI 模板的提示词默认写进 stdin（`prompt_via = "stdin"`，单独一项 `{prompt}` 从参数里去掉），因为 Linux 限制单个参数不超过 128 KiB；CLI 读不了 stdin 时写 `prompt_via = "argv"` |
 | `[agents.<id>]` | Agent：`executor` 指向驱动，`role` 为 `sde` / `code-reviewer` / `steward`，另有 `model`、`effort`、`skills`、`description`，可选 `max_concurrency` 只限这个 Agent（不影响共用同一驱动的别的 Agent）。SDE 的 `review`、`reviewer` 决定评审开关和评审者（一个名字，或评审候选的有序列表）；`steward` 有 `checkout_access = "readonly"`（唯一取值）、可选 `workdir`（工作目录，未写用项目检出）与 `branch`（每次运行前核对该目录的分支，不一致则挂起，不切换） |
 | `[availability]` | 选评审候选用：`file` 是外面写的可用表（JSON，可选，支持 `~`），`quota_cooldown_seconds` 是报额度用完的评审者多久内不再选（默认 3600）。额度报错的正则写在 `[executors.<id>]` 的 `quota_errors` |
 | `[launchers.<name>]`、`[credential_proxy]` | Claude Code 启动命令；`billing = "api"` 时经外置凭据代理。启动器与执行器的 `env` 原样传给 Claude Code，`model` 可写任意模型名，例如经本机网关跑非 Claude 模型（示例见模板里的 `gpt-reviewer`）。凭据类键（`*_KEY`、`*_TOKEN`、`*_SECRET` 等）只能配在指向本机回环地址的 `ANTHROPIC_BASE_URL` 旁，值只能是短占位，像真实密钥（`sk-`、`ghp_` 等前缀或超过 24 个字符）即报错，报错不打印值；`subscription` 下网关不在本机即报错；配置写明的网关与 token 在会话开始时核对生效值，被启动器改掉即中止 |
@@ -105,8 +106,8 @@ Hibernaut 的配置在 `hibernaut.toml`，带注释的模板是 [`hibernaut.exam
 | `[[timers]]` | 按 `interval_seconds` 往绑定的 `inbox_id` 投 `timer:<name>`，由普通 CLI 执行器跑配置指定的脚本。睡眠或停机错过多次只补一次，上一次尚在排队或运行时跳过本次。可选 `start_at`（带时区的时间，如 `2026-12-07T09:40:00+08:00`）把触发钉在 `start_at + k × interval_seconds` 上，例如每周一 09:40；不写则从生效时刻起算。白盒工具创建的周期任务也采用新的补跑规则。配置例见 [`hibernaut.example.toml`](hibernaut.example.toml)。 |
 | `[[projects.<name>.inbox_bindings]]` | Inbox 与 Agent 的绑定：`pattern`（整串匹配的正则）、`default_agent`、`agents` 白名单、`rules`（按 `source` / `event_type` / `tags` 选 Agent；具名定时器的来源是 `timer:<timer_name>`）。写了绑定的项目，转投只能到有绑定覆盖的 Inbox |
 | `[projects.<name>.delivery]` | PR 交付：开 PR、自动合并、版本文件、检查命令、是否要求评审和 CI、冲突、检查失败与 CI 失败交回开发的次数上限（`max_handbacks`）、合并后是否删除源分支（`delete_branch`）、来自 GitHub Issue 的任务在 PR 正文里怎么写这个 Issue（`issue_link`：`closes` 合并后关闭 / `refs` 只关联，默认 / `none` 不写） |
-| `[projects.<name>.release]` | 项目 Steward 的 `release_tag(tag)` 工具（要同时写 `delivery`）：`staging_prefix`（默认 `c`，预发布，在远端 main 的最新提交上打，直接推）、`production_prefix`（默认 `v`，生产，打在同号预发布 tag 的提交上，先挂起走审批卡；只有 `production_approvers` 里的飞书 open_id 亲手点的批准、且批的就是这个 tag 和这个提交，才推得出去，名单为空则生产 tag 一律不推），tag 须严格写成 `c0.9.47-1` 这样（大写、`refs/tags/` 等写法拒绝），远端已有则拒绝；两个前缀不分大小写不能互为前缀，预发布前缀也不能与 `v` 重叠（部署工作流把 `v*` 当生产），否则加载报错；以 delivery 的 `git_command` 推注解 tag，之后等 `workflow`（默认 `deploy.yml`）的 Actions 运行结束（`deploy_timeout_seconds`，默认 2400；`poll_seconds`），成功再查 `staging_health_url` / `production_health_url`（https），结果作为一条 `source = "release"` 的事件回到项目主 Inbox。写了 `pretest_bot`（Orca bot 地址，如 `bot:探索式测试`）时，预发布健康后用 `orca orchestration send` 交它测，报告回投 `<项目主 Inbox>:pretest-<tag>` |
-| `[gdrive]` | Drive 任务队列，部署见 [`deploy/gdrive-proxy/`](deploy/gdrive-proxy/README.md)。任务可引用队列根下 `附件/` 里的文件（frontmatter `attachments` 写文件 ID 或原名，逗号分隔、`[a, b]` 或逐行 `- a` 均可，或正文里写该文件的 Drive ID），Run 开始时下载到 `attachments_dir`（默认数据库旁的 `attachments/`，在 worktree 之外），任务正文末尾附上路径、大小和 sha256，会话结案后删除。上传 `.md` 任务文件时关掉 Drive「将上传的文件转换为 Google 文档格式」 |
+| `[projects.<name>.release]` | 项目 Steward 的 `release_tag(tag)` 工具（要同时写 `delivery`）：`staging_prefix`（默认 `c`，预发布，在远端 main 的最新提交上打，直接推）、`production_prefix`（默认 `v`，生产，打在同号预发布 tag 的提交上，先挂起走审批卡；只有 `production_approvers` 里的飞书 open_id 亲手点的批准、且批的就是这个 tag 和这个提交，才推得出去，名单为空则生产 tag 一律不推），tag 须严格写成 `c0.9.47-1` 这样（大写、`refs/tags/` 等写法拒绝），远端已有则拒绝；两个前缀不分大小写不能互为前缀，预发布前缀也不能与 `v` 重叠（部署工作流把 `v*` 当生产），否则加载报错；以 delivery 的 `git_command` 推注解 tag，之后等 `workflow`（默认 `deploy.yml`）的 Actions 运行结束（`deploy_timeout_seconds`，默认 2400；`poll_seconds`），成功再查 `staging_health_url` / `production_health_url`（https），结果作为一条 `source = "release"` 的事件回到项目主 Inbox。写了 `pretest_inbox`（如 `sys:exploratory-testing`，须有绑定；默认空 = 不测）时，预发布健康后向它投一条测试单，payload `test` 写明环境、tag、提交和报告投回的 `<项目主 Inbox>:pretest-<tag>`；旧键 `pretest_bot`（Orca bot 地址，如 `bot:探索式测试`）照旧可用：只写它时照旧用 `orca orchestration send` 交 bot 测，加载时记 WARNING 建议改用 `pretest_inbox`；两个都写时以 `pretest_inbox` 为准 |
+| `[gdrive]` | Drive 任务队列，部署见 [`deploy/gdrive-proxy/`](deploy/gdrive-proxy/README.md)。任务可引用队列根下 `附件/` 里的文件（frontmatter `attachments` 写文件 ID 或原名，逗号分隔、`[a, b]` 或逐行 `- a` 均可，或正文里写该文件的 Drive ID），Run 开始时下载到 `attachments_dir`（默认数据库旁的 `attachments/`，在 worktree 之外），任务正文末尾附上路径、大小和 sha256，会话结案后删除。上传 `.md` 任务文件时关掉 Drive「将上传的文件转换为 Google 文档格式」。frontmatter 的 `base_ref` 须是一个 git 引用（如 `origin/main`，不含空白），不合格的任务不派发，文件移到 `失败/` 并写明原因 |
 | `[memory_hub]` | 项目记忆：`[memory_hub.budget]` 基线预算（`[memory_hub.projects.<project_key>.budget]` 按项目覆盖）、`[memory_hub.mounts.<name>]` 只读知识库、`[memory_hub.inbox_projects]` 指定 Inbox 归哪个项目、`gc_interval_seconds` 清理周期、`[memory_hub.http]` 可选的 HTTP 与 MCP 服务。不写用默认值 |
 | `[collaboration]`、`[experts.<role>]` | 个人人机协作（默认关闭）：`chief_inbox` 幕僚长的 Inbox、`[collaboration.taskboard]` 后续任务与简报用的 Taskboard、`[collaboration.hub]` 看板与审批页；`[experts.<role>]` 声明共享专家，项目用 `experts = ["<role>"]` 抽调。见 `docs/architecture.md` §15 |
 | `[switchboard]` | 同进程运行 Switchboard 或经 Relay 连接远程 Switchboard；公网 VPS 容器部署见 [`deploy/switchboard/`](deploy/switchboard/README.md)，与 Taskboard 同域部署见 [`deploy/taskboard/`](deploy/taskboard/README.md) |
@@ -131,7 +132,7 @@ GitHub 入站只经 Switchboard。把 GitHub Webhook 指向 Switchboard 的 `/we
 
 `[gdrive] poll_interval_seconds` 继续控制 Drive 任务队列的轮询周期。
 
-Switchboard 自己的配置在 `switchboard.toml`（模板 [`switchboard.example.toml`](switchboard.example.toml)）。发版或重启前先校验：`PYTHONPATH=src python3 -m switchboard.app --config switchboard.toml --check`，不建目录和数据库、不监听端口、不访问网络；通过时退出码 0，否则在 stderr 给出配置路径和字段名并以 1 退出。顶层 `shutdown_timeout_seconds`（默认 10 秒，正数，写在第一个 `[表]` 之前）是停机等待在途工作的上限，`docker stop`、systemd 等的强杀时限要比它长。细节见 [`deploy/switchboard/`](deploy/switchboard/README.md)。
+Switchboard 自己的配置在 `switchboard.toml`（模板 [`switchboard.example.toml`](switchboard.example.toml)）。发版或重启前先校验：`PYTHONPATH=src python3 -m switchboard.app --config switchboard.toml --check`，不建目录和数据库、不监听端口、不访问网络；通过时退出码 0，否则在 stderr 给出配置路径和字段名并以 1 退出。顶层 `shutdown_timeout_seconds`（默认 10 秒，正数，写在第一个 `[表]` 之前）是停机等待在途工作的上限，`docker stop`、systemd 等的强杀时限要比它长。Relay 与 `/mcp` 可以给每个 `consumer_id` 签自己的令牌：`[auth.relay]`、`[auth.mcp]` 只存令牌的 SHA-256，列出的 consumer 不再认共享的 `SWITCHBOARD_*_WEBHOOK_SECRET`，撤一台机器（值改成 `[]`）不影响其他机器；不配这两张表时行为不变。细节见 [`deploy/switchboard/`](deploy/switchboard/README.md)。
 
 ## 运行
 
@@ -168,11 +169,11 @@ python3 scripts/run_updating.py --config hibernaut.toml
 | [`docs/dispatch/`](docs/dispatch) | 派单模板：SDE 任务（`/events`、Drive）、独立评审 |
 | [`deploy/gdrive-proxy/`](deploy/gdrive-proxy/README.md) | Drive 队列凭据代理的安装与升级（仅部署 `src/agent_runtime`）；可选的上游请求上传（只写一个指定文件夹） |
 | [`deploy/dokploy-proxy/`](deploy/dokploy-proxy/README.md) | Linux 上 Dokploy 令牌的凭据代理：独立用户持令牌，按 uid 认人；hb 只读名单内接口和字段，改动只认另设的写账号 |
-| [`deploy/switchboard/`](deploy/switchboard/README.md) | Switchboard 公网 VPS 容器部署（Docker Compose + Caddy 自动 TLS，或接入 Dokploy / Traefik 等已有反向代理）、GitHub App 收事件与回写评论、`scripts/onboard_project.py` 一键接入新仓库、Hibernaut 配对、冒烟验收、灰度切流与回滚 |
+| [`deploy/switchboard/`](deploy/switchboard/README.md) | Switchboard 公网 VPS 容器部署（Docker Compose + Caddy 自动 TLS，或接入 Dokploy / Traefik 等已有反向代理）、GitHub App 收事件与回写评论、`scripts/onboard_project.py` 一键接入新仓库、Hibernaut 配对、按 consumer 签令牌与迁移顺序、冒烟验收、灰度切流与回滚 |
 | [`deploy/taskboard/`](deploy/taskboard/README.md) | Switchboard + Taskboard 同域子路径联合部署（`/switchboard`、`/taskboard`，Dokploy / Traefik 或 Caddy）、各服务独立 ref 与配置哈希的按需更新、路由切流与一键回滚、旧域名平滑下线 |
 | [`scripts/prepare_taskboard_deploy.py`](scripts/prepare_taskboard_deploy.py) | `render`：校验两份配置、生成 `TASKBOARD_MCP_TOKEN`（0600 文件，默认打码）、算配置哈希与切流状态；`smoke --base-url https://<域名>`：两个健康检查、`/taskboard/mcp` 无令牌 401、带令牌列出 7 个 `tb_*` 工具 |
 | [`deploy/ccpeer/`](deploy/ccpeer/README.md) | `ccpeer` 接收端的 launchd 常驻部署（登录自启、崩溃拉起）、运行时文件、同名接收端规则与手工排查命令；`handoff = "peer"` 的项目依赖它 |
-| [`deploy/linux/`](deploy/linux/README.md) | hb 在 Linux 主机（`codex-lab-sg-1`）上常驻：systemd 用户服务、GitHub App 身份的 `gh` 与 git 凭据助手（私钥只在独立用户的令牌签发方）、经 Lisa 出口的 Claude 与 magpie、Mac 配置转 Linux 版（默认影子配置）、容器验收与第 2 阶段上机步骤 |
+| [`deploy/linux/`](deploy/linux/README.md) | hb 在 Linux 主机（`codex-lab-sg-1`）上常驻：systemd 用户服务、GitHub App 身份的 `gh` 与 git 凭据助手（私钥只在独立用户的令牌签发方）、经 Lisa 出口的 Claude 与 magpie、Mac 配置转 Linux 版（默认影子配置）、纳管项目的 Orca 登记检查、容器验收与第 2 阶段上机步骤 |
 | [`docs/adr/`](docs/adr) | 架构决策记录 |
 
 ## 开发
@@ -192,8 +193,10 @@ src/runner/       # 独立包：代码执行宿主（worktree、进程监管、C
 src/ledger/       # 独立包：执行账本与审计（独立 ledger.db、运行日志、错误分类、MCP 只读查询），只依赖标准库
 src/dashboard/    # 独立包：只读本地 Web 看板（HB / TB / SB 实时总览与详情页），只依赖标准库
 src/collaboration/  # 独立包：专家池、收口卡、角色记忆、通知策略、简报与 hub 看板，只依赖标准库
+src/connectors/   # 独立包：外部系统连接器（凭据隔离、原子工具、硬白名单、短时 Grant 与回执；首个样板 HostBroker + SCYS），只依赖标准库
 schemas/taskboard/  # Taskboard 与 Switchboard 之间事件 metadata 的 JSON Schema（Draft 2020-12）
 schemas/runner/v1/  # Runner 协议（capabilities、run_request、run_result、interrupt、reclaim）的 JSON Schema（Draft 2020-12）
+schemas/connectors/v1/  # 连接器 Grant 与审计回执的 JSON Schema（Draft 2020-12，ADR-0002）
 schemas/v1/         # 执行账本的 AuditRecord / RunRecord（ADR-0001）、Memory Hub 与协作（收口卡、专家、简报）的 JSON Schema（Draft 2020-12）
 ```
 

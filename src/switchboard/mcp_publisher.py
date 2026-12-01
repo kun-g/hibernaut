@@ -4,6 +4,7 @@ import itertools
 import json
 from typing import Any, Final, cast
 
+from switchboard.consumer_auth import CONSUMER_HEADER
 from switchboard.envelope import CanonicalEvent
 from switchboard.http_client import HttpClient, UrllibHttpClient
 from switchboard.ports import CredentialBrokerPort, IngestResult, IngestStatus
@@ -29,8 +30,11 @@ class SwitchboardMCPPublisher:
         *,
         http_client: HttpClient | None = None,
         credential_channel: str = MCP_CREDENTIAL_CHANNEL,
+        consumer_id: str | None = None,
     ) -> None:
         self.mcp_url = mcp_url
+        # Sent as X-Switchboard-Consumer, so a hub with per-consumer tokens checks the token against this consumer.
+        self.consumer_id = consumer_id
         self._credentials = credentials
         self._http: HttpClient = http_client or UrllibHttpClient()
         self._channel = credential_channel
@@ -54,11 +58,14 @@ class SwitchboardMCPPublisher:
             "method": "tools/call",
             "params": {"name": tool, "arguments": arguments},
         }
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        if self.consumer_id:
+            headers[CONSUMER_HEADER] = self.consumer_id
         try:
             response = self._http.request(
                 "POST",
                 self.mcp_url,
-                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                headers=headers,
                 body=json.dumps(request, ensure_ascii=False).encode("utf-8"),
             )
         except OSError as exc:

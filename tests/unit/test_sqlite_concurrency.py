@@ -120,6 +120,9 @@ class TestSQLiteThreadSafety(unittest.TestCase):
 
     def test_mixed_readers_and_writers_do_not_interfere(self) -> None:
         db = SQLiteDatabase(self.db_path)
+        # This workload checks transaction isolation, not durability after a power loss.
+        # Keep the file-backed WAL and all 1,000 write transactions, without a sync per commit.
+        db._conn.execute("PRAGMA synchronous=NORMAL")
         inbox = SQLiteInboxAdapter(db)
         outbox = SQLiteOutboxAdapter(db)
         errors: list[BaseException] = []

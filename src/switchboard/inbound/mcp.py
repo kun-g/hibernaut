@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import hmac
 import json
 from collections.abc import Callable, Mapping
 from typing import Any, Final, cast
 
 from switchboard import __version__
+from switchboard.config import ConsumerTokenDigests
+from switchboard.consumer_auth import CONSUMER_HEADER, ConsumerTokens
 from switchboard.envelope import CanonicalEvent, EventType, Source, format_utc, new_ulid, normalize_utc, utc_now
 from switchboard.inbound._util import lower_headers, obj, parse_json_object, reject, text
 from switchboard.pipeline import Clock, InboundPipeline, describe_ingest
@@ -137,19 +138,21 @@ class MCPInboundAdapter:
         replay: Callable[[str, str], DeliveryRow],
         *,
         clock: Clock = utc_now,
+        consumer_tokens: ConsumerTokenDigests | None = None,
     ) -> None:
-        self._credentials = credentials
+        self._tokens = ConsumerTokens("mcp", credentials, consumer_tokens or {})
         self._pipeline = pipeline
         self._scopes = scopes
         self._replay = replay
         self._clock = clock
 
     def authorized(self, headers: Mapping[str, str]) -> bool:
-        expected = self._credentials.get_webhook_secret("mcp")
-        supplied = lower_headers(headers).get("authorization", "")
-        if not expected or not supplied.startswith("Bearer "):
+        lowered = lower_headers(headers)
+        supplied = lowered.get("authorization", "")
+        if not supplied.startswith("Bearer "):
             return False
-        return hmac.compare_digest(expected.encode(), supplied.removeprefix("Bearer ").strip().encode())
+        consumer = lowered.get(CONSUMER_HEADER.lower(), "").strip() or None
+        return self._tokens.verify(consumer, supplied.removeprefix("Bearer ").strip())
 
     def handle(self, headers: Mapping[str, str], raw_body: bytes) -> AdapterParseResult:
         if not self.authorized(headers):

@@ -39,6 +39,9 @@ args = ["-p", "{prompt}", "--output-format", "json"]
 # 可选：当 session.executor_id == "claude" 且存在 executor_session_id 时，自动使用原生会话续接参数
 resume_args = ["-p", "{prompt}", "--resume", "{executor_session_id}", "--output-format", "json"]
 timeout_seconds = 300.0
+# 可选：提示词怎么交给 CLI。stdin（默认）：单独一项 "{prompt}" 从参数里去掉，提示词写进 stdin；没写 "{prompt}" 时同样走 stdin。
+# Linux 限制单个参数不超过 128 KiB，评审提示词带整份 diff 会超。CLI 读不了 stdin 时写 argv（内置 dsh 模板就是）。
+# prompt_via = "stdin"
 # 可选：透传本地模型网关（如 yetone/magpie）所需环境变量
 # [executors.claude.env]
 # ANTHROPIC_BASE_URL = "http://127.0.0.1:8787"
@@ -393,6 +396,25 @@ issue_link = "refs"             # 任务来自 GitHub Issue 时 PR 正文开头�
 git_command = "git"
 gh_command = "gh"
 
+# 可选：项目 Steward 的 release_tag（打 c* / v* tag 部署，见 README 配置表）。写了 pretest_inbox 时，预发布健康后向它投一张测试单，
+# payload.test 写明这次测哪个环境、哪个 tag，报告投回哪里（<项目主 Inbox>:pretest-<tag>，由项目 Steward 分拣）；不写 = 不测。
+# [projects.hibernaut.release]
+# staging_health_url = "https://pre.example.com/health"
+# production_health_url = "https://example.com/health"
+# production_approvers = ["ou_xxx"]
+# pretest_inbox = "sys:exploratory-testing"   # 须有下面这样的绑定；旧键 pretest_bot（Orca bot）只在没写本项时照旧交 bot
+#
+# 测试角色：一个命令执行器，在自己的目录里收测试单（最后一个参数是含 ## events 的提示），用无头浏览器测、出报告、投回 report_inbox。
+# [executors.exploratory-tester]
+# command = "/usr/bin/python3"
+# args = ["/absolute/path/to/workspace/runtime/tools/exploratory_testing/exploratory_tester.py"]
+# timeout_seconds = 7200.0
+# [[runtime.inbox_bindings]]
+# pattern = "sys:exploratory-testing"
+# default_agent = "exploratory-tester"
+# agents = ["exploratory-tester"]
+# workdir = "/absolute/path/to/tester-state"   # 可写，只给这一个 Inbox
+
 # 可选：handoff = "peer" 的项目所用的 ccpeer 接收端（launchd 常驻，见 deploy/ccpeer/README.md；hb 只读它的收件箱，不启动它）。
 # 任务、返工、跟进以 peer 消息发给 Orca 终端里的 Claude Code 会话，会话用 SendMessage 把结果 JSON 发回这个名字。
 # [peer]
@@ -463,11 +485,20 @@ gh_command = "gh"
 # worktree_backend = "git"               # git | orca
 # state_dir = "runner"                   # 不填 = runtime.db_path 所在目录下的 runner/；logs_dir 不填 = <state_dir>/logs
 # relay：
-# listen_host = "127.0.0.1"              # 只说明文 ws；跨网络时前面要有 TLS
+# listen_host = "127.0.0.1"              # 回环：明文 ws，节点经加密隧道进来。写私网地址时下面三项必填
+# tls_cert_file = "runner-hub.pem"       # Hub 的证书链与私钥（相对本文件）；节点用签发它的私有 CA 校验
+# tls_key_file = "runner-hub.key"
+# allowed_peers = ["100.64.0.2"]         # 只接这些来源 IP；其他地址不做 TLS 握手即断开
 # listen_port = 8790
 # token_env = "HIBERNAUT_RUNNER_TOKEN"   # 节点共享 token 所在的环境变量，启动时取出并从环境里删除
 # token_file = "~/.config/hibernaut/runner-agent.token"   # 与 token_env 二选一：本用户所有、0600、至少 32 个字符；不能与试点共用
 # affinity_db_path = "runner/affinity.db"   # 不填 = runtime.db_path 所在目录下的 runner/affinity.db
+# [runner.nodes.mm5]                     # 多个节点时每个一枚令牌（代替 token_env / token_file）：只能以这个 runner_id、
+# token_file = "~/.config/hibernaut/runner-mm5.token"   # 从 address 连入；allowed_peers 不写时取各节点的 address
+# address = "100.64.0.2"
+# fallback_command = "/usr/bin/claude"  # 只读专用：等满 node_wait_seconds 仍没有节点接单时，在本机用节点同样的只读 CLI
+#                                        # （Read / Grep / Glob）执行；要求 readonly_only = true，runner_id 写本机名（不能是 local）
+# fallback_model = "sonnet"              # 可选，本机回落用的模型
 # 远端只读 Agent 节点（专用执行器 + 加密隧道）的完整配置、验证与回退见 deploy/runner/REMOTE.md。
 
 # 项目记忆（Memory Hub）。不写这一段用下列默认值；改动要重启。同一项目的 Inbox 共用 <memory_root>/projects/<project_key>/。

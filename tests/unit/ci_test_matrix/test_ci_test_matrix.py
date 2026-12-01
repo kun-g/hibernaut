@@ -33,11 +33,13 @@ def test_full_mode_balances_unit_and_integration_files_across_both_lanes(tmp_pat
     # The old split kept every unit test and half the integration files on lane 1.
     durations = {f"tests/unit/test_u{i}.py": 0.2 for i in range(60)}
     durations |= {f"tests/integration/test_i{i}.py": 1.0 + i % 7 for i in range(30)}
-    _touch(tmp_path, [*durations, "tests/integration/support/helper.py"])
+    # pytest also collects *_test.py; such a file is never ignored, so lane 1's own discovery runs it.
+    _touch(tmp_path, [*durations, "tests/integration/support/helper.py", "tests/custom/future_test.py"])
     lane1, lane2 = _full_split(tmp_path, durations)
     assert sorted(lane1 + lane2) == sorted(durations)
     _assert_balanced(durations, lane1, lane2)
     assert any(path.startswith("tests/unit/") for path in lane2)
+    assert not any("future_test" in path for path in lane2)
 
 
 def test_full_mode_spreads_test_files_the_recording_has_not_seen(tmp_path: Path) -> None:

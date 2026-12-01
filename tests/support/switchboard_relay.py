@@ -68,6 +68,9 @@ class RelayHarness:
         self,
         relay: Mapping[str, Any] | None = None,
         delivery: Mapping[str, Any] | None = None,
+        *,
+        auth: Mapping[str, Any] | None = None,
+        credentials: StaticCredentials | None = None,
     ) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         sections: dict[str, Mapping[str, Any]] = {
@@ -75,12 +78,14 @@ class RelayHarness:
         }
         if delivery is not None:
             sections["delivery"] = delivery
+        if auth is not None:
+            sections["auth"] = auth
         config = make_config(self.tmp.name, **sections)
         config = replace(config, http=replace(config.http, port=0))
         self.audit = RecordingAuditSink()
         self.board = build_switchboard(
             config,
-            credentials=StaticCredentials(),
+            credentials=credentials or StaticCredentials(),
             audit=self.audit,
             http_client=FakeHttpClient(),
         )

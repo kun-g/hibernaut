@@ -119,7 +119,7 @@ async def launch(client, mode, profile, env, cwd, *, binding=None, rid=None):
             args = native_args + (["-c", "developer_instructions={prompt}"] if client == "codex"
                                   else ["--append-system-prompt", "{prompt}"])
             executor = LocalCLIExecutor(worktree_manager=Mock(), bound_workdir=cwd, inbox_checkout_map={},
-                                        default_executor=client, templates={client: CLITemplate(client, client, tuple(args))},
+                                        default_executor=client, templates={client: CLITemplate(client, client, tuple(args), prompt_via="argv")},
                                         gitlab_merge_profile=profile)
             caps = Mock()
             caps.permissions = AutoModePermissionAdapter()
