@@ -520,7 +520,7 @@ class AgentWorker:
                 claimed = [own_task(evt, self._sessions) for evt in claimed]
                 restarted = False
                 snapshot_ids = {evt.event_id for evt in claimed}
-                batches = self._group_into_batches(claimed)
+                batches = self._wakes_first(self._group_into_batches(claimed))
                 scheduled_ids = {evt.event_id for _, b in batches for evt in b}
                 unscheduled_ids = [evt.event_id for evt in claimed if evt.event_id not in scheduled_ids]
                 completed_or_failed_ids: set[str] = set()
@@ -528,6 +528,11 @@ class AgentWorker:
                 try:
                     for batch_idx, (session_ref, batch) in enumerate(batches):
                         if self._retired:
+                            break
+                        if batch_idx and self._new_work(session_ref, batch) and self._wake_arrived(inbox_id):
+                            # A wake that came during an earlier batch goes before new work left in this claim: the
+                            # unrun batches return to pending below and the next claim puts the wake first.
+                            restarted = True
                             break
                         self._lock.renew(inbox_id, self._worker_id, self._lease_ttl_seconds)
                         wake_signal.clear()
@@ -1994,6 +1999,38 @@ class AgentWorker:
             open_batches[resolved_key] = new_batch
             batches.append((resolved_session, new_batch))
         return batches
+
+    @classmethod
+    def _wakes_first(
+        cls, batches: list[tuple[SessionRef | None, list[Event]]]
+    ) -> list[tuple[SessionRef | None, list[Event]]]:
+        # Resuming a suspended session (a PR or CI wake, a deadline, a decision) is a short Run; new work in the
+        # same inbox can take hours, so a waiting session never queues behind it. A wake passes only new work: a
+        # close or a message to an existing session may change what it resumes, so those keep inbox order.
+        ordered: list[tuple[SessionRef | None, list[Event]]] = []
+        for session_ref, batch in batches:
+            at = len(ordered)
+            if cls._resumes_suspended(batch, session_ref):
+                while at and cls._new_work(*ordered[at - 1]):
+                    at -= 1
+            ordered.insert(at, (session_ref, batch))
+        return ordered
+
+    @classmethod
+    def _new_work(cls, session_ref: SessionRef | None, batch: list[Event]) -> bool:
+        return session_ref is None and not cls._is_close_session_batch(batch)
+
+    def _wake_arrived(self, inbox_id: str) -> bool:
+        # Pending events are only those that arrived after this claim; the claimed ones are 'processing'.
+        wakes = [e for e in self._inbox.fetch_pending(inbox_id) if self._resumes_waiting(e)]
+        return bool(wakes) and bool(self._runnable(wakes))
+
+    def _resumes_waiting(self, event: Event) -> bool:
+        request_id = event.payload.get("approval_request_id")
+        if not isinstance(request_id, str) or not request_id:
+            return False
+        waiting = self._sessions.find_by_request_id(request_id)
+        return waiting is not None and waiting.status == "suspended" and waiting.inbox_id == event.inbox_id
 
     @staticmethod
     def _resumes_suspended(batch: list[Event], session_ref: SessionRef | None) -> bool:
