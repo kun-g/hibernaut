@@ -65,7 +65,7 @@ class Fixture(unittest.TestCase):
         self.now = 0.0
         self.config = ReleaseConfig(
             staging_health_url="https://pre.example/health", production_health_url="https://pro.example/health",
-            deploy_timeout_seconds=60, poll_seconds=1, pretest_bot="bot:探索式测试",
+            deploy_timeout_seconds=60, poll_seconds=1, pretest_inbox="sys:exploratory-testing",
             production_approvers=(KUN,),
         )
         self.tools = self.make()
@@ -127,17 +127,58 @@ class RunTests(Fixture):
                              "url": "https://github.com/x/actions/runs/7", "headSha": self.main}]
         self.health["https://pre.example/health"] = 200
         watch()
-        [event] = self.reported
+        [ask, event] = self.reported
         self.assertEqual(event.inbox_id, "proj:auradesk")
         self.assertEqual(event.payload["release"]["deploy"], "success")
         self.assertEqual(event.payload["release"]["health"], 200)
         self.assertEqual(event.payload["release"]["pretest"], "sent")
-        [send] = [c for c in self.remote.calls if c[0] == "orca"]
-        self.assertEqual(send[:6], ["orca", "orchestration", "send", "--to", "bot:探索式测试", "--chat"])
-        body = send[send.index("--body") + 1]
-        self.assertIn("proj:auradesk:pretest-c0.9.47-1", body)
-        self.assertIn("http://127.0.0.1:8080/events", body)
-        self.assertIn("https://pre.example", body)
+        self.assertIn("sys:exploratory-testing", event.payload["text"])
+        self.assertIn("proj:auradesk:pretest-c0.9.47-1", event.payload["text"])
+        # The tester is a role of this Hibernaut: the request is an event in its inbox, no Orca bot is asked.
+        self.assertFalse([c for c in self.remote.calls if c[0] == "orca"])
+        self.assertEqual(ask.inbox_id, "sys:exploratory-testing")
+        self.assertEqual((ask.source, ask.external_id), ("release", f"pretest-c0.9.47-1@{self.main}"))
+        test = ask.payload["test"]
+        self.assertEqual(test, {
+            "project": "auradesk", "repo": "LambdaTheory/auradesk", "tag": "c0.9.47-1", "commit": self.main,
+            "environment": "staging", "site": "https://pre.example", "health_url": "https://pre.example/health",
+            "report_inbox": "proj:auradesk:pretest-c0.9.47-1", "events_url": "http://127.0.0.1:8080/events",
+        })
+        self.assertIn("https://pre.example", ask.payload["text"])
+        self.assertIn("proj:auradesk:pretest-c0.9.47-1", ask.payload["text"])
+
+    def test_without_a_pretest_inbox_nobody_is_asked(self) -> None:
+        tools = self.make(ReleaseConfig(staging_health_url="https://pre.example/health",
+                                        production_health_url="https://pro.example/health", poll_seconds=1))
+        tools.run(tools.plan("c0.9.47-1"))
+        self.remote.runs = [{"databaseId": 7, "status": "completed", "conclusion": "success", "url": "u",
+                             "headSha": self.main}]
+        self.health["https://pre.example/health"] = 200
+        self.started[0]()
+        [event] = self.reported
+        self.assertEqual(event.payload["release"]["pretest"], "")
+        self.assertNotIn("pre-release test", event.payload["text"])
+
+    def test_a_request_that_cannot_be_queued_is_reported_not_raised(self) -> None:
+        def refuse(event: Event) -> None:
+            if event.inbox_id == "sys:exploratory-testing":
+                raise ValueError("inbox store is closed")
+            self.reported.append(event)
+
+        tools = ReleaseTagTools(
+            project="auradesk", repo="LambdaTheory/auradesk", checkout=str(self.checkout), inbox_id="proj:auradesk",
+            config=self.config, events_url="http://127.0.0.1:8080/events", run=self.remote,
+            fetch_status=lambda url: self.health.get(url, 503), report=refuse,
+            start=self.started.append, sleep=self.wait, clock=lambda: self.now,
+        )
+        tools.run(tools.plan("c0.9.47-1"))
+        self.remote.runs = [{"databaseId": 7, "status": "completed", "conclusion": "success", "url": "u",
+                             "headSha": self.main}]
+        self.health["https://pre.example/health"] = 200
+        self.started[0]()
+        [event] = self.reported
+        self.assertTrue(event.payload["release"]["pretest"].startswith("not sent"))
+        self.assertIn("inbox store is closed", event.payload["text"])
 
     def test_a_failed_deploy_is_reported_and_no_test_is_asked_for(self) -> None:
         self.tools.run(self.tools.plan("c0.9.47-1"))
@@ -147,7 +188,6 @@ class RunTests(Fixture):
         [event] = self.reported
         self.assertEqual(event.payload["release"]["deploy"], "failure")
         self.assertEqual(event.payload["release"]["pretest"], "")
-        self.assertFalse([c for c in self.remote.calls if c[0] == "orca"])
 
     def test_production_asks_for_no_test_and_a_deploy_that_never_finishes_times_out(self) -> None:
         self.tools.run(self.tools.plan("c0.9.47-1"))
@@ -159,7 +199,7 @@ class RunTests(Fixture):
         [event] = self.reported
         self.assertEqual(event.payload["release"]["environment"], "production")
         self.assertEqual(event.payload["release"]["deploy"], "timed_out")
-        self.assertFalse([c for c in self.remote.calls if c[0] == "orca"])
+        self.assertEqual(event.payload["release"]["pretest"], "")
 
 
 class _Caps:

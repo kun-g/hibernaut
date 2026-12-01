@@ -666,6 +666,22 @@ def _parse_timers(raw: object, runtime: RuntimeConfig, projects: Mapping[str, Pr
     return tuple(result.values())
 
 
+def _validate_pretest_inboxes(runtime: RuntimeConfig, projects: Mapping[str, ProjectConfig]) -> None:
+    # Checked like a timer's target: a request queued where nothing is bound would stay pending for good.
+    router = ProjectRouter(projects.values())
+    for project in projects.values():
+        inbox = project.release.pretest_inbox if project.release is not None else ""
+        if not inbox:
+            continue
+        where = f"projects.{project.name}.release.pretest_inbox"
+        bound = runtime.workdir_binding(inbox)
+        if bound and bound.person_only:
+            raise ValueError(f"{where}: {inbox} has {'system_tools' if bound.system_tools else 'ops_tools'}")
+        owner = router.resolve(inbox)
+        if not bound and (not owner or (owner.inbox_bindings and not owner.route(inbox).binding)):
+            raise ValueError(f"{where} {inbox!r} has no binding")
+
+
 def _timer_start(raw: object, where: str) -> str | None:
     if raw is None:
         return None
@@ -1740,6 +1756,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     ))
     validate_workdir_bindings(runtime.inbox_bindings, projects.values(),
                               {name: role.workdir for name, role in roles.items() if role.workdir})
+    _validate_pretest_inboxes(runtime, projects)
 
     for where, limit in (
         *((f"executors.{n}", e.max_concurrency) for n, e in {**executors, **roles}.items()),

@@ -10,10 +10,10 @@ class ConfigTests(unittest.TestCase):
     def test_parse(self) -> None:
         cfg = parse_release("projects.a.release", {
             "staging_health_url": "https://pre.example/health", "production_health_url": "https://pro.example/health",
-            "pretest_bot": "bot:探索式测试",
+            "pretest_inbox": "sys:exploratory-testing",
         })
         self.assertEqual((cfg.staging_prefix, cfg.production_prefix, cfg.workflow), ("c", "v", "deploy.yml"))
-        self.assertEqual(cfg.pretest_bot, "bot:探索式测试")
+        self.assertEqual(cfg.pretest_inbox, "sys:exploratory-testing")
         self.assertEqual(cfg.production_approvers, ())
         cfg = parse_release("projects.a.release", {
             "staging_health_url": "https://pre.example/health", "production_health_url": "https://pro.example/health",
@@ -21,12 +21,21 @@ class ConfigTests(unittest.TestCase):
         })
         self.assertEqual(cfg.production_approvers, ("ou_43456ed5ae17472375fcbb6ec0fc4661",))
         for bad in ({"staging_health_url": "ftp://x"}, {"unknown": 1}, {"staging_prefix": "v", "production_prefix": "v"},
-                    {"pretest_bot": "someone"}, {"deploy_timeout_seconds": 0},
+                    {"pretest_inbox": 1}, {"pretest_inbox": "sys:a b"}, {"pretest_inbox": "../x"},
+                    {"deploy_timeout_seconds": 0},
                     {"production_approvers": "ou_x"}, {"production_approvers": ["kun"]}, {"production_approvers": [""]}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 parse_release("projects.a.release", {"staging_health_url": "https://pre.example/health",
                                                      "production_health_url": "https://pro.example/health", **bad})
 
+    def test_a_legacy_pretest_bot_still_loads_and_asks_nobody(self) -> None:
+        # Configs written for the Orca bot keep loading after an update; the key no longer does anything.
+        urls = {"staging_health_url": "https://pre.example/health", "production_health_url": "https://pro.example/health"}
+        for bot in ("bot:探索式测试", "someone"):
+            with self.subTest(bot=bot), self.assertLogs("agent_runtime.app.release_tools", "WARNING") as logs:
+                cfg = parse_release("projects.a.release", {**urls, "pretest_bot": bot})
+            self.assertEqual(cfg.pretest_inbox, "")
+            self.assertIn("pretest_inbox", "\n".join(logs.output))
 
     def test_overlapping_prefixes_are_refused_however_the_config_is_built(self) -> None:
         urls = {"staging_health_url": "https://pre.example/health", "production_health_url": "https://pro.example/health"}
