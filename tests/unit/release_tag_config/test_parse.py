@@ -28,17 +28,18 @@ class ConfigTests(unittest.TestCase):
                 parse_release("projects.a.release", {"staging_health_url": "https://pre.example/health",
                                                      "production_health_url": "https://pro.example/health", **bad})
 
-    def test_a_legacy_pretest_bot_still_loads_and_asks_nobody(self) -> None:
-        # Configs written for the Orca bot keep loading after an update; the key no longer does anything.
+    def test_pretest_bot_still_loads_with_a_warning_and_pretest_inbox_wins(self) -> None:
         urls = {"staging_health_url": "https://pre.example/health", "production_health_url": "https://pro.example/health"}
-        for bot in ("bot:探索式测试", "someone"):
-            with self.subTest(bot=bot), self.assertLogs("agent_runtime.app.release_tools", "WARNING") as logs:
-                cfg = parse_release("projects.a.release", {**urls, "pretest_bot": bot})
-            self.assertEqual((cfg.pretest_inbox, cfg.legacy_pretest_bot), ("", bot))
-            self.assertIn("pretest_inbox", "\n".join(logs.output))
-        with self.assertLogs("agent_runtime.app.release_tools", "WARNING"):
+        with self.assertLogs("agent_runtime.app.release_tools", "WARNING") as logs:
+            cfg = parse_release("projects.a.release", {**urls, "pretest_bot": "bot:探索式测试"})
+        self.assertEqual((cfg.pretest_bot, cfg.pretest_inbox), ("bot:探索式测试", ""))
+        self.assertIn("set pretest_inbox", "\n".join(logs.output))
+        with self.assertLogs("agent_runtime.app.release_tools", "WARNING") as logs:
             both = parse_release("projects.a.release", {**urls, "pretest_bot": "bot:x", "pretest_inbox": "sys:t"})
-        self.assertEqual(both.pretest_inbox, "sys:t")
+        self.assertEqual((both.pretest_bot, both.pretest_inbox), ("bot:x", "sys:t"))
+        self.assertIn("both set", "\n".join(logs.output))
+        with self.assertRaises(ValueError):
+            parse_release("projects.a.release", {**urls, "pretest_bot": "someone"})
 
     def test_overlapping_prefixes_are_refused_however_the_config_is_built(self) -> None:
         urls = {"staging_health_url": "https://pre.example/health", "production_health_url": "https://pro.example/health"}

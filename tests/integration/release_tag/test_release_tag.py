@@ -160,12 +160,12 @@ class RunTests(Fixture):
         self.assertEqual(event.payload["release"]["pretest"], "")
         self.assertNotIn("pre-release test", event.payload["text"])
 
-    def test_a_legacy_pretest_bot_is_said_in_every_staging_report_not_dropped_silently(self) -> None:
-        # Live configs still name the Orca bot after an update: no test is asked for, and each release says so.
-        with self.assertLogs("agent_runtime.app.release_tools", "WARNING"):
+    def test_a_config_with_only_pretest_bot_hands_the_test_to_the_orca_bot_as_before(self) -> None:
+        with self.assertLogs("agent_runtime.app.release_tools", "WARNING") as logs:
             legacy = parse_release("projects.auradesk.release", {
                 "staging_health_url": "https://pre.example/health",
                 "production_health_url": "https://pro.example/health", "pretest_bot": "bot:探索式测试"})
+        self.assertIn("pretest_inbox", "\n".join(logs.output))
         tools = self.make(dataclasses.replace(legacy, poll_seconds=1))
         tools.run(tools.plan("c0.9.47-1"))
         self.remote.runs = [{"databaseId": 7, "status": "completed", "conclusion": "success", "url": "u",
@@ -173,9 +173,26 @@ class RunTests(Fixture):
         self.health["https://pre.example/health"] = 200
         self.started[0]()
         [event] = self.reported
-        self.assertTrue(event.payload["release"]["pretest"].startswith("not sent"))
-        self.assertIn("pretest_bot", event.payload["text"])
-        self.assertIn("pretest_inbox", event.payload["text"])
+        self.assertEqual(event.payload["release"]["pretest"], "sent")
+        self.assertIn("pre-release test by bot:探索式测试: sent; its report comes to proj:auradesk:pretest-c0.9.47-1",
+                      event.payload["text"])
+        [send] = [c for c in self.remote.calls if c[0] == "orca"]
+        self.assertEqual(send[:6], ["orca", "orchestration", "send", "--to", "bot:探索式测试", "--chat"])
+        body = send[send.index("--body") + 1]
+        self.assertIn("proj:auradesk:pretest-c0.9.47-1", body)
+        self.assertIn("http://127.0.0.1:8080/events", body)
+        self.assertIn("https://pre.example", body)
+
+    def test_with_both_set_pretest_inbox_wins_and_the_bot_is_not_asked(self) -> None:
+        tools = self.make(dataclasses.replace(self.config, pretest_bot="bot:探索式测试"))
+        tools.run(tools.plan("c0.9.47-1"))
+        self.remote.runs = [{"databaseId": 7, "status": "completed", "conclusion": "success", "url": "u",
+                             "headSha": self.main}]
+        self.health["https://pre.example/health"] = 200
+        self.started[0]()
+        [ask, event] = self.reported
+        self.assertEqual(ask.inbox_id, "sys:exploratory-testing")
+        self.assertEqual(event.payload["release"]["pretest"], "sent")
         self.assertFalse([c for c in self.remote.calls if c[0] == "orca"])
 
     def test_a_request_that_cannot_be_queued_is_reported_not_raised(self) -> None:

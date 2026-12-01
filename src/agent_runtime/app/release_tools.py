@@ -29,12 +29,13 @@ _BODY = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+-[0-9]+")
 _PREFIX = re.compile(r"[a-z]{1,10}")
 _SHA = re.compile(r"[0-9a-f]{40}")
 _WORKFLOW = re.compile(r"[A-Za-z0-9._-]{1,100}\.ya?ml")
+_BOT = re.compile(r"bot:\S{1,100}")
 _OPEN_ID = re.compile(r"ou_[0-9a-z]{1,64}")
 _TAGS_REF = "refs/tags/"
 _KEYS = frozenset({
     "staging_prefix", "production_prefix", "workflow", "staging_health_url", "production_health_url",
     "deploy_timeout_seconds", "poll_seconds", "pretest_inbox", "production_approvers",
-    # Read and ignored: the Orca bot it named is replaced by the tester's own inbox (pretest_inbox).
+    # The Orca bot older configs hand the test to; still honoured when pretest_inbox is not set.
     "pretest_bot",
 })
 
@@ -71,8 +72,8 @@ class ReleaseConfig:
     poll_seconds: float = 30.0
     # The inbox of the tester asked to test pre-release once it is healthy; empty: nobody is asked.
     pretest_inbox: str = ""
-    # The Orca bot an older config still names; it is asked nothing, and every staging report says so.
-    legacy_pretest_bot: str = ""
+    # The Orca bot of older configs, asked as before when pretest_inbox is empty; pretest_inbox wins over it.
+    pretest_bot: str = ""
     # Feishu open ids whose own card click lets a production tag out; empty: no production tag goes out at all.
     production_approvers: tuple[str, ...] = ()
 
@@ -116,15 +117,20 @@ def parse_release(where: str, raw: object) -> ReleaseConfig:
     for key, url in urls.items():
         if not url.startswith("https://") or any(c.isspace() for c in url):
             raise ValueError(f"{where}: {key} must be an https:// URL")
-    legacy = str(item.get("pretest_bot", "")).strip()
-    if "pretest_bot" in item:
-        _log.warning("%s: pretest_bot is no longer used and nobody is asked through it; to have pre-release tested, "
-                     "set pretest_inbox to the inbox of a tester bound in this file", where)
+    bot = text("pretest_bot", "")
+    if bot and not _BOT.fullmatch(bot):
+        raise ValueError(f"{where}: pretest_bot must be an Orca bot address such as bot:<name>")
     tester = item.get("pretest_inbox", "")
     if not isinstance(tester, str) or (tester and (tester != tester.strip() or any(c.isspace() for c in tester))):
         raise ValueError(f"{where}: pretest_inbox must be an inbox id such as sys:exploratory-testing")
     if tester:
         sanitize_segment(tester, field_name=f"{where}.pretest_inbox")
+    if bot and tester:
+        _log.warning("%s: pretest_inbox and pretest_bot are both set; the test goes to pretest_inbox %s and %s is "
+                     "not asked", where, tester, bot)
+    elif bot:
+        _log.warning("%s: pretest_bot hands the test to Orca bot %s, which stops when the Mac running it is off; "
+                     "set pretest_inbox to a tester bound in this file instead", where, bot)
     approvers: object = item.get("production_approvers", [])
     if not isinstance(approvers, list) or not all(
         isinstance(a, str) and _OPEN_ID.fullmatch(a) for a in cast(list[object], approvers)
@@ -136,7 +142,7 @@ def parse_release(where: str, raw: object) -> ReleaseConfig:
         staging_health_url=urls["staging_health_url"], production_health_url=urls["production_health_url"],
         deploy_timeout_seconds=seconds("deploy_timeout_seconds", d.deploy_timeout_seconds),
         poll_seconds=seconds("poll_seconds", d.poll_seconds), pretest_inbox=tester,
-        legacy_pretest_bot=legacy,
+        pretest_bot=bot,
     )
 
 
@@ -330,9 +336,8 @@ class ReleaseTagTools:
         if environment == "staging" and deploy == "success" and health == 200:
             if self._config.pretest_inbox:
                 pretest = self._ask_for_test(tag, commit, health_url)
-            elif self._config.legacy_pretest_bot:
-                pretest = (f"not sent (pretest_bot = {self._config.legacy_pretest_bot} is no longer used; set "
-                           "pretest_inbox in this project's [release] to have pre-release tested)")
+            elif self._config.pretest_bot:
+                pretest = self._ask_bot(tag, health_url)
         ok = deploy == "success" and health == 200
         lines = [f"{tag} → {environment}: {'healthy' if ok else 'NOT healthy'}",
                  f"- deploy run ({self._config.workflow}): {deploy} {url}".rstrip(),
@@ -341,7 +346,8 @@ class ReleaseTagTools:
             lines.append(f"- pre-release test asked of {self._config.pretest_inbox}: {pretest}; its report comes to "
                          f"{self._pretest_inbox(tag)}")
         elif pretest:
-            lines.append(f"- pre-release test: {pretest}")
+            lines.append(f"- pre-release test by {self._config.pretest_bot}: {pretest}; its report comes to "
+                         f"{self._pretest_inbox(tag)}")
         self._report(Event(
             inbox_id=self._inbox, source="release", external_id=f"{tag}@{commit}", correlation_key=f"release:{tag}",
             payload={"title": f"{tag} {environment} {'healthy' if ok else 'failed'}", "text": "\n".join(lines),
@@ -372,4 +378,24 @@ class ReleaseTagTools:
             ))
         except Exception as exc:  # noqa: BLE001 - the release report still goes out, saying why nobody tests.
             return f"not sent ({type(exc).__name__}: {str(exc)[-200:]})"
+        return "sent"
+
+    def _ask_bot(self, tag: str, health_url: str) -> str:
+        # Unchanged from before pretest_inbox, for configs that still name an Orca bot.
+        site = health_url.rsplit("/health", 1)[0] if health_url.endswith("/health") else health_url
+        inbox = self._pretest_inbox(tag)
+        body = (
+            f"{self._repo} 的 {tag} 刚部署到预发布 {site}，/health 正常。请像真实用户一样测这个环境：先测这次改动涉及的"
+            "功能，再走一遍主要流程，记录问题（复现步骤、截图、期望和实际）。只在预发布上测，不碰生产，不改代码和配置。\n\n"
+            f"测完把报告投回 Hibernaut：在本机 POST {self._events_url}，JSON 为 "
+            + json.dumps({"inbox_id": inbox, "source": "pretest", "external_id": f"pretest-{tag}",
+                          "payload": {"title": f"{tag} 预发布测试报告", "text": "<结论、问题列表、报告文件路径>"}},
+                         ensure_ascii=False)
+            + "。项目 Steward 收到后分拣：稳定轨能修的派开发，上游的问题写成补丁和请求。"
+        )
+        done = self._run(["orca", "orchestration", "send", "--to", self._config.pretest_bot, "--chat", "new",
+                          "--type", "handoff", "--subject", f"测试 {self._project} 预发布 {tag}", "--body", body],
+                         self._checkout)
+        if done.returncode != 0:
+            return f"not sent ({(done.stderr or done.stdout).strip()[-200:]})"
         return "sent"

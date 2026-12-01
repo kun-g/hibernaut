@@ -399,7 +399,7 @@ gh_command = "gh"
 # staging_health_url = "https://pre.example.com/health"
 # production_health_url = "https://example.com/health"
 # production_approvers = ["ou_xxx"]
-# pretest_inbox = "sys:exploratory-testing"   # 须有下面这样的绑定；旧键 pretest_bot 仍可读，不再起作用
+# pretest_inbox = "sys:exploratory-testing"   # 须有下面这样的绑定；旧键 pretest_bot（Orca bot）只在没写本项时照旧交 bot
 #
 # 测试角色：一个命令执行器，在自己的目录里收测试单（最后一个参数是含 ## events 的提示），用无头浏览器测、出报告、投回 report_inbox。
 # [executors.exploratory-tester]
