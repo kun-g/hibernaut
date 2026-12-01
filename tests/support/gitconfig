@@ -8,3 +8,6 @@
 	auto = false
 [gc]
 	auto = 0
+# git 2.43's receive-pack starts `gc --auto` on every push unless this is off; gc.auto = 0 does not stop it.
+[receive]
+	autogc = false
