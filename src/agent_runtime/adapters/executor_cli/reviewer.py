@@ -223,6 +223,8 @@ class ReviewRequest:
     peer: PeerLookup | None = None
     # The inbox a notice about this review's session goes to (a held peer message); "" sends none.
     inbox_id: str = ""
+    # The workspaces-table key of the task worktree under review; "" for a directory named explicitly.
+    workspace: str = ""
 
 
 class Reviewer(Protocol):
@@ -362,6 +364,7 @@ class CoderReviewerExecutor:
                 is_interrupted=caps.is_interrupted,
                 schema_name="code-review",
                 inbox_id=request.inbox_id or None,
+                workspace=request.workspace or None,
                 slot=resumable,
                 slot_label=_REVIEW_TURN,
                 slot_extra={"before": before},
@@ -460,6 +463,7 @@ class CoderReviewerExecutor:
             selection=selection,
             label=review_label(subject),
             subject=review_of,
+            workspace=(key or "") if explicit is None else "",
         )
 
     def format_review(self, review: Mapping[str, Any]) -> str:

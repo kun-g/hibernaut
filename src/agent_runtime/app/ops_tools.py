@@ -4,7 +4,9 @@ import json
 import os
 import re
 import subprocess
-from collections.abc import Callable, Sequence
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -79,9 +81,17 @@ def _target(action: str, args: Sequence[str]) -> tuple[str, str] | None:
     return None
 
 
+@dataclass(frozen=True)
+class DokployProxyClient:
+    # The Dokploy credential proxy on this machine (deploy/dokploy-proxy) and the file with its local client token.
+    url: str
+    token_file: str
+
+
 class DokployTools:
-    # The operations agent's commands: the workspace's Dokploy script, run in the agent's directory. The script reads its
-    # token from the keychain and redacts what it prints; --reveal is never passed. Each call is planned first, so the
+    # The operations agent's commands: the workspace's Dokploy script, run in the agent's directory. On macOS the
+    # script reads its token from the keychain; on Linux it talks to the credential proxy with a client token only.
+    # It redacts what it prints; --reveal is never passed. Each call is planned first, so the
     # gate judges what it really does.
     def __init__(
         self,
@@ -94,6 +104,7 @@ class DokployTools:
         allowed: Callable[[], bool],
         run: Callable[[Sequence[str], str], subprocess.CompletedProcess[str]] | None = None,
         scrubbed: Callable[[str], str] = scrub,
+        proxy: DokployProxyClient | None = None,
     ) -> None:
         self._script = script
         self._workdir = workdir
@@ -101,7 +112,7 @@ class DokployTools:
         self._allowed = allowed
         self._scrubbed = scrubbed
         self._run: Callable[[Sequence[str], str], subprocess.CompletedProcess[str]] = run or (
-            lambda argv, cwd: run_command(argv, _environment(), timeout=timeout, cwd=cwd))
+            lambda argv, cwd: run_command(argv, dokploy_environment(os.environ, proxy), timeout=timeout, cwd=cwd))
 
     def plan(self, action: str, args: Sequence[str]) -> PlannedCall:
         if not self._allowed():
@@ -195,8 +206,23 @@ class DokployTools:
         return out or f"dokploy {action}: done"
 
 
-def _environment() -> dict[str, str]:
-    # The script falls back to the keychain; a file of settings would be read in place of it.
-    env = remote_env(os.environ)
+def dokploy_environment(base: Mapping[str, str], proxy: DokployProxyClient | None, *,
+                        platform: str | None = None) -> dict[str, str]:
+    # A file of settings would be read in place of either path, so it never reaches the script.
+    env = remote_env(base)
     env.pop("DOKPLOY_ENV_FILE", None)
+    if proxy is None:
+        if (platform or sys.platform).startswith("linux"):
+            # No keychain here, and a token file hb could read would be readable by every shadow task as well.
+            raise ToolError("no Dokploy credential path on this machine: install deploy/dokploy-proxy and set "
+                            "[ops_tools] dokploy_proxy_url and dokploy_proxy_token_file")
+        return env
+    try:
+        token = Path(proxy.token_file).expanduser().read_text().strip()
+    except OSError as exc:
+        raise ToolError(f"the Dokploy proxy client token {proxy.token_file} cannot be read: {exc.strerror}") from None
+    if not token:
+        raise ToolError(f"the Dokploy proxy client token {proxy.token_file} is empty")
+    env["DOKPLOY_BASE_URL"] = proxy.url
+    env["DOKPLOY_API_TOKEN"] = token
     return env

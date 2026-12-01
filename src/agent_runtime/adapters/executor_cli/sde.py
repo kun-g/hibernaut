@@ -942,6 +942,7 @@ class SDEExecutor:
                 native=native,
                 schema_name="sde-report",
                 inbox_id=state.inbox_id or None,
+                workspace=self._worktrees.workspace_key(state.inbox_id or None, state.work_key) if state.work_key else None,
                 **resumable,
             )
             state.terminal = reply.handle
@@ -1081,7 +1082,9 @@ class SDEExecutor:
                                   pin=pin, selection=selection, previous_round=previous,
                                   scope=scope,
                                   label=f"review of {subject} round {_next_round(state)}",
-                                  inbox_id=state.inbox_id),
+                                  inbox_id=state.inbox_id,
+                                  workspace=(self._worktrees.workspace_key(state.inbox_id or None, state.work_key)
+                                             if state.work_key else "")),
                     caps,
                     slot=progress.slot(chosen) if progress is not None else None,
                 )

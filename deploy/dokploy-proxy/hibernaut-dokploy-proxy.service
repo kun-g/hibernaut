@@ -1,0 +1,28 @@
+# Dokploy credential proxy (system service, user hb-dokploy): the only process that reads the Dokploy API token. hb's
+# operations tools call http://127.0.0.1:9200 with a local client token; the proxy answers hb's uid only and swaps in
+# the real token. Installed by deploy/dokploy-proxy/install.sh, which copies the code to root-owned /opt.
+[Unit]
+Description=Hibernaut Dokploy credential proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hb-dokploy
+Group=hb-dokploy
+ExecStartPre=/opt/hibernaut-dokploy-proxy/bin/hibernaut-dokploy-proxy --config /etc/hibernaut-dokploy-proxy/proxy.env --check
+ExecStart=/opt/hibernaut-dokploy-proxy/bin/hibernaut-dokploy-proxy --config /etc/hibernaut-dokploy-proxy/proxy.env
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

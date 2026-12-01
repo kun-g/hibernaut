@@ -1,0 +1,12 @@
+#!/bin/sh
+# Claude Code always leaves this host through Lisa (Kun 2026-12-01): one exit IP for the account, as on the Mac.
+# Fails closed without the proxy settings, so a missing file never sends the account out through the host's own IP.
+conf="${HIBERNAUT_CLAUDE_PROXY_ENV:-$HOME/.config/hibernaut/claude-proxy.env}"
+real="${HIBERNAUT_CLAUDE:-$HOME/.local/bin/claude}"
+if [ -r "$conf" ]; then
+  set -a; . "$conf"; set +a
+elif [ "${HIBERNAUT_CLAUDE_DIRECT:-}" != 1 ]; then
+  echo "claude: $conf is missing; Claude only runs through the Lisa proxy (HIBERNAUT_CLAUDE_DIRECT=1 to override)" >&2
+  exit 78
+fi
+exec "$real" "$@"

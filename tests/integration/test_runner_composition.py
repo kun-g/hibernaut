@@ -14,12 +14,13 @@ from typing import Any
 import pytest
 
 from agent_runtime.app import main as main_module
+from agent_runtime.app.bootstrap import RelayRunnerHandle
 from agent_runtime.app.config import HibernautConfig, load_config, parse_config
 from agent_runtime.app.main import AlwaysOnDaemon, build_daemon_from_config, serve_configured
 from runner.transport.relay_client import RunnerRelayAgent
 from tests.support.fake_gated_cli import install_gated_cli
 from tests.support.runner_safety import _init_repo
-from tests.support.runner_tool_gate import CLEANUP, Node, plan
+from tests.support.runner_tool_gate import CLEANUP, Node, observe_offline_attempt, plan
 from tests.support.runner_composition import INBOX, TOKEN_ENV, in_process, raw_config, relay
 
 
@@ -123,9 +124,11 @@ def test_relay_runner_executes_a_run_on_a_connected_node(tmp_path: Path, monkeyp
         async with running(daemon) as sent:
             assert daemon.runner is not None and daemon.runner.address is not None
             host, port = daemon.runner.address
-            # Queued before any node is online: the Run waits for one.
+            assert isinstance(daemon.runner, RelayRunnerHandle)
+            offline = observe_offline_attempt(daemon.runner._hub, monkeypatch)
+            monkeypatch.setattr("agent_runtime.adapters.runner_bridge._NODE_POLL_SECONDS", 0.02)
             post(daemon, "e1", {"body": plan(("Bash", CLEANUP))})
-            await asyncio.sleep(0.3)
+            await asyncio.wait_for(offline.wait(), 5)
             agent = RunnerRelayAgent(daemon=node.daemon, hub_url=f"ws://{host}:{port}/ws/runner", token="t0k")
             await agent.start()
             try:

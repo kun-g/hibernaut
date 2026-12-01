@@ -300,6 +300,9 @@ ops_tools = true                # 默认 false。限制同 system_tools（单个
 dokploy_script = "~/workspace/skills/dokploy/scripts/dokploy-api.sh"   # 有 ops_tools 绑定时必填；相对路径以本文件所在目录为准
 # staging_environments = ["staging"]   # 算预发布的 Dokploy 环境名；别的环境都按生产
 # timeout_seconds = 120.0
+# Linux：没有钥匙串，经 Dokploy 凭据代理（deploy/dokploy-proxy），两项要么都写要么都不写；deploy/linux/make_config.py 会写上
+# dokploy_proxy_url = "http://127.0.0.1:9200"
+# dokploy_proxy_token_file = "~/.config/hibernaut/dokploy-proxy.token"
 
 # 全局 Steward：接个人对话（如飞书单聊），能答的自己答，新活转投到 forward_to 列出的项目。目录以这里的 workdir 为准（Orca 已登记的 Git 检出），
 # agent 自己写了 workdir 须是同一个目录。同一个对话派出的每件活各有会话与 worktree。

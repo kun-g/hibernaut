@@ -1,0 +1,15 @@
+# Local HTTP proxy on 127.0.0.1:7890 that forwards over Shadowsocks to Lisa, the account's fixed Singapore exit.
+# Used by Claude (bin/claude, claude-proxy.env) and magpie (magpie-proxy.env); nothing else on this host uses it.
+[Unit]
+Description=Shadowsocks client to Lisa for Claude and magpie
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/sslocal -c %h/.config/hibernaut/lisa-shadowsocks.json
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

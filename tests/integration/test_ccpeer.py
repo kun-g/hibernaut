@@ -98,8 +98,8 @@ class SendTests(unittest.TestCase):
         slow.listen(1)
         self.addCleanup(slow.close)
         write_registration(self.sessions, pid=proc.pid, sock=slow_path, name="stuck")
-        with self.assertRaises(SendTimeout):
-            send("stuck", "y" * 4_000_000, sender_name="hb", config_dirs=[self.root], timeout=0.5)
+        with self.assertRaisesRegex(SendTimeout, "writing to"):
+            send("stuck", "y" * 4_000_000, sender_name="hb", config_dirs=[self.root], timeout=0.05)
 
 
 if __name__ == "__main__":

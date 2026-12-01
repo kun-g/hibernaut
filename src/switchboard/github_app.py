@@ -35,6 +35,8 @@ class GitHubAppTokenSource:
         allowed_owners: Collection[str],
         api_base: str = "https://api.github.com",
         now: Callable[[], float] = time.time,
+        permissions: Mapping[str, str] | None = COMMENT_PERMISSIONS,
+        user_agent: str = "switchboard",
     ) -> None:
         self._http = http
         self._app_id = app_id
@@ -43,20 +45,26 @@ class GitHubAppTokenSource:
         self._owners = frozenset(owner.lower() for owner in allowed_owners)
         self._api_base = api_base.rstrip("/")
         self._now = now
+        # None: the token keeps every permission the installation grants, still narrowed to the one repository.
+        self._permissions = None if permissions is None else dict(permissions)
+        self._user_agent = user_agent
         self._lock = threading.Lock()
         self._tokens: dict[str, tuple[str, float]] = {}
 
     def token_for(self, repo: str) -> str | None:
+        return self.token_with_expiry(repo)[0]
+
+    def token_with_expiry(self, repo: str) -> tuple[str, float]:
         owner, _, name = repo.lower().partition("/")
         if not name or owner not in self._owners:
             raise GitHubAppError(f"repository {repo} is outside github_app_owners", retryable=False)
         with self._lock:
             cached = self._tokens.get(repo.lower())
             if cached is not None and cached[1] - self._now() > _REFRESH_MARGIN_SECONDS:
-                return cached[0]
-            token, expires_at = self._mint(owner, name)
-            self._tokens[repo.lower()] = (token, expires_at)
-            return token
+                return cached
+            minted = self._mint(owner, name)
+            self._tokens[repo.lower()] = minted
+            return minted
 
     def _mint(self, owner: str, name: str) -> tuple[str, float]:
         issued = int(self._now())
@@ -66,13 +74,16 @@ class GitHubAppTokenSource:
             "Authorization": f"Bearer {app_jwt}",
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "switchboard",
+            "User-Agent": self._user_agent,
         }
         installation = self._json("GET", f"/repos/{owner}/{name}/installation", headers)
         installation_id = installation.get("id")
         if installation_id is None:
             raise GitHubAppError(f"App is not installed on {owner}/{name}", retryable=False)
-        body = json.dumps({"repositories": [name], "permissions": dict(COMMENT_PERMISSIONS)}).encode("utf-8")
+        request: dict[str, object] = {"repositories": [name]}
+        if self._permissions is not None:
+            request["permissions"] = self._permissions
+        body = json.dumps(request).encode("utf-8")
         minted = self._json(
             "POST",
             f"/app/installations/{int(installation_id)}/access_tokens",

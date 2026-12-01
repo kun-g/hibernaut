@@ -29,9 +29,10 @@ from agent_runtime.adapters.executor_cli.process import ProcessTimeout, is_appro
 from agent_runtime.adapters.executor_cli.role_skills import builtin_skill
 from agent_runtime.adapters.executor_cli.steward_git import ToolError, exec_git
 from agent_runtime.adapters.executor_cli.steward_tools import (
-    HELD_DOKPLOY,
+    HELD_CALLS,
     EventLister,
     OpsTools,
+    ReleaseTools,
     RepoTools,
     StatusTools,
     StewardTools,
@@ -51,6 +52,7 @@ from agent_runtime.core.models import (
 )
 from agent_runtime.core.ports import RunCapabilities, SessionStorePort
 from agent_runtime.engine.forwarding import returned_pieces
+from agent_runtime.engine.handler import DECIDED_BY_KEY
 
 STEWARD_ROLE = "steward"
 GLOBAL_STEWARD_SKILL = "steward-global"
@@ -291,6 +293,12 @@ class GlobalScope:
     ops: OpsTools | None = None
 
 
+def decider(event: Event) -> str | None:
+    # The verified card clicker Hibernaut stamped on this approval; None for one any other way.
+    who = event.payload.get(DECIDED_BY_KEY)
+    return who if isinstance(who, str) and who else None
+
+
 class StewardExecutor:
     def __init__(
         self,
@@ -313,6 +321,8 @@ class StewardExecutor:
         scope: GlobalScope | None = None,
         # inbox_id -> the Feishu group bound to it, read anew for every run.
         group: Callable[[str], GroupRoster | None] = lambda _inbox_id: None,
+        # The project's release_tag, where the project is released by Hibernaut.
+        release: ReleaseTools | None = None,
     ) -> None:
         self._profile = profile
         self._checkouts = checkouts
@@ -325,6 +335,7 @@ class StewardExecutor:
         self._branch = branch
         self._scope = scope
         self._group = group
+        self._release = release
 
     @property
     def executor_id(self) -> str:
@@ -409,6 +420,7 @@ class StewardExecutor:
             status=self._scope.status if self._scope is not None else None,
             repo=self._scope.repo if self._scope is not None else None,
             ops=self._scope.ops if self._scope is not None else None,
+            release=self._release if self._scope is None else None,
         )
         pending = session.pending_request_id if session is not None else None
         state = _State.load(session.checkpoint) if session is not None and pending else None
@@ -423,6 +435,7 @@ class StewardExecutor:
         if not answers:
             return self._suspend(session_id, native, pending, state)
         approved = answers[-1].payload.get("approved") is True
+        decided_by = decider(answers[-1])
         followups, state.followups = state.followups, []
         note = _returns_note(arrived, session)
         if state.stage in ("launch", "retry"):
@@ -430,9 +443,9 @@ class StewardExecutor:
                 return self._emit(session_id, native, f"{state.stage} declined", "stopped")
             return await self._launch(session_id, native, "\n\n".join([state.prompt, *followups]) + note, caps, tools,
                                       approved=state.launch)
-        operations = any(wanted.get("kind") == HELD_DOKPLOY for wanted in state.forwards)
+        operations = any(wanted.get("kind") in HELD_CALLS for wanted in state.forwards)
         results = [
-            await asyncio.to_thread(tools.run_held, wanted, approved) if wanted.get("kind") == HELD_DOKPLOY
+            await asyncio.to_thread(tools.run_held, wanted, approved, decided_by) if wanted.get("kind") in HELD_CALLS
             else self._send(tools, wanted, pending) if approved else f"declined: {_summary(wanted)}"
             for wanted in state.forwards
         ]
@@ -523,8 +536,8 @@ class StewardExecutor:
         reply = message.strip() if action == "reply" else None
         status: EmitStatus = "failed" if data.get("status") == "failed" else "done"
         if tools.deferred:
-            calls = [w for w in tools.deferred if w.get("kind") == HELD_DOKPLOY]
-            sent = [w for w in tools.deferred if w.get("kind") != HELD_DOKPLOY]
+            calls = [w for w in tools.deferred if w.get("kind") in HELD_CALLS]
+            sent = [w for w in tools.deferred if w.get("kind") not in HELD_CALLS]
             asked = [f"[{p.name}] asks to make these calls:", *(f"- {w['summary']}" for w in calls)] if calls else []
             if sent:
                 asked += [f"[{p.name}] asks to forward work to other agents:",

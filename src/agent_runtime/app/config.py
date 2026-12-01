@@ -56,6 +56,7 @@ from agent_runtime.app.projects import (
     validate_project_rules,
     validate_workdir_bindings,
 )
+from agent_runtime.app.release_tools import ReleaseConfig, parse_release
 from agent_runtime.app.reload import ReloadStatus
 from agent_runtime.core.models import (
     LOOK_AROUND, ConfiguredTimer, InboxRoute, NewEventPolicy, resolve_agent_id, to_utc_iso,
@@ -115,11 +116,15 @@ class RepoToolsConfig:
 
 @dataclass(frozen=True, slots=True)
 class OpsToolsConfig:
-    # The workspace's Dokploy script: it reads its token from the keychain and redacts what it prints.
+    # The workspace's Dokploy script: on macOS it reads its token from the keychain; it redacts what it prints.
     dokploy_script: str = ""
     # Environments that count as staging; every other one, and one that cannot be told, counts as production.
     staging_environments: tuple[str, ...] = ("staging",)
     timeout_seconds: float = 120.0
+    # Linux: the Dokploy credential proxy on loopback (deploy/dokploy-proxy) and the file with its client token. Set
+    # both or neither; with neither the script uses the macOS keychain.
+    dokploy_proxy_url: str = ""
+    dokploy_proxy_token_file: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +155,8 @@ class ProjectConfig:
     default_agent: str | None = None
     # Hibernaut's PR delivery step for finished SDE tasks; None ends a task with local commits.
     delivery: DeliveryConfig | None = None
+    # The project Steward's release_tag; None: the project is not released by Hibernaut.
+    release: ReleaseConfig | None = None
     # Every rule routing an inbox to this project; empty means just the primary inbox_id.
     rules: tuple[InboxRule, ...] = ()
     # Which agents each inbox of the project may run; the first binding matching an inbox applies.
@@ -947,9 +954,13 @@ def parse_repo_tools(raw: Any, runtime: RuntimeConfig, gdrive: GDriveConfig) -> 
     return found
 
 
+_DOKPLOY_PROXY = re.compile(r"http://(127\.0\.0\.1|localhost|\[::1\]):\d{1,5}/?")
+
+
 def parse_ops_tools(raw: Any, runtime: RuntimeConfig, base_dir: Path | None) -> OpsToolsConfig:
     section = _Table(raw if raw is not None else {}, "ops_tools",
-                     frozenset({"dokploy_script", "staging_environments", "timeout_seconds"}))
+                     frozenset({"dokploy_script", "staging_environments", "timeout_seconds", "dokploy_proxy_url",
+                                "dokploy_proxy_token_file"}))
     defaults = OpsToolsConfig()
     script = section.path("dokploy_script", base_dir) if "dokploy_script" in section.raw else ""
     staging = section.names("staging_environments", defaults.staging_environments)
@@ -961,8 +972,17 @@ def parse_ops_tools(raw: Any, runtime: RuntimeConfig, base_dir: Path | None) -> 
     used = [b.rule.text for b in runtime.inbox_bindings if b.ops_tools]
     if used and not script:
         raise ValueError(f"ops_tools = true ({', '.join(used)}) needs [ops_tools] dokploy_script")
+    proxy_url = section.text("dokploy_proxy_url") if "dokploy_proxy_url" in section.raw else ""
+    token_file = section.path("dokploy_proxy_token_file", base_dir) if "dokploy_proxy_token_file" in section.raw else ""
+    if bool(proxy_url) != bool(token_file):
+        missing = "dokploy_proxy_token_file" if proxy_url else "dokploy_proxy_url"
+        raise ValueError(f"ops_tools.{missing} is needed as well: the proxy takes both settings or neither")
+    if proxy_url and not _DOKPLOY_PROXY.fullmatch(proxy_url):
+        raise ValueError(f"ops_tools.dokploy_proxy_url must be http://127.0.0.1:<port> (the proxy is on loopback), "
+                         f"got {proxy_url!r}")
     return OpsToolsConfig(dokploy_script=script, staging_environments=tuple(dict.fromkeys(staging)),
-                          timeout_seconds=float(timeout))
+                          timeout_seconds=float(timeout), dokploy_proxy_url=proxy_url,
+                          dokploy_proxy_token_file=token_file)
 
 
 def _validate_runner_pilot(config: HibernautConfig) -> None:
@@ -1660,7 +1680,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     project_keys = frozenset({
         "repo", "checkout", "inbox_id", "inbox_bindings", "default_agent", "executor", "description", "max_concurrency",
         "worktree_backend", "terminal_backend", "orca_create_terminal", "handoff", "delivery", "experts",
-        "expert_readonly_projects", "github_poll", "poll_labels", "feishu_chat_id",
+        "expert_readonly_projects", "github_poll", "poll_labels", "feishu_chat_id", "release",
     })
     for name, table_entry in root.table("projects").tables(project_keys).items():
         item = table_entry.raw
@@ -1685,6 +1705,10 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
         delivery = (
             parse_delivery(f"projects.{name}.delivery", item["delivery"], repo=repo) if "delivery" in item else None
         )
+        release = parse_release(f"projects.{name}.release", item["release"]) if "release" in item else None
+        if release is not None and delivery is None:
+            raise ValueError(f"projects.{name}.release needs [projects.{name}.delivery]: its git_command and "
+                             "gh_command push the tag")
         rules = parse_inbox_rules(str(name), item.get("inbox_id"))
         primary = next(r.literal for r in rules if r.literal is not None)
         projects[str(name)] = ProjectConfig(
@@ -1699,6 +1723,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
             handoff=handoff,
             default_agent=default_agent,
             delivery=delivery,
+            release=release,
             inbox_bindings=parse_inbox_bindings(str(name), item.get("inbox_bindings"), inbox_rules=rules,
                                                 declared=agents.keys()),
             agents=tuple(agents.values()),
