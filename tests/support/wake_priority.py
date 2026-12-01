@@ -18,13 +18,15 @@ WAITING = "sess-pr-a"
 REQUEST = "wait-pr-a"
 
 
-def build(policy: NewEventPolicy) -> tuple[AgentWorker, InMemoryInbox, _RecordingExecutor]:
+def build(
+    policy: NewEventPolicy, *, correlation_key: str | None = None
+) -> tuple[AgentWorker, InMemoryInbox, _RecordingExecutor]:
     inbox = InMemoryInbox()
     executor = _RecordingExecutor()
     sessions = InMemorySessionStore()
     # PR A pushed and suspended in delivery_wait, waiting on CI.
     sessions.save(SessionRef(
-        session_id=WAITING, inbox_id=INBOX, executor_id=executor.executor_id,
+        session_id=WAITING, inbox_id=INBOX, correlation_key=correlation_key, executor_id=executor.executor_id,
         status="suspended", pending_request_id=REQUEST,
     ))
     worker = AgentWorker(
