@@ -194,6 +194,7 @@ src/ledger/       # 独立包：执行账本与审计（独立 ledger.db、运�
 src/dashboard/    # 独立包：只读本地 Web 看板（HB / TB / SB 实时总览与详情页），只依赖标准库
 src/collaboration/  # 独立包：专家池、收口卡、角色记忆、通知策略、简报与 hub 看板，只依赖标准库
 src/connectors/   # 独立包：外部系统连接器（凭据隔离、原子工具、硬白名单、短时 Grant 与回执；首个样板 HostBroker + SCYS），只依赖标准库
+src/telemetry/    # 独立包：遥测底座（脱敏、JSON Lines 日志格式化与链路上下文、Prometheus 文本指标；ADR-0003），只依赖标准库，尚无服务接入
 schemas/taskboard/  # Taskboard 与 Switchboard 之间事件 metadata 的 JSON Schema（Draft 2020-12）
 schemas/runner/v1/  # Runner 协议（capabilities、run_request、run_result、interrupt、reclaim）的 JSON Schema（Draft 2020-12）
 schemas/connectors/v1/  # 连接器 Grant 与审计回执的 JSON Schema（Draft 2020-12，ADR-0002）

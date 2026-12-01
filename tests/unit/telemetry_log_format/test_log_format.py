@@ -1,0 +1,83 @@
+import io
+import json
+import logging
+
+import pytest
+
+from telemetry import (
+    JsonLogFormatter,
+    TextLogFormatter,
+    clear_log_context,
+    configure_logging,
+    emit_event,
+    log_context,
+)
+from tests.support.telemetry_logging import restore_root_logger  # noqa: F401 -- autouse pytest fixture
+
+
+def test_json_log_formatter_and_configure_logging(monkeypatch: pytest.MonkeyPatch) -> None:
+    clear_log_context()
+    buf = io.StringIO()
+    monkeypatch.setenv("HB_LOG_FORMAT", "json")
+    configure_logging("hb", level="INFO", secrets=("S3CR3T_VALUE",), stream=buf)
+
+    logger = logging.getLogger("telemetry.test.json")
+    with log_context(inbox_id="proj:demo", session_id="sess_1", run_id="run_42"):
+        emit_event(
+            logger,
+            logging.INFO,
+            "run.finished",
+            "completed with Bearer abcdef1234567890 and S3CR3T_VALUE",
+            duration_ms=123.456,
+            err_kind="none",
+            fields={"attempt": 2, "note": "token=secret_field_val"},
+        )
+
+    lines = [line for line in buf.getvalue().splitlines() if line.strip()]
+    assert len(lines) == 1
+    payload = json.loads(lines[0])
+    assert payload["ts"].endswith("Z")
+    assert payload["level"] == "INFO"
+    assert payload["service"] == "hb"
+    assert payload["event"] == "run.finished"
+    assert payload["inbox_id"] == "proj:demo"
+    assert payload["session_id"] == "sess_1"
+    assert payload["run_id"] == "run_42"
+    assert payload["duration_ms"] == 123.46
+    assert payload["err_kind"] == "none"
+    assert payload["attempt"] == 2
+    assert "abcdef1234567890" not in payload["msg"]
+    assert "S3CR3T_VALUE" not in payload["msg"]
+    assert "secret_field_val" not in payload["note"]
+
+
+def test_text_log_formatter_and_invalid_format() -> None:
+    buf = io.StringIO()
+    configure_logging("switchboard", level="DEBUG", log_format="text", stream=buf)
+    logger = logging.getLogger("telemetry.test.text")
+    with log_context(event_id="evt_9"):
+        emit_event(logger, logging.WARNING, "relay.disconnected", "peer closed")
+    out = buf.getvalue().strip()
+    assert "[switchboard]" in out
+    assert "relay.disconnected" in out
+    assert "event_id=evt_9" in out
+    assert "peer closed" in out
+
+    with pytest.raises(ValueError, match="unsupported log format"):
+        configure_logging("hb", log_format="xml", stream=buf)
+
+
+def test_formatter_instances_direct() -> None:
+    record = logging.LogRecord(
+        name="demo",
+        level=logging.ERROR,
+        pathname=__file__,
+        lineno=1,
+        msg="failed",
+        args=(),
+        exc_info=None,
+    )
+    json_line = JsonLogFormatter(service="taskboard").format(record)
+    assert json.loads(json_line)["event"] == "demo.error"
+    text_line = TextLogFormatter(service="taskboard").format(record)
+    assert "[taskboard]" in text_line
