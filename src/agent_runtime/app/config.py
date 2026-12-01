@@ -113,11 +113,15 @@ class RepoToolsConfig:
 
 @dataclass(frozen=True, slots=True)
 class OpsToolsConfig:
-    # The workspace's Dokploy script: it reads its token from the keychain and redacts what it prints.
+    # The workspace's Dokploy script: on macOS it reads its token from the keychain; it redacts what it prints.
     dokploy_script: str = ""
     # Environments that count as staging; every other one, and one that cannot be told, counts as production.
     staging_environments: tuple[str, ...] = ("staging",)
     timeout_seconds: float = 120.0
+    # Linux: the Dokploy credential proxy on loopback (deploy/dokploy-proxy) and the file with its client token. Set
+    # both or neither; with neither the script uses the macOS keychain.
+    dokploy_proxy_url: str = ""
+    dokploy_proxy_token_file: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -945,9 +949,13 @@ def parse_repo_tools(raw: Any, runtime: RuntimeConfig, gdrive: GDriveConfig) -> 
     return found
 
 
+_DOKPLOY_PROXY = re.compile(r"http://(127\.0\.0\.1|localhost|\[::1\]):\d{1,5}/?")
+
+
 def parse_ops_tools(raw: Any, runtime: RuntimeConfig, base_dir: Path | None) -> OpsToolsConfig:
     section = _Table(raw if raw is not None else {}, "ops_tools",
-                     frozenset({"dokploy_script", "staging_environments", "timeout_seconds"}))
+                     frozenset({"dokploy_script", "staging_environments", "timeout_seconds", "dokploy_proxy_url",
+                                "dokploy_proxy_token_file"}))
     defaults = OpsToolsConfig()
     script = section.path("dokploy_script", base_dir) if "dokploy_script" in section.raw else ""
     staging = section.names("staging_environments", defaults.staging_environments)
@@ -959,8 +967,17 @@ def parse_ops_tools(raw: Any, runtime: RuntimeConfig, base_dir: Path | None) -> 
     used = [b.rule.text for b in runtime.inbox_bindings if b.ops_tools]
     if used and not script:
         raise ValueError(f"ops_tools = true ({', '.join(used)}) needs [ops_tools] dokploy_script")
+    proxy_url = section.text("dokploy_proxy_url") if "dokploy_proxy_url" in section.raw else ""
+    token_file = section.path("dokploy_proxy_token_file", base_dir) if "dokploy_proxy_token_file" in section.raw else ""
+    if bool(proxy_url) != bool(token_file):
+        missing = "dokploy_proxy_token_file" if proxy_url else "dokploy_proxy_url"
+        raise ValueError(f"ops_tools.{missing} is needed as well: the proxy takes both settings or neither")
+    if proxy_url and not _DOKPLOY_PROXY.fullmatch(proxy_url):
+        raise ValueError(f"ops_tools.dokploy_proxy_url must be http://127.0.0.1:<port> (the proxy is on loopback), "
+                         f"got {proxy_url!r}")
     return OpsToolsConfig(dokploy_script=script, staging_environments=tuple(dict.fromkeys(staging)),
-                          timeout_seconds=float(timeout))
+                          timeout_seconds=float(timeout), dokploy_proxy_url=proxy_url,
+                          dokploy_proxy_token_file=token_file)
 
 
 def _validate_runner_pilot(config: HibernautConfig) -> None:

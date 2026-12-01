@@ -136,3 +136,18 @@ def test_a_shadow_config_refuses_an_hb_env_with_switchboard_tokens(make_config: 
     assert "SWITCHBOARD_MCP_TOKEN, SWITCHBOARD_RELAY_TOKEN" in err and "secret" not in err
     assert not target.exists()
     assert make_config.main([*args, "--live"]) == 0
+
+
+def test_ops_tools_reach_dokploy_through_the_credential_proxy(make_config: ModuleType) -> None:
+    mac = MAC + '\n[ops_tools]\ndokploy_script = "~/workspace/skills/dokploy/scripts/dokploy-api.sh"\n' \
+        'dokploy_proxy_url = "http://127.0.0.1:1"  # replaced\n'
+    for live in (False, True):
+        data = tomllib.loads(make_config.convert(mac, mac_home="/Users/someone", home="/home/hibernaut",
+                                                 max_concurrency=2, live=live))
+        assert data["ops_tools"] == {
+            "dokploy_script": "~/workspace/skills/dokploy/scripts/dokploy-api.sh",
+            "dokploy_proxy_url": "http://127.0.0.1:9200",
+            "dokploy_proxy_token_file": "/home/hibernaut/.config/hibernaut/dokploy-proxy.token",
+        }
+    assert "ops_tools" not in tomllib.loads(make_config.convert(MAC, mac_home="/Users/someone", home="/h",
+                                                                max_concurrency=2))

@@ -152,7 +152,7 @@ from agent_runtime.app.projects import (
     project_memory_key,
 )
 from agent_runtime.app.reload import ReloadStatus
-from agent_runtime.app.ops_tools import DokployTools
+from agent_runtime.app.ops_tools import DokployProxyClient, DokployTools
 from agent_runtime.app.repo_tools import DriveSources, RepoCreator
 from agent_runtime.app.system_tools import RuntimeStatus, SystemToolbox
 from agent_runtime.core.models import Event, InboxBinding, InboxRoute, NewEventPolicy
@@ -1393,6 +1393,9 @@ def build_daemon_from_config(
                         script=config.ops_tools.dokploy_script, workdir=bound.workdir,
                         staging=config.ops_tools.staging_environments, timeout=config.ops_tools.timeout_seconds,
                         allowed=lambda: targets.has_ops_tools(inbox),
+                        proxy=DokployProxyClient(url=config.ops_tools.dokploy_proxy_url,
+                                                 token_file=config.ops_tools.dokploy_proxy_token_file)
+                        if config.ops_tools.dokploy_proxy_url else None,
                     ) if bound.ops_tools else None,
                 ),
             )

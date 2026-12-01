@@ -112,6 +112,41 @@ gh --version                               # 2.50.0 以上
 
 所有路径都从 passwd 取，不信 `HOME`。git 设置用 `git config --file <家目录>/.gitconfig` 写，不用 `--global`。
 
+## Dokploy：只经凭据代理
+
+Linux 上没有钥匙串，令牌文件放在 `hibernaut` 用户下，影子任务也读得到。所以 Dokploy 的令牌和 GitHub App 私钥一样，交给一个单独的用户：
+
+- **凭据代理**（`hibernaut-dokploy-proxy.service`，系统服务，用户 `hb-dokploy`，代码 `src/agent_runtime/adapters/credential_proxy/dokploy.py`）：
+  - 只有它能读令牌 `/etc/hibernaut-dokploy-proxy/token`（属主 `hb-dokploy`，0400；目录 0750，`hibernaut` 进不去）。
+  - 代码拷在 root 所有的 `/opt/hibernaut-dokploy-proxy`，不从 hb 能改的检出里运行。
+  - 在 `127.0.0.1:9200` 收请求，先认人：
+    - 调用方的 uid（查内核的 `/proc/net/tcp`）只能是 `hibernaut` 或写账号，`x-api-key` 要等于这个账号自己的令牌。本机端口谁都连得上，`dokploy-api.sh` 运行时 curl 的命令行里有令牌，`ps` 看得到。所以只凭令牌不够，`ledger`、`codex` 拿到它也被拒绝。
+    - 路径只能是 `/api/<服务>.<方法>`。
+    - 没配 `ALLOWED_UID` 时代理不启动。两个 uid 都按整数解析和比较，`01003` 和 `1003` 算同一个；解析不了（非 ASCII 数字、带符号、超出范围）也不启动。
+  - **hb 只能读，读也只读一份名单**（`READS`）：项目、环境、应用和 compose 的 `.one`、域名、部署记录、容器、健康和版本。名单外的读接口返回 403。
+  - **返回的字段也按名单**（`FIELDS`）：只留 ID、名字、状态、时间、域名、镜像、分支这类字段，任何层级都一样。
+    - 环境变量、build 参数、各种密码、git 地址、镜像仓库、挂载内容一律去掉。
+    - 描述、部署标题、错误消息这类自由文本也去掉，人或 Dokploy 可能把令牌写在里面。
+    - 字符串里 `协议://用户:密码@` 的凭据打成 `<redacted>`。
+    - Dokploy 报错时，代理只回固定摘要：状态码和错误类别（如 `{"error": "not_found", "status": 404}`）；回的不是 JSON 时同样只回摘要。
+    - 所以影子任务经代理也看不到应用的密码、环境变量和自由文本。
+  - **改动只认写账号**：POST（部署、改环境变量、建域名）只在调用方是写账号、带写账号的令牌时转发。`hibernaut` 的所有任务同属一个 uid，就算伪造一次批准，拿着 hb 的令牌也只能读。没装写账号时，谁都改不了。
+  - 转发时换上真令牌（默认 `https://flashflock.com`），不跟随重定向，日志只记方法、路径和状态码。
+  - 未定（AI 建议，等 Kun 定）：hb 批准后的部署（`run_held`）在 Linux 上怎么交给写账号执行，这个 PR 没做。在那之前，Linux 上的 hb 只能读，部署由人以写账号执行。
+- **hb 这边**：`make_config.py` 在 `[ops_tools]` 里写上 `dokploy_proxy_url = "http://127.0.0.1:9200"` 和 `dokploy_proxy_token_file = "~/.config/hibernaut/dokploy-proxy.token"`。
+  - 运维工具（`ops_tools.py`）跑 `dokploy-api.sh` 时，把 `DOKPLOY_BASE_URL` 设成代理，`DOKPLOY_API_TOKEN` 设成客户端令牌，并去掉 `DOKPLOY_ENV_FILE`。
+  - 脚本本身不用改，它照常加 `/api` 和 `x-api-key`。
+  - Linux 上没配代理时，运维工具直接报错，不会退回去找钥匙串或文件。
+  - macOS 不配这两项，脚本照旧读钥匙串，行为不变。
+- 用 [`../dokploy-proxy/install.sh`](../dokploy-proxy/install.sh) 安装（sudo），从管理员自己的检出运行：
+  - 检出里要拷进 `/opt` 的文件属于 `hibernaut`、或者组和其他人可写时，它停下。
+  - 令牌文件不是 0400 或 0600、`--hb-user` 是 `ledger` 或 `root`、`--writer-user` 是 hb 自己、`ledger` 或 `root`、`--base-url` 不是 https 时，也停下。
+  - 第一次安装要 `--token-file`；重跑时不给，就沿用代理已存的令牌。
+  - 各账号的令牌以该账号身份写进它自己的家目录，root 不往别人的家目录里写：
+    - hb：`~/.config/hibernaut/dokploy-proxy.token`（0400）。
+    - 写账号：`~/.config/hibernaut-dokploy/writer.token`（0400）。
+  - 装好后用 `hibernaut` 身份核对读不到真令牌和写账号的令牌。
+
 ## Linux 版配置
 
 `make_config.py` 从 Mac 上的 `hibernaut.toml` 生成 Linux 版，注释和其余设置原样保留。改动如下：
@@ -119,6 +154,7 @@ gh --version                               # 2.50.0 以上
 - Homebrew 的 uv 换成 `~/.local/bin/uv`，其他 Homebrew 命令换成 `/usr/bin/` 下的。
 - `max_concurrency` 改成 `--max-concurrency`（默认 2，按 16 GB 内存定，以后改这一行即可）。
 - `[runner_pilot]` 关掉（试点 Runner 只支持 macOS）。
+- `[ops_tools]` 加上 Dokploy 凭据代理的地址和客户端令牌文件（见上节）；Mac 配置里没有 `[ops_tools]` 就不加。
 
 如果还有 macOS 路径留下，它报错、不写文件。
 
@@ -179,11 +215,20 @@ python3 deploy/linux/make_config.py ~/workspace/runtime/repos/hibernaut/hibernau
    - `claude` → `/login`（在 Mac 浏览器里授权，把码粘回来）。
    - `magpie accounts add codex`（同样把跳转地址粘回来）。
    - grok、cursor-agent 各登录一次。
-7. Kun：新签影子演练要用的凭据：Dokploy 令牌写进 `DOKPLOY_ENV_FILE`，Drive 服务账号 key 写进 Drive 代理的安装参数。不要复制 Mac 上的。这一步不签 Switchboard 令牌，`hb.env` 保持为空。
+7. Kun：新签影子演练要用的凭据，不要复制 Mac 上的。这一步不签 Switchboard 令牌，`hb.env` 保持为空。
+   - Drive：服务账号 key 交给 Drive 代理的安装参数（`deploy/gdrive-proxy/install.sh`）。
+   - Dokploy：
+     1. Kun 在 Dokploy 的 Settings → Profile → API/CLI 里新建一个 API key，在 Mac 上写进一个只有一行的文件，`chmod 0400`，再 `scp -p` 到主机。
+     2. `ubuntu` 跑 `sudo ~/hibernaut-admin/deploy/dokploy-proxy/install.sh --token-file <文件> --hb-user hibernaut`（先加 `--dry-run` 看一遍），装好后 `shred -u` 原文件。
+     3. 这一步不加 `--writer-user`：影子演练里 sys:infra 能查项目和部署状态，部署和改动都会被代理拒绝。
+     4. 确认：以 `hibernaut` 身份 `cat /etc/hibernaut-dokploy-proxy/token` 报 Permission denied；`bash ~/workspace/skills/dokploy/scripts/dokploy-api.sh projects` 加上下面两个变量能列出项目：
+        - `DOKPLOY_BASE_URL=http://127.0.0.1:9200`
+        - `DOKPLOY_API_TOKEN="$(cat ~/.config/hibernaut/dokploy-proxy.token)"`
 8. 用 `make_config.py` 生成影子配置，`--check` 通过后跑 `systemctl --user start hibernaut.service`，开始第 3 阶段的影子演练。
 9. 第 4 阶段切换时：
    - 停掉 Mac 上的 hb，用 `--live` 重新生成配置。
    - Kun 这时才为这台主机新签 Switchboard 的 relay 和 MCP 令牌，写进 `hb.env`（0400）。
+   - 要经代理改 Dokploy 时，`ubuntu` 先建一个不是 `hibernaut` 的写账号，再跑 `sudo ~/hibernaut-admin/deploy/dokploy-proxy/install.sh --hb-user hibernaut --writer-user <写账号>`。不用给 `--token-file`：第 7 步的原文件已经销毁，安装脚本沿用代理里存的那份；客户端令牌也不变。hb 仍然只能读，见上文「未定」。
    - 重启 `hibernaut.service`。
 
 ## 验收容器
@@ -204,6 +249,9 @@ docker run --rm -u root --add-host github.com:127.0.0.1 \
 - 验证这些必须被拒绝：私钥权限 0644 时安装；`--hb-user ledger`；从 `hibernaut` 自己的检出安装；`ledger` 向签发方要令牌；`ledger` 读私钥。
 - 验证 `ledger` 运行 `install.sh`（包括 `--user ledger`）会被拒绝，并且它的 `~/.gitconfig` 一字不变。
 - 起 `git_https_server.py`，它只认签发方经假 GitHub API 换来的安装令牌。
+- 起假 Dokploy（`fake_dokploy.py`，只认 root 生成的假令牌），用 `dokploy-proxy/install.sh` 装凭据代理，并以 `hb-dokploy` 身份启动它。
+  - 必须被拒绝的：令牌 0644 时安装；`--hb-user ledger`；`--writer-user hibernaut`；`--base-url` 是 http；`ledger` 读令牌；`ledger` 拿着 hb 的客户端令牌调代理。
+  - 销毁令牌原文件后，不带 `--token-file`、加 `--writer-user hb-ops-writer` 重跑安装，代理沿用已存的令牌。
 
 然后以 `hibernaut` 身份跑 `run.sh`：
 
@@ -219,8 +267,20 @@ docker run --rm -u root --add-host github.com:127.0.0.1 \
    - 生成影子配置，核对生产队列和定时器都关着。
    - 对着 workspace 真克隆跑 `--check`，没有任何替身文件，缺什么就失败。
    - 在 Linux 上跑 workspace 里 `model_policy` 和 `idle_work` 自己的测试。
+   - `dokploy_check.py`：照 `main.py` 的方式，用生成的配置给带 `ops_tools` 的 Inbox（sys:infra）建运维工具，跑 workspace 里真的 `dokploy-api.sh`。
+     - `hibernaut` 读不到令牌，也列不出代理的目录。
+     - 经代理读到一次部署状态。
+     - 读应用详情时，假 Dokploy 塞进去的密码、环境变量、git 凭据一个都没出来。
+     - 部署被代理拒绝（hb 只能读）。
+     - 不配代理时运维工具报错。
+     - 错的客户端令牌得到 401。
 4. `full_ticket.py`：
    - 真正的 hb 进程接一张单，Orca 建 worktree，假 Claude 在 Orca 终端里做 SDE 和评审，本地提交。
    - 经凭据助手推送到 `https://github.com/kun-g/demo.git`；经 `bin/gh` 开 PR、等检查、合并。
    - 逐项核对：`hibernaut` 读不到私钥；用的都是签发方给的 App 令牌；hb 日志里没有令牌；hb 带着生产 Switchboard 令牌启动、配置关着 Switchboard 时，交付检查的环境里一个 `SWITCHBOARD_*` 都没有。
 5. 把 ccpeer 改回写 `sys.platform`，再跑 peer 冒烟，必须失败。这证明第 2 步确实检验了 pidDomain。
+
+`run.sh` 结束后，`acceptance.sh` 再核对：
+- 写账号 `hb-ops-writer` 用自己的令牌跑 `dokploy-api.sh app-deploy`，部署经代理到达假 Dokploy。
+- 假令牌不在 `hibernaut` 家目录的任何文件里。
+- 假 Dokploy 收到的请求都带真令牌，其中有部署状态的读取；POST 只有写账号那一次。

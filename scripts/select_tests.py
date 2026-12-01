@@ -116,6 +116,13 @@ RESOURCE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
     (
+        "deploy/dokploy-proxy/**",
+        (
+            "tests/integration/linux_dokploy_proxy_install/test_dokploy_install_refusals.py",
+            "tests/unit/dokploy_proxy/test_dokploy_proxy.py",
+        ),
+    ),
+    (
         "deploy/switchboard/**",
         (
             "tests/integration/test_switchboard_deploy.py",
