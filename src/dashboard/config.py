@@ -22,6 +22,10 @@ class DashboardConfig:
     tb_env_path: Path
     hub_base_url: str
     remote_cache_ttl: float = 4.0
+    lease_grace_seconds: float = 300.0
+    relay_grace_seconds: float = 300.0
+    workspace_pull_status: Path | None = None
+    workspace_pull_max_age: float = 1800.0
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
@@ -68,6 +72,10 @@ def resolve_config(
     hub_deploy_dir: Path | str | None = None,
     hub_url: str | None = None,
     remote_cache_ttl: float = 4.0,
+    lease_grace_seconds: float = 300.0,
+    relay_grace_seconds: float = 300.0,
+    workspace_pull_status: Path | str | None = None,
+    workspace_pull_max_age: float = 1800.0,
 ) -> DashboardConfig:
     if config_path is not None:
         cfg_file = Path(config_path).expanduser().resolve()
@@ -115,6 +123,9 @@ def resolve_config(
 
     resolved_hub = hub_url.strip().rstrip("/") if hub_url else _derive_hub_base(hb_cfg)
 
+    pull_raw = workspace_pull_status or os.environ.get("HIBERNAUT_WORKSPACE_PULL_STATUS", "").strip()
+    pull_status = Path(pull_raw).expanduser().resolve() if pull_raw else None
+
     return DashboardConfig(
         hb_root=root_dir,
         hb_config_path=cfg_file,
@@ -128,4 +139,8 @@ def resolve_config(
         tb_env_path=deploy_dir / "taskboard.env",
         hub_base_url=resolved_hub,
         remote_cache_ttl=remote_cache_ttl,
+        lease_grace_seconds=lease_grace_seconds,
+        relay_grace_seconds=relay_grace_seconds,
+        workspace_pull_status=pull_status,
+        workspace_pull_max_age=workspace_pull_max_age,
     )

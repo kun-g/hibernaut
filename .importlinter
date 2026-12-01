@@ -9,6 +9,7 @@ root_packages =
     dashboard
     memory_hub
     collaboration
+    connectors
 include_external_packages = True
 
 [importlinter:contract:clean-layers]
@@ -187,3 +188,45 @@ source_modules =
     memory_hub
 forbidden_modules =
     collaboration
+
+[importlinter:contract:connectors-zero-business-deps]
+name = Connectors have zero business dependencies
+type = forbidden
+source_modules =
+    connectors
+forbidden_modules =
+    agent_runtime
+    switchboard
+    taskboard
+    runner
+    ledger
+    ccpeer
+    dashboard
+    memory_hub
+    collaboration
+
+[importlinter:contract:business-packages-no-connectors]
+name = Business packages must not depend on Connectors
+type = forbidden
+source_modules =
+    switchboard
+    taskboard
+    runner
+    ledger
+    ccpeer
+    dashboard
+    memory_hub
+    collaboration
+forbidden_modules =
+    connectors
+
+[importlinter:contract:runtime-connectors-via-adapters]
+name = Only agent_runtime adapters wire Connectors in
+type = forbidden
+source_modules =
+    agent_runtime.core
+    agent_runtime.engine
+    agent_runtime.app
+forbidden_modules =
+    connectors
+allow_indirect_imports = True

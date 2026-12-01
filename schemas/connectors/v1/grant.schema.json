@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/kun-g/hibernaut/schemas/connectors/v1/grant.schema.json",
+  "title": "ConnectorGrant",
+  "description": "Claims of a short-lived call grant that a control plane's decision point (PermissionPort) signs and a connector verifies before one atomic tool call. Wire form: 'v1.' + base64url(claims JSON) + '.' + base64url(HMAC-SHA256(key, 'v1.' + that base64url text)), unpadded; the key is a local secret shared by the signer and the connector. args_sha256 is SHA-256 over the arguments as JSON with sorted keys, ',' and ':' separators, UTF-8 and no NaN or Infinity. A connector refuses a grant that is malformed, wrongly signed, expired (exp <= now), longer-lived than its max TTL, for another service, tool or arguments, or whose nonce it has already accepted.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "v",
+    "service_id",
+    "tool_name",
+    "args_sha256",
+    "iat",
+    "exp",
+    "nonce"
+  ],
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "service_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The connector's service, e.g. scys."
+    },
+    "tool_name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The one atomic tool the grant allows, e.g. contentSearch."
+    },
+    "args_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "iat": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Issued at, Unix seconds."
+    },
+    "exp": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Expires at, Unix seconds; exp - iat is the TTL, 60 by default."
+    },
+    "nonce": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{16,128}$",
+      "description": "Accepted once within the connector's in-memory window."
+    }
+  }
+}

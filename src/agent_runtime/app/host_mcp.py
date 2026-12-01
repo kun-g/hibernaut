@@ -2,42 +2,21 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
-import functools
 import json
 import os
-import signal
 import re
 import secrets
 import sys
 import subprocess
 from pathlib import Path
 
-from agent_runtime.adapters.executor_cli.approval_terminal import confirm_search
 from agent_runtime.adapters.executor_cli.host_mcp import install
 from agent_runtime.adapters.permissions import AutoModePermissionAdapter
 from agent_runtime.adapters.executor_cli.process import terminate
 from agent_runtime.adapters.gitlab_merge_mcp import merge_client_env, merge_launch
-from agent_runtime.adapters.host_mcp import ALIAS, SERVICES, connect, name_for, private_profile, register, serving
-
-
-async def serve(profile: Path, *, claude_approvals: bool = False) -> None:
-    stopped = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    loop.add_signal_handler(signal.SIGTERM, stopped.set)
-    with contextlib.ExitStack() as stack:
-        confirm = None
-        if claude_approvals:
-            tty = stack.enter_context(open("/dev/tty", "w", encoding="utf-8", opener=_open_tty))
-            if os.tcgetpgrp(tty.fileno()) != os.getpgrp():
-                raise ValueError("start the approval console in its own foreground terminal")
-            confirm = functools.partial(confirm_search, tty)
-        async with serving(profile, confirm):
-            await stopped.wait()
-
-
-def _open_tty(path: str, _flags: int) -> int:
-    return os.open(path, os.O_RDWR | os.O_NOCTTY)
+from agent_runtime.adapters.host_mcp import (
+    ALIAS, SERVICES, connect, name_for, private_profile, register, revoke, serve,
+)
 
 
 async def launch_merge(profile: Path, client: str, args: list[str], resume: str | None) -> int:
@@ -99,7 +78,7 @@ def main(argv: list[str]) -> None:
         elif args.action == "claude-permission":
             connect(args.profile, "scys", permission_prompt=True)
         elif args.action == "revoke":
-            (private_profile(args.profile) / "grant").unlink(missing_ok=True)
+            revoke(args.profile)
         else:
             connect(args.profile, args.service)
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as exc:

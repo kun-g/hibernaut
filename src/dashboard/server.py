@@ -9,6 +9,7 @@ from typing import Any, cast
 from urllib.parse import parse_qs, unquote, urlparse
 
 from dashboard.config import DashboardConfig, resolve_config
+from dashboard.health import HealthMonitor, HealthProbes
 from dashboard.snapshot import RemoteProbeCache, build_snapshot, read_outbox_file, read_run_detail
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -33,10 +34,12 @@ class _HTTPServer(ThreadingHTTPServer):
         address: tuple[str, int],
         config: DashboardConfig,
         static_dir: Path,
+        health_probes: HealthProbes | None = None,
     ) -> None:
         self.config = config
         self.static_dir = static_dir
         self.remote_cache = RemoteProbeCache(ttl_seconds=config.remote_cache_ttl)
+        self.health = HealthMonitor(config, health_probes)
         super().__init__(address, _DashboardHandler)
 
 
@@ -69,9 +72,16 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             self.wfile.write(raw)
             return
 
+        qs = parse_qs(parsed.query)
+        force = qs.get("force", ["0"])[0] in ("1", "true", "yes")
+
+        # 503 only for infrastructure failures; business failures stay 200 with status "degraded".
+        if path == "/healthz":
+            code, body = srv.health.check(force=force)
+            self._send_json(code, body)
+            return
+
         if path == "/api/snapshot":
-            qs = parse_qs(parsed.query)
-            force = qs.get("force", ["0"])[0] in ("1", "true", "yes")
             try:
                 snap = build_snapshot(srv.config, force_remote=force, remote_cache=srv.remote_cache)
                 self._send_json(200, snap)
@@ -117,8 +127,9 @@ class DashboardServer:
         host: str = "127.0.0.1",
         port: int = 8877,
         static_dir: Path = STATIC_DIR,
+        health_probes: HealthProbes | None = None,
     ) -> None:
-        self._server = _HTTPServer((host, port), config, static_dir)
+        self._server = _HTTPServer((host, port), config, static_dir, health_probes)
         self._thread: threading.Thread | None = None
 
     @property
@@ -165,6 +176,29 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--hub-url", help="Override hub base URL (e.g. https://hub.example.com)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8877)
+    parser.add_argument(
+        "--lease-grace",
+        type=float,
+        default=300.0,
+        help="/healthz: seconds a worker lease may stay expired with work waiting before it counts as stuck",
+    )
+    parser.add_argument(
+        "--relay-grace",
+        type=float,
+        default=300.0,
+        help="/healthz: seconds the Switchboard relay link may stay down before /healthz returns 503",
+    )
+    parser.add_argument(
+        "--workspace-pull-status",
+        help="/healthz: status file written by workspace-pull (defaults to $HIBERNAUT_WORKSPACE_PULL_STATUS; "
+        "unset skips the check)",
+    )
+    parser.add_argument(
+        "--workspace-pull-max-age",
+        type=float,
+        default=1800.0,
+        help="/healthz: seconds after which the last workspace-pull result counts as stale",
+    )
     args = parser.parse_args(argv)
 
     cfg = resolve_config(
@@ -172,6 +206,10 @@ def main(argv: list[str] | None = None) -> None:
         hb_root=args.hb_root,
         hub_deploy_dir=args.hub_deploy_dir,
         hub_url=args.hub_url,
+        lease_grace_seconds=args.lease_grace,
+        relay_grace_seconds=args.relay_grace,
+        workspace_pull_status=args.workspace_pull_status,
+        workspace_pull_max_age=args.workspace_pull_max_age,
     )
     server = DashboardServer(cfg, host=args.host, port=args.port)
     print(f"Hibernaut dashboard listening on {server.base_url}", flush=True)
