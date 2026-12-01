@@ -204,7 +204,7 @@ class TestCLIReviewerRounds(ReviewFlowCase):
         self.prompts = []
         if terminal is not None:
             async def reply(**command):
-                self.prompts.append(command["argv"][2])
+                self.prompts.append(command["stdin"])
                 index = len(self.prompts) - 1
                 return orca_module.TerminalRun(f"term_{index}", outputs[index].encode(), b"", 0)
             terminal.run.side_effect = reply

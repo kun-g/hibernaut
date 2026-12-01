@@ -26,7 +26,7 @@ from agent_runtime.adapters.executor_cli.claude_code import (
     parse_launchers,
     parse_profile,
 )
-from agent_runtime.adapters.executor_cli.executor import CLI_TERMINALS, DEFAULT_CLI_TEMPLATES, CLITemplate
+from agent_runtime.adapters.executor_cli.executor import CLI_TERMINALS, DEFAULT_CLI_TEMPLATES, PROMPT_VIAS, CLITemplate
 from agent_runtime.adapters.executor_cli.orca import registered_checkout
 from agent_runtime.adapters.executor_cli.peer_handoff import PeerHandoffConfig
 from agent_runtime.adapters.executor_cli.quota import parse_quota_errors
@@ -1625,6 +1625,11 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
             raise ValueError(
                 f"executors.{name}: unsupported terminal {cli_terminal!r} (supported: {', '.join(CLI_TERMINALS)})"
             )
+        prompt_via = item.get("prompt_via", "stdin")
+        if prompt_via not in PROMPT_VIAS:
+            raise ValueError(
+                f"executors.{name}: unsupported prompt_via {prompt_via!r} (supported: {', '.join(PROMPT_VIAS)})"
+            )
         executors[str(name)] = CLITemplate(
             name=str(name),
             command=table_entry.text("command"),
@@ -1636,6 +1641,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
             terminal=cli_terminal,
             max_concurrency=_max_concurrency(f"executors.{name}", item),
             quota_errors=parse_quota_errors(f"executors.{name}", item.get("quota_errors")),
+            prompt_via=prompt_via,
         )
 
     agents: dict[str, AgentConfig] = {

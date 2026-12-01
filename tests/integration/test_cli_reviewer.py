@@ -14,7 +14,7 @@ from agent_runtime.adapters.executor_cli import orca as orca_module
 from agent_runtime.adapters.executor_cli.claude_code import ClaudeCodeLauncher, ClaudeCodeProfile
 from agent_runtime.adapters.executor_cli.orca import OrcaCommandTerminal, TerminalUnavailable, terminal_title
 from agent_runtime.adapters.executor_cli.project_guidance import pin_head
-from agent_runtime.adapters.executor_cli.executor import LocalCLIExecutor, render_cli_args
+from agent_runtime.adapters.executor_cli.executor import MAX_ARG_BYTES, LocalCLIExecutor, render_cli_args
 from agent_runtime.adapters.executor_cli.reviewer import REVIEW_SCHEMA, ReviewAborted, ReviewRequest
 from agent_runtime.adapters.executor_cli.sde import SDEExecutor, SDEOptions
 from agent_runtime.adapters.storage_sqlite import SQLiteSessionStoreAdapter
@@ -47,8 +47,8 @@ class TestCLIReviewer(unittest.IsolatedAsyncioTestCase):
         fields = {"name": "grok", "command": cli_command(self.root), "args": ("-p",), **overrides}
         return CLIReviewer(template=CLITemplate(**fields))
 
-    def request(self, **extra):
-        return ReviewRequest(workdir=self.repo, requirements="divide must reject a zero divisor",
+    def request(self, requirements="divide must reject a zero divisor", **extra):
+        return ReviewRequest(workdir=self.repo, requirements=requirements,
                              test_evidence=EVIDENCE, base_ref="main", pin=pin_head(self.repo, "test"), **extra)
 
     async def test_bare_json_verdict_and_the_prompt_carry_the_review_inputs_and_contract(self):
@@ -57,8 +57,8 @@ class TestCLIReviewer(unittest.IsolatedAsyncioTestCase):
         review = await self.reviewer(env=template_env).review(self.request(previous_round="## Previous review round\nX"), self.caps)
         self.assertEqual((review["verdict"], review["summary"], review["blocking"]), ("pass", "zero is rejected", []))
         (call,) = self.cli.calls()
-        self.assertEqual(call["argv"][0], "-p")
-        prompt = call["argv"][1]
+        self.assertEqual(call["argv"], ["-p"])
+        prompt = call["stdin"]
         self.assertEqual(Path(call["cwd"]).resolve(), self.repo.resolve())
         self.assertEqual(call["env"], "from-template")
         self.assertFalse(call["stdin_tty"])
@@ -84,12 +84,28 @@ class TestCLIReviewer(unittest.IsolatedAsyncioTestCase):
         # A prompt that quotes a placeholder keeps it: substitution never rescans inserted text.
         review = await reviewer.review(self.request(previous_round="quoted {review_schema} and {prompt}"), self.caps)
         self.assertEqual(review["verdict"], "pass")
-        argv = self.cli.calls()[0]["argv"]
-        self.assertEqual(argv[0], "-p")
-        self.assertEqual(argv[2:5], ["--permission-mode", "plan", "--json-schema"])
-        self.assertEqual(json.loads(argv[5]), REVIEW_SCHEMA)
-        self.assertEqual(argv[5], json.dumps(REVIEW_SCHEMA, separators=(",", ":")))
-        self.assertIn("quoted {review_schema} and {prompt}", argv[1])
+        (call,) = self.cli.calls()
+        argv = call["argv"]
+        self.assertEqual(argv[:4], ["-p", "--permission-mode", "plan", "--json-schema"])
+        self.assertEqual(json.loads(argv[4]), REVIEW_SCHEMA)
+        self.assertEqual(argv[4], json.dumps(REVIEW_SCHEMA, separators=(",", ":")))
+        self.assertIn("quoted {review_schema} and {prompt}", call["stdin"])
+
+    async def test_a_prompt_over_128k_reaches_the_cli_on_stdin(self):
+        # 2026-12-01 on Linux: a second-round prompt with the whole diff was one argv string, and exec failed (E2BIG).
+        self.cli.set(json.dumps(PASS))
+        reviewer = self.reviewer(args=("-p", "{prompt}", "--json-schema", "{review_schema}"))
+        review = await reviewer.review(self.request(requirements="r" * (200 * 1024)), self.caps)
+        self.assertEqual(review["verdict"], "pass")
+        (call,) = self.cli.calls()
+        self.assertIn("r" * (200 * 1024), call["stdin"])
+        self.assertTrue(all(len(arg.encode()) < MAX_ARG_BYTES for arg in call["argv"]))
+
+    async def test_a_prompt_too_long_for_argv_aborts_the_review_with_the_reason(self):
+        reviewer = self.reviewer(args=("--prompt={prompt}",))
+        with self.assertRaisesRegex(ReviewAborted, "128 KiB"):
+            await reviewer.review(self.request(requirements="r" * (200 * 1024)), self.caps)
+        self.assertEqual(self.cli.calls(), [])
 
     def test_outside_a_review_the_review_schema_placeholder_stays_literal(self):
         args = ("-p", "{prompt}", "--json-schema", "{review_schema}", "--resume", "{executor_session_id}")
@@ -97,8 +113,8 @@ class TestCLIReviewer(unittest.IsolatedAsyncioTestCase):
                          ["-p", "hi {executor_session_id}", "--json-schema", "{review_schema}", "--resume", "s1"])
         local = LocalCLIExecutor(worktree_manager=Mock(), inbox_checkout_map={})
         template = CLITemplate(name="grok", command="grok", args=args[:4])
-        rendered = local._render_cli_args(template, prompt="task", session=None)  # pyright: ignore[reportPrivateUsage]
-        self.assertEqual(rendered, ["-p", "task", "--json-schema", "{review_schema}"])
+        rendered = local._render_cli_call(template, prompt="task", session=None)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual((rendered.argv, rendered.stdin), (["-p", "--json-schema", "{review_schema}"], "task"))
 
     def test_the_example_grok_reviewer_passes_the_review_schema(self):
         raw = tomllib.loads((Path(__file__).resolve().parents[2] / "hibernaut.example.toml").read_text(encoding="utf-8"))
@@ -226,11 +242,11 @@ class TestCLIReviewerTerminal(TerminalCase):
         self.assertEqual(term["title"], terminal_title("grok", "code-reviewer", "review of task-1 round 1"))
         self.assertEqual(term["title"], "grok (code-reviewer) · review of task-1 round 1")
         self.assertEqual(Path(term["worktree"]), self.repo)
-        # The prompt reaches the CLI as its {prompt} argument but never the terminal command line.
+        # The prompt reaches the CLI on stdin but never the terminal command line.
         (call,) = self.cli.calls()
-        self.assertEqual(call["argv"][0], "-p")
-        self.assertIn("## Task requirements\ndivide must reject a zero divisor", call["argv"][1])
-        self.assertTrue(call["argv"][1].rstrip().endswith("}"))
+        self.assertEqual(call["argv"], ["-p"])
+        self.assertIn("## Task requirements\ndivide must reject a zero divisor", call["stdin"])
+        self.assertTrue(call["stdin"].rstrip().endswith("}"))
         self.assertEqual((Path(call["cwd"]), call["env"], call["stdin_tty"]), (self.repo, "from-template", False))
         self.assertNotIn("divide must reject", term["command"])
         self.assertLess(len(term["command"]), 400)
@@ -255,8 +271,18 @@ class TestCLIReviewerTerminal(TerminalCase):
         review = await reviewer.review(self.request(), self.caps)
         self.assertEqual(review["verdict"], "pass")
         (call,) = self.cli.calls()
-        self.assertEqual(call["argv"][2], "--json-schema")
-        self.assertEqual(json.loads(call["argv"][3]), REVIEW_SCHEMA)
+        self.assertEqual(call["argv"][1], "--json-schema")
+        self.assertEqual(json.loads(call["argv"][2]), REVIEW_SCHEMA)
+
+    async def test_a_prompt_over_128k_reaches_the_cli_in_the_terminal_on_stdin(self):
+        # 2026-12-01 on Linux: a second-round prompt with the whole diff was one argv string, and exec failed (E2BIG).
+        self.cli.set(json.dumps(PASS))
+        reviewer = self.reviewer(args=("-p", "{prompt}", "--json-schema", "{review_schema}"))
+        review = await reviewer.review(self.request(requirements="r" * (200 * 1024)), self.caps)
+        self.assertEqual(review["verdict"], "pass")
+        (call,) = self.cli.calls()
+        self.assertIn("r" * (200 * 1024), call["stdin"])
+        self.assertTrue(all(len(arg.encode()) < MAX_ARG_BYTES for arg in call["argv"]))
 
     async def test_a_format_retry_runs_in_a_new_terminal(self):
         self.cli.set("Looks good to me!", f"```json\n{json.dumps(CHANGES_REQUESTED)}\n```")
@@ -266,7 +292,7 @@ class TestCLIReviewerTerminal(TerminalCase):
         self.assertEqual([self.orca.terminals[h]["title"] for h in (first, retry)],
                          ["grok (code-reviewer) · review of task-1 round 1",
                           "grok (code-reviewer) · review of task-1 round 1 format retry"])
-        self.assertIn("## Your previous output was rejected", self.cli.calls()[1]["argv"][1])
+        self.assertIn("## Your previous output was rejected", self.cli.calls()[1]["stdin"])
         self.assertEqual(review["cli_terminals"], [first, retry])
         self.assertEqual(self.closes(), [first, retry])
 

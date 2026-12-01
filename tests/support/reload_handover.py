@@ -6,7 +6,7 @@ GATED_CLI = textwrap.dedent(
     """
     import json, os, pathlib, sys, time
 
-    events = json.loads(sys.argv[-1].split("## events\\n", 1)[1])
+    events = json.loads((sys.stdin.read() or sys.argv[-1]).split("## events\\n", 1)[1])
     text = events[-1]["payload"]["text"]
     gen = os.environ["GEN"]
     with open(os.environ["RUN_LOG"], "a") as log:

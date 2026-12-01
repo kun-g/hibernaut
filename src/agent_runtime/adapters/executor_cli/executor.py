@@ -57,6 +57,10 @@ class CLITemplate:
     max_concurrency: int | None = None
     # Regular expressions; a review that exits non-zero and prints a match has no quota left.
     quota_errors: tuple[str, ...] = ()
+    # "stdin": the prompt is written to the CLI's stdin and a bare "{prompt}" argument is dropped, because Linux refuses
+    # any single argument of 128 KiB or more and a review prompt carries the whole diff. "argv" for a CLI that cannot
+    # read stdin.
+    prompt_via: Literal["stdin", "argv"] = "stdin"
 
 
 # The account's answer once the plan's balance is used up (seen on 2026-11-23). Other CLIs have no default: what they
@@ -64,12 +68,15 @@ class CLITemplate:
 _GROK_QUOTA_ERRORS = (r"status 402 Payment Required\): Grok Build usage balance exhausted",)
 
 CLI_TERMINALS: tuple[Literal["none", "orca"], ...] = ("none", "orca")
+PROMPT_VIAS: tuple[Literal["stdin", "argv"], ...] = ("stdin", "argv")
+# Linux MAX_ARG_STRLEN: 32 pages, the terminating NUL included.
+MAX_ARG_BYTES = 32 * 4096
 
 DEFAULT_CLI_TEMPLATES: dict[str, CLITemplate] = {
     "claude": CLITemplate(name="claude", command="claude", args=("-p",)),
     "cursor-agent": CLITemplate(name="cursor-agent", command="cursor-agent", args=("-p",)),
     "grok": CLITemplate(name="grok", command="grok", args=("-p",), quota_errors=_GROK_QUOTA_ERRORS),
-    "dsh": CLITemplate(name="dsh", command="dsh", args=("-c",)),
+    "dsh": CLITemplate(name="dsh", command="dsh", args=("-c",), prompt_via="argv"),
 }
 
 
@@ -78,6 +85,7 @@ _PLACEHOLDER = re.compile(r"\{(prompt|executor_session_id|review_schema)\}")
 
 def render_cli_args(
     args: Sequence[str], *, prompt: str, executor_session_id: str = "", review_schema: str | None = None,
+    append_prompt: bool = True,
 ) -> list[str]:
     # {prompt} is substituted in place; without one the prompt is the last argument. One pass per token, so a
     # placeholder quoted inside the prompt stays as written. {review_schema} is filled only for a review; any
@@ -91,9 +99,39 @@ def render_cli_args(
         if "{prompt}" in token:
             prompt_inserted = True
         rendered.append(_PLACEHOLDER.sub(lambda m: values.get(m.group(1), m.group(0)), token))
-    if not prompt_inserted:
+    if not prompt_inserted and append_prompt:
         rendered.append(prompt)
     return rendered
+
+
+class PromptTooLong(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class CLICall:
+    argv: list[str]
+    stdin: str | None
+
+
+def render_cli_call(
+    args: Sequence[str], *, prompt: str, prompt_via: Literal["stdin", "argv"] = "stdin",
+    executor_session_id: str = "", review_schema: str | None = None,
+) -> CLICall:
+    # With "stdin" a bare {prompt} argument is dropped and the prompt goes on stdin; a {prompt} inside a longer argument
+    # ("--prompt={prompt}") stays in argv as the template asks. Fails before exec rather than with E2BIG.
+    if prompt_via == "stdin" and not any("{prompt}" in token and token != "{prompt}" for token in args):
+        argv = render_cli_args([t for t in args if t != "{prompt}"], prompt="", executor_session_id=executor_session_id,
+                               review_schema=review_schema, append_prompt=False)
+        call = CLICall(argv=argv, stdin=prompt)
+    else:
+        call = CLICall(argv=render_cli_args(args, prompt=prompt, executor_session_id=executor_session_id,
+                                            review_schema=review_schema), stdin=None)
+    for arg in call.argv:
+        if len(arg.encode()) + 1 > MAX_ARG_BYTES:
+            raise PromptTooLong(f"an argument of {len(arg.encode())} bytes is over the 128 KiB Linux allows for one "
+                                "argument; set prompt_via = \"stdin\" and pass the prompt as a bare \"{prompt}\"")
+    return call
 
 
 class LocalCLIExecutor:
@@ -223,12 +261,18 @@ class LocalCLIExecutor:
                 except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
                     return Emit(messages=("Host MCP configuration could not be verified",), session_id=session_id,
                                 status="failed")
-            cli_args = render_cli_args(args, prompt=prompt, executor_session_id=native_id)
+            try:
+                call = render_cli_call(args, prompt=prompt, prompt_via=template.prompt_via,
+                                       executor_session_id=native_id)
+            except PromptTooLong as exc:
+                return Emit(messages=(f"[CLI:{template.name}] {exc}",), session_id=session_id, status="failed")
             proc = await asyncio.create_subprocess_exec(
                 template.command,
-                *cli_args,
+                *call.argv,
                 cwd=str(workdir),
                 env=env,
+                # An argv prompt leaves stdin inherited, as it was before prompts went on stdin.
+                stdin=None if call.stdin is None else asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -237,6 +281,7 @@ class LocalCLIExecutor:
                 proc,
                 caps=caps,
                 timeout_seconds=template.timeout_seconds,
+                stdin=None if call.stdin is None else call.stdin.encode(),
             )
 
         stdout = stdout_bytes.decode("utf-8", errors="replace").strip()
@@ -261,15 +306,15 @@ class LocalCLIExecutor:
             return f"explicit_workdir {explicit_workdir} is not this inbox's workdir {self._bound_workdir}"
         return None if self._bound_workdir.is_dir() else f"workdir {self._bound_workdir} is not a directory"
 
-    def _render_cli_args(
+    def _render_cli_call(
         self,
         template: CLITemplate,
         *,
         prompt: str,
         session: SessionRef | None,
-    ) -> list[str]:
+    ) -> CLICall:
         args, native_id = self._selected_args(template, session)
-        return render_cli_args(args, prompt=prompt, executor_session_id=native_id)
+        return render_cli_call(args, prompt=prompt, prompt_via=template.prompt_via, executor_session_id=native_id)
 
     def _selected_args(self, template: CLITemplate, session: SessionRef | None) -> tuple[tuple[str, ...], str]:
         # Only resume natively when executor_id matches and executor_session_id is present.
@@ -291,11 +336,12 @@ class LocalCLIExecutor:
         *,
         caps: RunCapabilities,
         timeout_seconds: float,
+        stdin: bytes | None = None,
     ) -> tuple[bytes, bytes, int]:
         try:
             stdout, stderr = await supervise(
                 proc,
-                proc.communicate(),
+                proc.communicate(stdin),
                 is_interrupted=caps.is_interrupted,
                 timeout_seconds=timeout_seconds,
                 poll_interval=self._interrupt_poll_interval,
