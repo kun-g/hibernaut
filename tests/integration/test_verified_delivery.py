@@ -57,12 +57,13 @@ class FakeTerminal(OrcaVisibleRunner):
     def __init__(self, steps, snapshot):
         super().__init__()
         self.steps, self.snapshot = list(steps), snapshot
-        self.prompts, self.released = [], []
+        self.prompts, self.released, self.workspaces = [], [], []
 
     async def converse(self, profile, *, title, workdir, prompt, schema, role_args, is_interrupted,
-                       session_id=None, native=None, schema_name="result", inbox_id=None):
+                       session_id=None, native=None, schema_name="result", inbox_id=None, workspace=None):
         planned = self.steps.pop(0) if len(self.steps) > 1 else self.steps[0]
         self.prompts.append(prompt)
+        self.workspaces.append(workspace)
         for rel, text in planned.get("write", {}).items():
             (workdir / rel).parent.mkdir(parents=True, exist_ok=True)
             (workdir / rel).write_text(text)
@@ -235,6 +236,8 @@ class TestTerminalExit(SDECase):
         self.assertEqual((at_close["session_id"], at_close["native_session_id"], at_close["terminal"]),
                          (outcome.session_id, "native-1", "term-1"))
         self.assertIn("Terminal: closed term-1; resume with Claude Code session native-1", outcome.messages[0])
+        # Each turn names the task's workspace key: only that task's worktree may be marked trusted (Linux).
+        self.assertEqual(set(terminal.workspaces), {"task:1"})
         # Closing the terminal reclaims nothing.
         self.assertTrue(self.wt.is_dir())
 

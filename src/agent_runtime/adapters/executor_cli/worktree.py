@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -89,6 +90,37 @@ def derive_worktree_names(
     while f"{dir_name}-{counter}" in existing_dir_names:
         counter += 1
     return f"{dir_name}-{counter}", f"{branch_name}-{counter}"
+
+
+def task_worktree_refusal(
+    store: SQLiteWorkspaceStore, workdir: str | Path, workspace: str, runner: CommandRunner | None = None
+) -> str | None:
+    # None when workdir is the worktree Hibernaut made for the task keyed `workspace`: its ready record, at the path
+    # resolved when it was made, still a real directory there (not a symbolic link to elsewhere), an hb-* worktree
+    # of the record's checkout on its hb/* branch. A worktree of another task, or any other directory, is refused.
+    record = store.get(workspace)
+    if record is None or record.status != "ready":
+        return f"workspace {workspace!r} has no ready record"
+    canonical = record.workdir
+    resolved = os.path.realpath(workdir)
+    if os.path.realpath(canonical) != canonical:
+        return f"the recorded worktree {canonical} of {workspace!r} now resolves to {os.path.realpath(canonical)}"
+    if resolved != canonical:
+        return f"{workdir} resolves to {resolved}, not the worktree {canonical} recorded for {workspace!r}"
+    path = Path(canonical)
+    primary = Path(os.path.realpath(record.repo_checkout))
+    if path == primary or primary in path.parents or not path.name.startswith("hb-") or not record.branch.startswith("hb/"):
+        return f"{path} is not a managed hb-* worktree of {primary} (branch {record.branch!r})"
+    listed = (runner or _default_runner)(["git", "worktree", "list", "--porcelain", "-z"], primary)
+    if listed.returncode != 0:
+        return f"cannot list the worktrees of {primary}: {listed.stderr.strip()}"
+    for entry in listed.stdout.split("\0\0"):
+        fields = dict(field.split(" ", 1) for field in entry.split("\0") if " " in field)
+        listed_path = fields.get("worktree")
+        if fields.get("branch") == f"refs/heads/{record.branch}" and listed_path is not None:
+            if os.path.realpath(listed_path) == canonical:
+                return None
+    return f"git in {primary} does not list {path} as the worktree of {record.branch!r}"
 
 
 class OrcaWorktreeManager:
