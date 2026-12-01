@@ -72,6 +72,7 @@ from agent_runtime.adapters.executor_cli.project_guidance import (
     ENTRY_FILE,
     GuidanceDoc,
     GuidancePin,
+    InvalidBaseRef,
     ProjectGuidance,
     Selected,
     Selection,
@@ -117,6 +118,7 @@ from agent_runtime.core.models import (
 )
 from agent_runtime.core.ports import RunCapabilities, RunContext
 from agent_runtime.engine.attempts import attempt_goal
+from agent_runtime.engine.base_ref import BASE_REF_KEY, base_ref_problem
 
 _log = logging.getLogger(__name__)
 SDE_ROLE = "sde"
@@ -744,6 +746,8 @@ class SDEExecutor:
                 return Silent(executor_session_id=native)
             try:
                 named = attempt_goal(targets)
+                if problem := base_ref_problem(last_text(targets, BASE_REF_KEY) or ""):
+                    raise ValueError(problem)
             except ValueError as exc:
                 return Emit(messages=(f"[{self._profile.name}] refused: {exc}",), session_id=session_id,
                             executor_session_id=native, status="refused", chat_reply="开发任务未受理。请在 hb 查看任务要求后重试。")
@@ -1052,7 +1056,7 @@ class SDEExecutor:
                     else:
                         since = await asyncio.to_thread(self._since_review, state, workdir, snapshot)
             except (ReviewAborted, ValueError) as exc:
-                return self._pending(session_id, native, state, f"the review could not complete: {exc}")
+                return self._review_failed(session_id, native, state, exc)
             decision = reviewer.check_launch(caps, workdir)
             if decision.action != "allow":
                 return self._pending(session_id, native, state, f"review launch {decision.action}: {decision.reason}")
@@ -1107,7 +1111,7 @@ class SDEExecutor:
                 prompt = None
                 continue
             except (ReviewAborted, ClaudeCodeError, ValueError) as exc:
-                return self._pending(session_id, native, state, f"the review could not complete: {exc}")
+                return self._review_failed(session_id, native, state, exc)
             if scope is not None:
                 # Whoever reviewed, the program decides what may block in a re-review.
                 review = await asyncio.to_thread(scope.narrow, review)
@@ -1228,6 +1232,16 @@ class SDEExecutor:
             lines.append("Unprocessed follow-ups:\n" + "\n\n".join(state.followups))
         return Emit(messages=("\n".join(lines),), session_id=session_id, executor_session_id=native,
                     chat_reply="已核查，这次没有代码改动。")
+
+    def _review_failed(self, session_id: str, native: str | None, state: _State, exc: BaseException) -> RunOutcome:
+        # An unusable base_ref fails every retry the same way: approving would only repeat it, declining would deliver
+        # the change unreviewed. Reviewers wrap the error with `raise ... from`, so the cause chain is searched.
+        cause: BaseException | None = exc
+        while cause is not None and not isinstance(cause, InvalidBaseRef):
+            cause = cause.__cause__
+        if cause is not None:
+            return self._fail(session_id, native, f"the review could not start: {cause}")
+        return self._pending(session_id, native, state, f"the review could not complete: {exc}")
 
     def _pending(self, session_id: str, native: str | None, state: _State, reason: str) -> Suspend:
         state.stage, state.reason = "review_pending", reason

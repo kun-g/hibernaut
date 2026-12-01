@@ -145,7 +145,7 @@ class TestCoderReviewerExecutor(ReviewerCase):
         self.assertIn("task requirements", outcome.messages[0])
         outcome = await self.executor().execute([event(self.payload(base_ref="missing"))], None, self.caps)
         assert isinstance(outcome, Emit)
-        self.assertIn("cannot find a merge base with missing", outcome.messages[0])
+        self.assertIn("base_ref 无效：missing（在 ", outcome.messages[0])
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-qm", "notes")
         outcome = await self.executor().execute([event(self.payload(base_ref="feature"))], None, self.caps)
