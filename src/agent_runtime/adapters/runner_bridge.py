@@ -25,6 +25,7 @@ from runner.protocol import (
     InterruptRequest,
     RunRequest,
     RunResult,
+    PINNED_RUNNER_KEY,
     RunnerPort,
     SESSION_RUNNER_KEY,
     ToolAuthorizer,
@@ -323,7 +324,10 @@ class RunnerExecutorBridge:
                 # slots_full, workspace_busy: nothing ran, and the same request may run once the cause is gone.
                 if result.status != "refused" or result.error_kind != "rate_limit":
                     return result
-                pinned = pinned or (result.error_summary or "").startswith("workspace_busy")
+                if not pinned and (result.error_summary or "").startswith("workspace_busy") and result.runner_id:
+                    # Only that node may take it from now on: another node or this host would race the busy workspace.
+                    pinned = True
+                    req = replace(req, metadata={**req.metadata, PINNED_RUNNER_KEY: result.runner_id})
                 if remaining <= 0:
                     if self._fallback is None or pinned:
                         return result

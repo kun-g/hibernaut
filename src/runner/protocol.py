@@ -712,6 +712,9 @@ _NON_EXECUTION_FIELDS: Final = frozenset({"run_id", "credential_lease", "metadat
 # RunRequest.metadata key naming the node an executor_session_id came from: another node cannot resume it, so unlike
 # the rest of metadata it changes what runs.
 SESSION_RUNNER_KEY: Final = "session_runner_id"
+# RunRequest.metadata key: the only node this run may go to (its workspace is busy there). Where, not what: it stays out
+# of run_identity, so a retry that pins its run_id is still the same request.
+PINNED_RUNNER_KEY: Final = "pinned_runner_id"
 
 
 def run_identity(req: RunRequest, caller_id: str) -> RunIdentity:

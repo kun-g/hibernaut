@@ -58,6 +58,7 @@ def test_the_fallback_names_this_host(tmp_path: Path) -> None:
         ({"fallback_model": "a b"}, "model name"),
         ({"fallback_command": None, "fallback_model": "sonnet"}, "needs runner.fallback_command"),
         ({"runner_id": " local "}, 'other than "local"'),
+        ({"runner_id": "hb@sg"}, 'cannot contain "@"'),
         ({"runner_id": "mm5", "nodes": {"mm5": {"token_file": "a"}}}, "cannot be a node's runner_id"),
     ],
 )

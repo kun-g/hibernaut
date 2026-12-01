@@ -1165,6 +1165,8 @@ def parse_runner_link(
                 'runner.fallback_command needs a runner_id other than "local": it names this host in the ledger, '
                 'where "local" means no node answered'
             )
+        if "@" in text("runner_id", defaults.runner_id):
+            raise ValueError('runner.runner_id cannot contain "@": it ends the session ids made on this host')
         if any(n.runner_id == text("runner_id", defaults.runner_id) for n in nodes):
             raise ValueError("runner.runner_id names this host's fallback; it cannot be a node's runner_id too")
         if fallback_model and not _FALLBACK_MODEL_RE.fullmatch(fallback_model):
