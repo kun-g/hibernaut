@@ -125,7 +125,7 @@ def test_neither_an_agent_nor_a_driver_may_take_the_executor_name(table: str, en
 
 def test_the_relay_port_must_not_be_the_one_of_the_general_runner() -> None:
     raw = _raw(port=8790)
-    raw["executors"]["claude"] = {"command": "claude"}
+    raw["executors"]["claude"] = {"command": "claude", "max_concurrency": 1}
     raw["runner"] = {"enabled": True, "mode": "relay", "executors": ["claude"], "listen_port": 8790}
     with pytest.raises(ValueError, match=re.escape("runner_pilot.port is runner.listen_port")):
         parse_config(raw)

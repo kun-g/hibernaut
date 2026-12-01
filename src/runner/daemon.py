@@ -141,9 +141,14 @@ class RunnerDaemon:
     def worktrees(self) -> WorktreeManager:
         return self._worktrees
 
-    def reconfigure(self, *, projects: Mapping[str, ProjectCheckout], drivers: Mapping[str, CLIDriver]) -> None:
-        # For the next runs only: a run in flight holds the checkout and driver it started with.
-        self._config = replace(self._config, projects=dict(projects))
+    def reconfigure(
+        self, *, projects: Mapping[str, ProjectCheckout], drivers: Mapping[str, CLIDriver], max_concurrent: int | None = None,
+    ) -> None:
+        # For the next runs only: a run in flight holds the checkout and driver it started with, and its slot.
+        if max_concurrent is not None and max_concurrent < 1:
+            raise ValueError("max_concurrent must be >= 1")
+        self._config = replace(self._config, projects=dict(projects),
+                               max_concurrent=self._config.max_concurrent if max_concurrent is None else max_concurrent)
         self._drivers = dict(drivers)
 
     def close(self) -> None:

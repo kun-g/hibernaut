@@ -20,7 +20,7 @@ Inbox 是串行队列：同一个 `inbox_id` 一次只跑一件，不同 `inbox_
 - **复用 `proj:<p>:<role>`（默认）**：几件活改同一批文件、后一件要用前一件的结果，或不急。一条队列，先到先做，不产生合并冲突。
 - **另开 `proj:<p>:<role>:<slug>`**：几件活互不依赖、改动基本不重叠，而且并发确实能省时间。每个 Inbox 有自己的会话与 `hb-*` worktree。
 - **同一件活的后续**（返工、追问、评审意见）回到原来的 Inbox 和会话，不另开桶。
-- 分桶不是加快的办法：总并发仍受 `[runtime]`、`[projects.*]`、`[agents.*]`、`[executors.*]` 的 `max_concurrency` 限制。
+- 分桶不是加快的办法：总并发仍受本机槽位 `[runner.local] max_concurrent`（派给 Relay 节点的 Run 不占）与 `[projects.*]`、`[agents.*]`、`[executors.*]` 的 `max_concurrency` 限制。
 
 ## 依赖
 

@@ -77,7 +77,7 @@ class TestConfig(unittest.TestCase):
 
     def test_a_limit_above_the_global_one_loads_with_a_warning(self):
         with self.assertLogs("agent_runtime.app.config", level="WARNING") as logs:
-            cfg = self.parse(runtime={"max_concurrency": 2},
+            cfg = self.parse(runner={"local": {"max_concurrent": 2}},
                              executors={"cli": {"command": "x", "max_concurrency": 3},
                                         "sde": {"role": "sde", "review": False, "max_concurrency": 2}},
                              projects={"p": project(max_concurrency=5)})
@@ -86,7 +86,7 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(len(messages), 2, messages)
         self.assertIn("executors.cli.max_concurrency = 3", messages[0])
         self.assertIn("projects.p.max_concurrency = 5", messages[1])
-        self.assertTrue(all("runtime.max_concurrency = 2" in m for m in messages))
+        self.assertTrue(all("runner.local.max_concurrent = 2" in m for m in messages))
 
 
 class TestLimiter(unittest.TestCase):
@@ -309,7 +309,7 @@ class PoolCase(unittest.IsolatedAsyncioTestCase):
     async def waiting_for_quota(self, daemon, *inboxes):
         # Keys are retained after the pool considered an inbox and could not admit it.
         expected = set(inboxes)
-        await self.until(lambda: expected <= daemon.pool._queued_keys.keys())
+        await self.until(lambda: all(daemon.pool.limiter.refused(i) is not None for i in expected))
 
     async def idle(self, daemon):
         await daemon.pool.wait_until_idle(timeout_seconds=5)
@@ -609,7 +609,7 @@ class TestReplay(PoolCase):
         await self.until(lambda: self.probe.active_texts() == ["block-claude", "block-sde"])
         self.post(daemon, "proj:a:x", "second", executor="claude")
         await self.waiting_for_quota(daemon, "proj:a:x")
-        self.assertEqual(daemon.pool._queued_keys["proj:a:x"].executor, "claude")
+        self.assertEqual(daemon.pool.limiter.refused("proj:a:x").executor, "claude")
         return first
 
     async def test_a_replay_re_keys_an_inbox_that_is_already_queued(self):
@@ -629,7 +629,7 @@ class TestReplay(PoolCase):
                     await self.until(lambda: "block-claude" in self.probe.finished)
                     await self.until(lambda: "proj:a:c" not in daemon.pool._active)
                     await self.waiting_for_quota(daemon, "proj:a:x")
-                    self.assertEqual(daemon.pool._queued_keys["proj:a:x"].executor, "sde")
+                    self.assertEqual(daemon.pool.limiter.refused("proj:a:x").executor, "sde")
                     self.assertEqual(self.probe.active_texts(), ["block-sde"])
                     self.assertEqual(daemon.pool.limiter.active, 1)
                     self.probe.release("block-sde")
@@ -731,7 +731,8 @@ class TestFailuresReturnQuota(PoolCase):
             await self.until(lambda: self.probe.active_texts() == ["block-a"])
             with self.assertLogs("agent_runtime.app.projects", level="WARNING") as logs:
                 self.post(daemon, "proj:orphan", "orphan")
-                await self.until(lambda: not daemon.pool._queued)
+                # Its worker starts after the claim; wait until it has also ended.
+                await self.until(lambda: not daemon.pool._queued and "proj:orphan" not in daemon.pool._active)
             self.assertEqual(len(logs.records), 1, logs.output)
             self.assertEqual(daemon.pool._limiter.active, 1)
             # One that names its own workdir runs, so it does count.
@@ -1416,9 +1417,9 @@ class TestAgents(PoolCase):
 
 
 class TestAgentLimitConfig(unittest.TestCase):
-    def config(self, limit, **runtime):
+    def config(self, limit, **local):
         return parse_config({
-            "runtime": runtime,
+            "runner": {"local": local},
             "executors": {"cli": {"command": "x", "max_concurrency": limit},
                           "claude-code": {"harness": "claude-code", "max_concurrency": limit}},
             "agents": {"a": {"executor": "cli"}, "b": {"executor": "cli"},
@@ -1454,13 +1455,13 @@ class TestAgentLimitConfig(unittest.TestCase):
 
     def test_an_agent_limit_above_the_global_one_loads_with_a_warning(self):
         with self.assertLogs("agent_runtime.app.config", level="WARNING") as logs:
-            parse_config({"runtime": {"max_concurrency": 2}, "executors": {"cli": {"command": "x"}},
+            parse_config({"runner": {"local": {"max_concurrent": 2}}, "executors": {"cli": {"command": "x"}},
                           "agents": {"ops": {"executor": "cli", "max_concurrency": 3}}})
         self.assertEqual([r.getMessage().split(" = ")[0] for r in logs.records], ["agents.ops.max_concurrency"])
 
     def test_a_limit_above_the_global_one_warns_once_for_each_executor(self):
         with self.assertLogs("agent_runtime.app.config", level="WARNING") as logs:
-            self.config(3, max_concurrency=2)
+            self.config(3, max_concurrent=2)
         messages = [r.getMessage().split(" = ")[0] for r in logs.records]
         self.assertEqual(sorted(messages), ["executors.claude-code.max_concurrency", "executors.cli.max_concurrency"])
 

@@ -159,7 +159,7 @@ def test_mcp_stdio_companion_does_not_open_a_second_runner(tmp_path: Path, monke
     path = tmp_path / "hibernaut.toml"
     path.write_text(
         f'[runtime]\ndb_path = "{tmp_path}/hb.db"\nmemory_root = "{tmp_path}/memory"\n'
-        f'[executors.claude]\ncommand = "claude"\nargs = ["-p", "{{prompt}}"]\n'
+        f'[executors.claude]\ncommand = "claude"\nargs = ["-p", "{{prompt}}"]\nmax_concurrency = 1\n'
         '[runner]\nenabled = true\nmode = "relay"\n',
         encoding="utf-8",
     )

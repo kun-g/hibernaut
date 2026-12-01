@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
 import itertools
 import logging
 import os
@@ -138,6 +139,8 @@ from agent_runtime.app.config import (
     SwitchboardLinkConfig,
     config_changes,
     load_config,
+    remote_agent_limits,
+    remote_executors,
 )
 from agent_runtime.app.projects import (
     AmbiguousProjectMatch,
@@ -202,10 +205,11 @@ class AsyncWorkerPool:
         limit_keys: Callable[[str], LimitKeys] | None = None,
         limiter: ConcurrencyLimiter | None = None,
     ) -> None:
+        # max_concurrency: the slots of this host ([runner.local] max_concurrent). Workers start per admitted inbox, so
+        # Runs on relay nodes are not held back by them.
         if max_concurrency < 1:
             raise ValueError("max_concurrency must be >= 1")
         self._worker_factory = worker_factory
-        self._max_concurrency = max_concurrency
         self._limiter = limiter if limiter is not None else ConcurrencyLimiter(max_concurrency, limits)
         self._limit_keys = limit_keys
         self._on_run_reports = on_run_reports
@@ -214,9 +218,11 @@ class AsyncWorkerPool:
         # Inboxes waiting to run, oldest first; one whose quota is full stays in place while later ones pass it.
         self._queue: deque[str] = deque()
         self._queued: set[str] = set()
-        # Limit keys a queued inbox was last refused with, dropped by its next wake, so a rescan that refuses it again
-        # costs no database reads.
-        self._queued_keys: dict[str, LimitKeys] = {}
+        # Each queued inbox's place in line and the keys it was last refused with are kept by the limiter.
+        self._tasks: dict[asyncio.Task[None], int] = {}
+        # Worker tasks that have not taken their first step: cancelled then, they never release their slot themselves.
+        self._unstarted: set[asyncio.Task[None]] = set()
+        self._failure: BaseException | None = None
         # Set on every change that can make a queued inbox runnable or end a worker loop.
         self._changed = asyncio.Event()
         self._active: dict[str, AgentWorker] = {}
@@ -257,7 +263,7 @@ class AsyncWorkerPool:
             active_worker.notify_new_event(inbox_id)
             self._requeue.add(inbox_id)
             return
-        self._queued_keys.pop(inbox_id, None)
+        self._limiter.enqueue(inbox_id)
         self._changed.set()
         if inbox_id in self._queued:
             return
@@ -274,20 +280,18 @@ class AsyncWorkerPool:
         # The first queued inbox with quota in every dimension. Never waits, so a full quota holds up only its own
         # inboxes and occupies no worker.
         for inbox_id in () if self._limiter.saturated() else tuple(self._queue):
-            cached = self._queued_keys.get(inbox_id)
-            if cached is not None and not self._limiter.available(
-                    inbox_id, project_key=cached.project, executor_key=cached.executor, agent_key=cached.agent):
+            if self._limiter.still_refused(inbox_id):
                 continue
-            # Cached keys only rule an inbox out; it is admitted on fresh ones. Another thread may have stored a
+            # Refused keys only rule an inbox out; it is admitted on fresh ones. Another thread may have stored a
             # change (an event replayed for another executor) whose wake has not reached the loop yet.
             keys = self._limit_keys(inbox_id) if self._limit_keys is not None else LimitKeys()
-            self._queued_keys[inbox_id] = keys
             if self._limiter.try_acquire(inbox_id, project_key=keys.project, executor_key=keys.executor,
-                                         agent_key=keys.agent):
+                                         agent_key=keys.agent, remote=keys.remote):
                 self._queue.remove(inbox_id)
                 self._queued.discard(inbox_id)
-                del self._queued_keys[inbox_id]
                 return inbox_id
+        # Every queued inbox now has its keys: a free local slot nobody here can take goes to a fallen-back Run.
+        self._limiter.settle()
         return None
 
     def retire(self, handoff: Callable[[str], None], *, interruptible: bool = True) -> None:
@@ -302,7 +306,6 @@ class AsyncWorkerPool:
         waiting = tuple(self._queue)
         self._queue.clear()
         self._queued.clear()
-        self._queued_keys.clear()
         for inbox_id in waiting:
             handoff(inbox_id)
         self._changed.set()
@@ -313,7 +316,10 @@ class AsyncWorkerPool:
         # Called on the event loop when the process stops: Runs in progress finish and write their results, nothing
         # new is claimed, and wakes are dropped; their events stay pending for the next process's startup scan.
         # Resumable Runs waiting on an Orca terminal are detached instead: the next process resumes them.
+        waiting = tuple(self._queue)
         self.retire(lambda _inbox_id: None, interruptible=False)
+        # Their place in line goes too, in one go: no later pool takes them over.
+        self._limiter.dequeue(*waiting)
         for worker in self._active.values():
             worker.detach()
 
@@ -324,68 +330,110 @@ class AsyncWorkerPool:
         except (ValueError, OSError) as exc:
             raise InboxRefused(inbox_id, exc) from exc
 
-    async def _worker_loop(self, worker_idx: int, stop_event: asyncio.Event) -> None:
-        worker_id = f"{self._pool_id}-worker-{worker_idx}"
-        while self._handoff is None and (not stop_event.is_set() or self._queue):
+    async def _dispatch(self, stop_event: asyncio.Event) -> None:
+        # One worker per admitted inbox; after a stop, what is already queued still runs.
+        while self._handoff is None and (not stop_event.is_set() or self._queue or self._tasks):
+            if self._failure is not None:
+                raise self._failure
             inbox_id = self._claim_ready()
             if inbox_id is None:
                 # No await between the scan and the wait, so no change is missed.
                 self._changed.clear()
                 await self._changed.wait()
                 continue
-
-            settled = False
+            used = set(self._tasks.values())
+            worker_idx = next(i for i in itertools.count() if i not in used)
+            # Registered as active before any await, so a wake arriving meanwhile reaches this worker.
+            worker: AgentWorker | InboxRefused | ExecutorFailed
             try:
-                # Inside the try: a factory that refuses the inbox (AmbiguousProjectMatch) leaves its events pending.
-                worker = self._make_worker(inbox_id, worker_id)
+                worker = self._make_worker(inbox_id, f"{self._pool_id}-worker-{worker_idx}")
+            except (InboxRefused, ExecutorFailed) as exc:
+                # Reported by the worker task like a failure of the Run itself.
+                worker = exc
+            except BaseException:
+                self._finish(inbox_id, settled=False)
+                raise
+            if isinstance(worker, AgentWorker):
                 self._active[inbox_id] = worker
-                batch_reports = await worker.process_inbox(inbox_id)
-                settled = True
-                self.reports.extend(batch_reports)
-                if batch_reports and self._on_run_reports is not None:
-                    try:
-                        await asyncio.to_thread(self._on_run_reports, batch_reports)
-                    except Exception:  # noqa: BLE001
-                        logging.getLogger(__name__).exception(
-                            "Post-run callback failed for inbox %s",
-                            inbox_id,
-                        )
-            except InboxRefused as exc:
-                logging.getLogger(__name__).warning("%s; its events stay pending", exc)
-            except ExecutorFailed as exc:
-                settled = exc.batch_settled
-                logging.getLogger(__name__).exception(
-                    "Executor failed for inbox %s; batch remains pending",
-                    inbox_id,
-                )
-                if self._on_inbox_failed is not None:
-                    try:
-                        await asyncio.to_thread(self._on_inbox_failed, inbox_id)
-                    except Exception:  # noqa: BLE001
-                        logging.getLogger(__name__).exception(
-                            "Failure callback failed for inbox %s",
-                            inbox_id,
-                        )
-            finally:
-                self._active.pop(inbox_id, None)
-                self._limiter.release(inbox_id)
-                self._changed.set()
-                # A batch that failed but stays pending (no such executor, ambiguous project) waits for the next wake:
-                # requeueing it here would retry it in a loop.
-                deferred = settled and inbox_id in self._deferred
-                self._deferred.discard(inbox_id)
-                if self._handoff is not None:
-                    # The lease is released now; the current pool picks up whatever arrived meanwhile.
-                    self._handoff(inbox_id)
-                    if not self._active:
-                        self._idle_event.set()
-                elif deferred or inbox_id in self._requeue:
-                    self._requeue.discard(inbox_id)
-                    self._wake_on_loop(inbox_id)
-                elif not self._queued and not self._active:
-                    self._idle_event.set()
-            # A dispatch may finish without ever suspending (lease held elsewhere); let wakes and other workers in.
+            task = asyncio.create_task(self._run_inbox(inbox_id, worker))
+            self._unstarted.add(task)
+            self._tasks[task] = worker_idx
+            task.add_done_callback(functools.partial(self._worker_done, inbox_id))
+            # Let the worker start before the next admission, so a failure there finds no Run that never began.
             await asyncio.sleep(0)
+        # Retired or stopped: Runs in progress finish with this generation's executors.
+        while self._tasks:
+            if self._failure is not None:
+                raise self._failure
+            await asyncio.wait(tuple(self._tasks), return_when=asyncio.FIRST_COMPLETED)
+        if self._failure is not None:
+            raise self._failure
+
+    def _worker_done(self, inbox_id: str, task: asyncio.Task[None]) -> None:
+        self._tasks.pop(task, None)
+        if task in self._unstarted:
+            # Cancelled before its first step: its finally never ran.
+            self._unstarted.discard(task)
+            self._finish(inbox_id, settled=False)
+        if not task.cancelled() and task.exception() is not None and self._failure is None:
+            self._failure = task.exception()
+        self._changed.set()
+
+    async def _run_inbox(self, inbox_id: str, worker: AgentWorker | InboxRefused | ExecutorFailed) -> None:
+        if (current := asyncio.current_task()) is not None:
+            self._unstarted.discard(current)
+        settled = False
+        try:
+            if not isinstance(worker, AgentWorker):
+                raise worker
+            batch_reports = await worker.process_inbox(inbox_id)
+            settled = True
+            self.reports.extend(batch_reports)
+            if batch_reports and self._on_run_reports is not None:
+                try:
+                    await asyncio.to_thread(self._on_run_reports, batch_reports)
+                except Exception:  # noqa: BLE001
+                    logging.getLogger(__name__).exception(
+                        "Post-run callback failed for inbox %s",
+                        inbox_id,
+                    )
+        except InboxRefused as exc:
+            logging.getLogger(__name__).warning("%s; its events stay pending", exc)
+        except ExecutorFailed as exc:
+            settled = exc.batch_settled
+            logging.getLogger(__name__).exception(
+                "Executor failed for inbox %s; batch remains pending",
+                inbox_id,
+            )
+            if self._on_inbox_failed is not None:
+                try:
+                    await asyncio.to_thread(self._on_inbox_failed, inbox_id)
+                except Exception:  # noqa: BLE001
+                    logging.getLogger(__name__).exception(
+                        "Failure callback failed for inbox %s",
+                        inbox_id,
+                    )
+        finally:
+            self._finish(inbox_id, settled=settled)
+
+    def _finish(self, inbox_id: str, *, settled: bool) -> None:
+        self._active.pop(inbox_id, None)
+        self._limiter.release(inbox_id)
+        self._changed.set()
+        # A batch that failed but stays pending (no such executor, ambiguous project) waits for the next wake:
+        # requeueing it here would retry it in a loop.
+        deferred = settled and inbox_id in self._deferred
+        self._deferred.discard(inbox_id)
+        if self._handoff is not None:
+            # The lease is released now; the current pool picks up whatever arrived meanwhile.
+            self._handoff(inbox_id)
+            if not self._active:
+                self._idle_event.set()
+        elif deferred or inbox_id in self._requeue:
+            self._requeue.discard(inbox_id)
+            self._wake_on_loop(inbox_id)
+        elif not self._queued and not self._active:
+            self._idle_event.set()
 
     async def _notice_stop(self, stop_event: asyncio.Event) -> None:
         await stop_event.wait()
@@ -398,19 +446,20 @@ class AsyncWorkerPool:
             # are re-matched once against this generation's rules; nothing re-polls them afterwards.
             for inbox_id in self._pending_inboxes():
                 self._wake_on_loop(inbox_id)
-        tasks = [
-            asyncio.create_task(self._worker_loop(idx, stop_event))
-            for idx in range(self._max_concurrency)
-        ]
         stop_watch = asyncio.create_task(self._notice_stop(stop_event))
         unsubscribe = self._limiter.subscribe(self._changed.set)
         try:
-            await asyncio.gather(*tasks)
+            await self._dispatch(stop_event)
         finally:
             unsubscribe()
-            for task in (*tasks, stop_watch):
-                if not task.done():
-                    task.cancel()
+            stop_watch.cancel()
+            # Cancelled (a forced stop) or failed: the Runs still going are cancelled and their cleanup, which returns
+            # their events to pending, finishes before this returns.
+            leftovers = [task for task in self._tasks if not task.done()]
+            for task in leftovers:
+                task.cancel()
+            if leftovers:
+                await asyncio.wait(leftovers)
 
     async def wait_until_idle(self, timeout_seconds: float = 5.0) -> None:
         await asyncio.wait_for(self._idle_event.wait(), timeout=timeout_seconds)
@@ -723,14 +772,16 @@ def _report_failed_events(inbox: SQLiteInboxAdapter, writer: DriveResultWriter, 
 
 
 def concurrency_limits(config: HibernautConfig) -> ConcurrencyLimits:
-    executors = {**config.executors, **config.roles}
+    templates = {**config.executors, **config.roles}
+    executors = {
+        **config.driver_limits,
+        **{n: e.max_concurrency for n, e in templates.items() if e.max_concurrency is not None},
+    }
     return ConcurrencyLimits(
         projects={n: p.max_concurrency for n, p in config.projects.items() if p.max_concurrency is not None},
-        executors={
-            **config.driver_limits,
-            **{n: e.max_concurrency for n, e in executors.items() if e.max_concurrency is not None},
-        },
+        executors=executors,
         agents={n: a.max_concurrency for n, a in config.agents.items() if a.max_concurrency is not None},
+        remote_executors=frozenset(remote_executors(config.runner)),
     )
 
 
@@ -742,7 +793,8 @@ def executor_quota_hold(
     keys: LimitKeyResolver,
     route: LimitRoute,
 ) -> Callable[[Event], str | None] | None:
-    if not limits.executors and not limits.agents:
+    # A slot taken for relay nodes never runs local work, so remote executors need the check without any limit.
+    if not limits.executors and not limits.agents and not limits.remote_executors:
         return route.hold
     return ExecutorQuotaHold(inbox_id, limiter=pool.limiter, on_defer=pool.defer, inner=route.hold,
                              keys_of=lambda event: keys.event_keys(event, route))
@@ -1175,6 +1227,9 @@ def build_daemon_from_config(
             ) from exc
 
     limits = concurrency_limits(config)
+    # Made here, not in the pool: Runs falling back from relay nodes take this host's slots from it too.
+    if limiter is None:
+        limiter = ConcurrencyLimiter(config.runtime.max_concurrency, limits)
 
     def _project_name(inbox_id: str) -> str | None:
         project = router.resolve(inbox_id)
@@ -1515,7 +1570,8 @@ def build_daemon_from_config(
             }
             if daemon.runner is not None:
                 for exec_name in config.runner.executors:
-                    executors_by_project[proj.name][exec_name] = daemon.runner.bridge(exec_name, proj)
+                    executors_by_project[proj.name][exec_name] = daemon.runner.bridge(
+                        exec_name, proj, host_slots=limiter)
             executors_by_project[proj.name].update(_role_executors(
                 wt_mgr,
                 None if proj.terminal_backend == "orca" else f"project '{proj.name}' has terminal_backend = \"none\"",
@@ -1634,8 +1690,9 @@ def build_daemon_from_config(
                 if bound is None:
                     return LimitRoute(hold=unmatched_hold)
                 return LimitRoute(binding=bound.binding, hold=workdir_holds[bound.rule.pattern])
+            # Only project registries bridge the [runner] executors, so only there do they run on relay nodes.
             return LimitRoute(project=project.name, default_executor=project.default_agent,
-                              binding=project.route(inbox_id).binding)
+                              binding=project.route(inbox_id).binding, remote=limits.remote_executors)
 
         origin = event_origin_for(entrances)
         limit_keys = LimitKeyResolver(
@@ -2029,6 +2086,10 @@ async def serve_configured(
                     continue
                 if replace(candidate.runner, executors=()) != replace(config.runner, executors=()):
                     refuse("[runner] changes require a restart.")
+                    continue
+                if remote_agent_limits(candidate) != remote_agent_limits(config):
+                    # Runs in flight were admitted and counted under the old limit.
+                    refuse("max_concurrency changes of agents sent to relay nodes require a restart.")
                     continue
                 if candidate.memory_hub != config.memory_hub:
                     refuse("[memory_hub] changes require a restart.")

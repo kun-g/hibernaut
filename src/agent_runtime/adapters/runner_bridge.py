@@ -3,9 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from collections.abc import Coroutine, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 from agent_runtime.core.models import (
     Emit,
@@ -126,6 +126,11 @@ class _ToolPolicy:
         return ToolDecision(action=decision.action, reason=decision.reason)
 
 
+class HostSlots(Protocol):
+    # The slots of this host as a Runner, shared with local work: a release callable, or None once stop is set first.
+    async def host_slot(self, stop: asyncio.Event) -> Callable[[], None] | None: ...
+
+
 class RunnerExecutorBridge:
     def __init__(
         self,
@@ -142,8 +147,11 @@ class RunnerExecutorBridge:
         fallback: RunnerPort | None = None,
         fallback_runner_id: str | None = None,
         session_owners: bool = False,
+        host_slots: HostSlots | None = None,
     ) -> None:
         self._runner = runner
+        # A Run falling back takes one of this host's slots first, in turn with local work waiting for one.
+        self._host_slots = host_slots
         # Takes a Run no node took within node_wait_seconds (none online, or no free slot). Only for read-only Runs:
         # a writable one would leave its work where the next Run of the same work_key cannot find it.
         self._fallback = fallback
@@ -353,16 +361,23 @@ class RunnerExecutorBridge:
             req = replace(req, executor_session_id=None)
         print(f"[hibernaut] [runner] run {req.run_id} ({req.executor_id}) runs on this host: {why}",
               file=sys.stderr, flush=True)
-        while True:
-            if authorizer is None:
-                result = await self._fallback.run(req)
-            else:
-                result = await self._fallback.run(req, authorizer=authorizer)
-            # This host's slots are taken by other fallen-back Runs: wait for one, as long as no new event arrives.
-            if result.status != "refused" or result.error_kind != "rate_limit":
-                return result
-            if await _set_within(stop, _NODE_POLL_SECONDS):
-                raise RunCancelled("interrupted while waiting for a slot on this host")
+        release = await self._host_slots.host_slot(stop) if self._host_slots is not None else None
+        if self._host_slots is not None and release is None:
+            raise RunCancelled("interrupted while waiting for a slot on this host")
+        try:
+            while True:
+                if authorizer is None:
+                    result = await self._fallback.run(req)
+                else:
+                    result = await self._fallback.run(req, authorizer=authorizer)
+                # The fallback runner's own slots are taken: wait for one, as long as no new event arrives.
+                if result.status != "refused" or result.error_kind != "rate_limit":
+                    return result
+                if await _set_within(stop, _NODE_POLL_SECONDS):
+                    raise RunCancelled("interrupted while waiting for a slot on this host")
+        finally:
+            if release is not None:
+                release()
 
     async def _try_interrupt(self, run_id: str, reason: InterruptReason) -> bool:
         # The Run is on one of them, and only that one knows its run_id.

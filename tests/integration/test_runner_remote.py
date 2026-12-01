@@ -257,7 +257,7 @@ def test_readonly_only_makes_every_run_readonly(tmp_path: Path) -> None:
 def test_only_the_named_executor_leaves_this_machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HIBERNAUT_RUNNER_TOKEN", "t" * 32)
     raw = raw_config(tmp_path, relay(executors=[AGENT]))
-    raw["executors"][AGENT] = {"command": "/usr/bin/false"}
+    raw["executors"][AGENT] = {"command": "/usr/bin/false", "max_concurrency": 1}
     (tmp_path / "ops").mkdir()
     raw["runtime"]["inbox_bindings"] = [
         {"pattern": "ops:.*", "workdir": str(tmp_path / "ops"), "checkout_access": "readonly", "default_agent": "claude"}

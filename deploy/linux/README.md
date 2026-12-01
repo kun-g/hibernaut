@@ -159,7 +159,7 @@ Linux 上没有钥匙串，令牌文件放在 `hibernaut` 用户下，影子任�
 `make_config.py` 从 Mac 上的 `hibernaut.toml` 生成 Linux 版，注释和其余设置原样保留。改动如下：
 - 家目录换成 `--home`。
 - Homebrew 的 uv 换成 `~/.local/bin/uv`，其他 Homebrew 命令换成 `/usr/bin/` 下的。
-- `max_concurrency` 改成 `--max-concurrency`（默认 2，按 16 GB 内存定，以后改这一行即可）。
+- 本机槽位（`[runner.local] max_concurrent`，旧写法 `[runtime] max_concurrency`）改成 `--max-concurrency`（默认 2，按 16 GB 内存定，以后改这一行即可）。已部署的配置从旧写法换到新写法用 `deploy/linux/migrate_local_slots.py check|apply|rollback`：`apply` 留一份 `hibernaut.toml.bak-local-slots`（已被 `.gitignore` 的 `hibernaut.toml.bak-*` 覆盖，不挡自动更新）、原子替换，数字不变，运行中的 hb 自行热加载，不用重启；回退代码到没有 `[runner.local]` 的版本之前先 `rollback`。
 - `[runner_pilot]` 关掉（试点 Runner 只支持 macOS）。
 - `[ops_tools]` 加上 Dokploy 凭据代理的地址和客户端令牌文件（见上节）；Mac 配置里没有 `[ops_tools]` 就不加。
 

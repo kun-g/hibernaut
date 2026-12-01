@@ -4,7 +4,8 @@
     python3 deploy/linux/make_config.py MAC.toml LINUX.toml [--home /home/hibernaut] [--max-concurrency 2] [--live]
 
 What changes: the macOS home directory becomes --home; Homebrew's uv becomes the one `uv` installs in ~/.local/bin and
-other Homebrew tools their /usr/bin copies; [runtime] max_concurrency becomes --max-concurrency; [runner_pilot] is
+other Homebrew tools their /usr/bin copies; this host's slots ([runner.local] max_concurrent, or [runtime]
+max_concurrency, its old name) become --max-concurrency; [runner_pilot] is
 switched off (the pilot runner is macOS only); [ops_tools] reaches Dokploy through the credential proxy
 (deploy/dokploy-proxy) instead of the keychain. It stops, writing nothing, when a macOS path is left over.
 
@@ -68,8 +69,8 @@ def convert(text: str, *, mac_home: str, home: str, max_concurrency: int, live: 
         line = line.replace(f"{HOMEBREW}uv", f"{home}/.local/bin/uv").replace(HOMEBREW, "/usr/bin/")
         line = line.replace(mac_home + "/", home + "/").replace(f'"{mac_home}"', f'"{home}"')
         key = _KEY.match(line)
-        if key and section == "runtime" and key.group(2) == "max_concurrency":
-            line = f"{key.group(1)}max_concurrency{key.group(3)}{max_concurrency}{key.group(5) or ''}\n"
+        if key and (section, key.group(2)) in (("runtime", "max_concurrency"), ("runner.local", "max_concurrent")):
+            line = f"{key.group(1)}{key.group(2)}{key.group(3)}{max_concurrency}{key.group(5) or ''}\n"
         if key and section == "runner_pilot" and key.group(2) == "enabled":
             line = f"{key.group(1)}enabled{key.group(3)}false  # Linux: the pilot runner is macOS only\n"
         if key and shadowed and key.group(2) == "enabled":
