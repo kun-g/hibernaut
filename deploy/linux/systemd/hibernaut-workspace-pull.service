@@ -4,4 +4,5 @@ Description=Fast-forward ~/workspace from origin/main
 [Service]
 Type=oneshot
 Environment=PATH=@BIN@:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HIBERNAUT_WORKSPACE_PULL_STATUS=%h/.local/state/hibernaut/workspace-pull.status
 ExecStart=@CHECKOUT@/deploy/linux/bin/workspace-pull

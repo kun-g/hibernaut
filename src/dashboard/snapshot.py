@@ -60,7 +60,7 @@ def _read_tb_token(env_file: Path) -> str:
     return ""
 
 
-def _open_ro_sqlite(path: Path) -> sqlite3.Connection | None:
+def open_ro_sqlite(path: Path) -> sqlite3.Connection | None:
     if not path.is_file():
         return None
     try:
@@ -81,7 +81,7 @@ def _parse_json(raw: str | None) -> Any:
         return None
 
 
-def _as_dict(value: Any) -> dict[str, Any]:
+def as_dict(value: Any) -> dict[str, Any]:
     return cast(dict[str, Any], value) if isinstance(value, dict) else {}
 
 
@@ -107,6 +107,10 @@ def _read_hb_version(hb_root: Path) -> str:
     except Exception:
         pass
     return ""
+
+
+def is_hb_daemon_command(cmd: str) -> bool:
+    return "agent_runtime.app.main" in cmd and "python" in cmd
 
 
 def _collect_processes() -> dict[str, Any]:
@@ -148,7 +152,7 @@ def _collect_processes() -> dict[str, Any]:
     workers: list[dict[str, Any]] = []
     for p in procs:
         cmd = str(p["command"])
-        if "agent_runtime.app.main" in cmd and "python" in cmd:
+        if is_hb_daemon_command(cmd):
             daemon = p
         elif "scripts/run_updating.py" in cmd and "hibernaut" in cmd:
             supervisor = p
@@ -219,7 +223,7 @@ def _collect_processes() -> dict[str, Any]:
     }
 
 
-def _http_get_json(url: str, timeout: float = 4.0) -> dict[str, Any]:
+def http_get_json(url: str, timeout: float = 4.0) -> dict[str, Any]:
     t0 = time.monotonic()
     req = urllib.request.Request(url, method="GET")
     try:
@@ -263,7 +267,7 @@ def _mcp_call(
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw_data = json.loads(resp.read().decode("utf-8"))
-            parsed_data = _as_dict(raw_data)
+            parsed_data = as_dict(raw_data)
             return {
                 "ok": isinstance(raw_data, dict) and "result" in parsed_data,
                 "latency_ms": round((time.monotonic() - t0) * 1000),
@@ -300,7 +304,7 @@ def _probe_remote(
 
     hub_base = cfg.hub_base_url
     tb_token = _read_tb_token(cfg.tb_env_path)
-    gdrive_cfg = _as_dict(hb_cfg.get("gdrive"))
+    gdrive_cfg = as_dict(hb_cfg.get("gdrive"))
     gdrive_url = str(gdrive_cfg.get("proxy_url", "")).rstrip("/")
 
     if not hub_base:
@@ -311,7 +315,7 @@ def _probe_remote(
             "body": None,
             "error": "hub_url not configured",
         }
-        gd_health = _http_get_json(f"{gdrive_url}/healthz", 2.0) if gdrive_url else None
+        gd_health = http_get_json(f"{gdrive_url}/healthz", 2.0) if gdrive_url else None
         data: dict[str, Any] = {
             "hub_base": "",
             "sb_health": unconfigured,
@@ -332,8 +336,8 @@ def _probe_remote(
     tb_mcp_url = f"{hub_base}/taskboard/mcp"
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
-        f_sb = pool.submit(_http_get_json, sb_health_url, 5.0)
-        f_tb = pool.submit(_http_get_json, tb_health_url, 5.0)
+        f_sb = pool.submit(http_get_json, sb_health_url, 5.0)
+        f_tb = pool.submit(http_get_json, tb_health_url, 5.0)
         f_tb_init = (
             pool.submit(
                 _mcp_call,
@@ -362,7 +366,7 @@ def _probe_remote(
             if tb_token
             else None
         )
-        f_gd = pool.submit(_http_get_json, f"{gdrive_url}/healthz", 2.0) if gdrive_url else None
+        f_gd = pool.submit(http_get_json, f"{gdrive_url}/healthz", 2.0) if gdrive_url else None
 
         sb_health = f_sb.result()
         tb_health = f_tb.result()
@@ -374,17 +378,17 @@ def _probe_remote(
 
     tasks: list[dict[str, Any]] = []
     tb_tasks_error = tb_tasks_resp.get("error")
-    tb_res = _as_dict(tb_tasks_resp.get("result"))
+    tb_res = as_dict(tb_tasks_resp.get("result"))
     if tb_tasks_resp.get("ok") and tb_res:
-        sc = _as_dict(tb_res.get("structuredContent"))
+        sc = as_dict(tb_res.get("structuredContent"))
         raw_tasks = sc.get("tasks")
         if isinstance(raw_tasks, list):
             tasks = [cast(dict[str, Any], t) for t in cast(list[Any], raw_tasks) if isinstance(t, dict)]
 
     tb_version: str | None = None
-    init_res = _as_dict(tb_init.get("result"))
+    init_res = as_dict(tb_init.get("result"))
     if tb_init.get("ok") and init_res:
-        srv_info = _as_dict(init_res.get("serverInfo"))
+        srv_info = as_dict(init_res.get("serverInfo"))
         if srv_info.get("version") is not None:
             tb_version = str(srv_info["version"])
 
@@ -418,12 +422,12 @@ def _read_run_state(run_dir_str: str) -> dict[str, Any]:
         else:
             return {}
     try:
-        return _as_dict(json.loads(state_file.read_text(encoding="utf-8")))
+        return as_dict(json.loads(state_file.read_text(encoding="utf-8")))
     except Exception:
         return {}
 
 
-def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+def table_exists(conn: sqlite3.Connection, table: str) -> bool:
     row = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
     ).fetchone()
@@ -450,19 +454,19 @@ def _read_hb_data(cfg: DashboardConfig, proc_info: dict[str, Any]) -> dict[str, 
         "ledger": {"db_ok": False, "runs": [], "audits": [], "stats": []},
     }
 
-    conn = _open_ro_sqlite(cfg.hb_db_path)
+    conn = open_ro_sqlite(cfg.hb_db_path)
     if conn is not None:
         try:
             result["db_ok"] = True
 
             def count_group(table: str, col: str) -> dict[str, int]:
-                if not _table_exists(conn, table):
+                if not table_exists(conn, table):
                     return {}
                 rows = conn.execute(f"SELECT {col}, COUNT(*) AS c FROM {table} GROUP BY {col}").fetchall()
                 return {str(r[col]): int(r["c"]) for r in rows}
 
             def count_all(table: str) -> int:
-                if not _table_exists(conn, table):
+                if not table_exists(conn, table):
                     return 0
                 row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
                 return int(row[0]) if row else 0
@@ -478,7 +482,7 @@ def _read_hb_data(cfg: DashboardConfig, proc_info: dict[str, Any]) -> dict[str, 
 
             sb_source_counts: dict[str, int] = {}
             all_source_counts: dict[str, int] = {}
-            if _table_exists(conn, "event_inbox"):
+            if table_exists(conn, "event_inbox"):
                 sb_source_counts = {
                     str(r["source"]): int(r["c"])
                     for r in conn.execute(
@@ -507,14 +511,14 @@ def _read_hb_data(cfg: DashboardConfig, proc_info: dict[str, Any]) -> dict[str, 
             }
 
             leases: dict[str, dict[str, Any]] = {}
-            if _table_exists(conn, "worker_leases"):
+            if table_exists(conn, "worker_leases"):
                 leases = {
                     str(r["inbox_id"]): {"worker_id": r["worker_id"], "expires_at": float(r["expires_at"])}
                     for r in conn.execute("SELECT inbox_id, worker_id, expires_at FROM worker_leases").fetchall()
                 }
 
             terminals: dict[str, dict[str, Any]] = {}
-            if _table_exists(conn, "terminal_bindings"):
+            if table_exists(conn, "terminal_bindings"):
                 cols = {
                     str(r["name"])
                     for r in conn.execute("PRAGMA table_info(terminal_bindings)").fetchall()
@@ -548,14 +552,14 @@ def _read_hb_data(cfg: DashboardConfig, proc_info: dict[str, Any]) -> dict[str, 
                             }
                         )
 
-            if _table_exists(conn, "peer_cursors"):
+            if table_exists(conn, "peer_cursors"):
                 pc_rows = conn.execute(
                     "SELECT receiver, log, offset, updated_at FROM peer_cursors ORDER BY updated_at DESC"
                 ).fetchall()
                 result["peer_cursors"] = [dict(r) for r in pc_rows]
 
             ws_by_dir: dict[str, dict[str, Any]] = {}
-            if _table_exists(conn, "workspaces"):
+            if table_exists(conn, "workspaces"):
                 ws_rows = conn.execute(
                     "SELECT work_key, inbox_id, repo_checkout, workdir, branch, status, created_at, updated_at "
                     "FROM workspaces ORDER BY updated_at DESC"
@@ -568,7 +572,7 @@ def _read_hb_data(cfg: DashboardConfig, proc_info: dict[str, Any]) -> dict[str, 
 
             open_run_sids: set[str] = set()
             now_ts = time.time()
-            if _table_exists(conn, "open_runs") and _table_exists(conn, "sessions"):
+            if table_exists(conn, "open_runs") and table_exists(conn, "sessions"):
                 open_rows = conn.execute(
                     "SELECT o.session_id, o.inbox_id, o.executor_id, o.run_dir, o.event_ids_json, o.started_at, o.code_version, "
                     "s.status AS session_status, s.work_key, s.correlation_key, s.pending_request_id "
@@ -580,7 +584,7 @@ def _read_hb_data(cfg: DashboardConfig, proc_info: dict[str, Any]) -> dict[str, 
                     open_run_sids.add(sid)
                     inbox_id = str(row["inbox_id"])
                     run_state = _read_run_state(str(row["run_dir"]))
-                    inner = _as_dict(run_state.get("state"))
+                    inner = as_dict(run_state.get("state"))
                     req_text = str(inner.get("requirements") or "")
                     title = _extract_heading(req_text) or str(
                         row["work_key"] or row["correlation_key"] or inbox_id
@@ -643,7 +647,7 @@ def _read_hb_data(cfg: DashboardConfig, proc_info: dict[str, Any]) -> dict[str, 
                         }
                     )
 
-            if _table_exists(conn, "sessions"):
+            if table_exists(conn, "sessions"):
                 susp_rows = conn.execute(
                     "SELECT session_id, inbox_id, pending_request_id, checkpoint, correlation_key, executor_id, work_key, updated_at "
                     "FROM sessions WHERE status = 'suspended' ORDER BY updated_at DESC LIMIT 20"
@@ -651,8 +655,8 @@ def _read_hb_data(cfg: DashboardConfig, proc_info: dict[str, Any]) -> dict[str, 
                 for r in susp_rows:
                     sid = str(r["session_id"])
                     cp = _parse_json(r["checkpoint"])
-                    cp_dict = _as_dict(cp)
-                    sde_cp = _as_dict(cp_dict.get("sde"))
+                    cp_dict = as_dict(cp)
+                    sde_cp = as_dict(cp_dict.get("sde"))
                     req_text = str(sde_cp.get("requirements") or "")
                     title = _extract_heading(req_text) or str(
                         r["work_key"] or r["correlation_key"] or r["inbox_id"]
@@ -687,7 +691,7 @@ def _read_hb_data(cfg: DashboardConfig, proc_info: dict[str, Any]) -> dict[str, 
                 str(r["session_id"]): r for r in result["active_runs"]
             }
 
-            if _table_exists(conn, "event_inbox"):
+            if table_exists(conn, "event_inbox"):
                 ev_rows = conn.execute(
                     "SELECT seq, event_id, inbox_id, source, external_id, occurred_at, payload_json, session_id, "
                     "correlation_key, status, attempts, last_error "
@@ -697,7 +701,7 @@ def _read_hb_data(cfg: DashboardConfig, proc_info: dict[str, Any]) -> dict[str, 
                 sessions_by_id: dict[str, dict[str, Any]] = {}
                 sessions_by_corr: dict[tuple[str, str], list[dict[str, Any]]] = {}
                 proc_ev_rows = [r for r in ev_rows if r["status"] == "processing"]
-                if proc_ev_rows and _table_exists(conn, "sessions"):
+                if proc_ev_rows and table_exists(conn, "sessions"):
                     sess_cols = {
                         str(r["name"])
                         for r in conn.execute("PRAGMA table_info(sessions)").fetchall()
@@ -761,7 +765,7 @@ def _read_hb_data(cfg: DashboardConfig, proc_info: dict[str, Any]) -> dict[str, 
                     }
 
                 for r in ev_rows:
-                    payload = _as_dict(_parse_json(r["payload_json"]))
+                    payload = as_dict(_parse_json(r["payload_json"]))
                     subject = ""
                     drive_file_name = ""
                     if payload:
@@ -817,13 +821,13 @@ def _read_hb_data(cfg: DashboardConfig, proc_info: dict[str, Any]) -> dict[str, 
                     if str(r["source"]).startswith("sb:"):
                         result["sb_events"].append(ev)
 
-            if _table_exists(conn, "deliveries"):
+            if table_exists(conn, "deliveries"):
                 deliv_rows = conn.execute(
                     "SELECT work_key, state, pr_url, version, merge_sha, record_json, created_at, updated_at "
                     "FROM deliveries ORDER BY updated_at DESC LIMIT 30"
                 ).fetchall()
                 for r in deliv_rows:
-                    rec = _as_dict(_parse_json(r["record_json"]))
+                    rec = as_dict(_parse_json(r["record_json"]))
                     result["deliveries"].append(
                         {
                             "work_key": r["work_key"],
@@ -840,13 +844,13 @@ def _read_hb_data(cfg: DashboardConfig, proc_info: dict[str, Any]) -> dict[str, 
                         }
                     )
 
-            if _table_exists(conn, "outbox"):
+            if table_exists(conn, "outbox"):
                 out_rows = conn.execute(
                     "SELECT seq, message_id, inbox_id, created_at, content, status, attempts, last_error, metadata_json, next_retry_at "
                     "FROM outbox ORDER BY seq DESC LIMIT 25"
                 ).fetchall()
                 for r in out_rows:
-                    meta = _as_dict(_parse_json(r["metadata_json"]))
+                    meta = as_dict(_parse_json(r["metadata_json"]))
                     result["outbox"].append(
                         {
                             "seq": r["seq"],
@@ -862,7 +866,7 @@ def _read_hb_data(cfg: DashboardConfig, proc_info: dict[str, Any]) -> dict[str, 
                         }
                     )
 
-            if _table_exists(conn, "peer_messages"):
+            if table_exists(conn, "peer_messages"):
                 pm_rows = conn.execute(
                     "SELECT msg_id, receiver, kind, from_addr, body, ts, consumed_at "
                     "FROM peer_messages ORDER BY ts DESC LIMIT 20"
@@ -872,7 +876,7 @@ def _read_hb_data(cfg: DashboardConfig, proc_info: dict[str, Any]) -> dict[str, 
                     body_parsed = _parse_json(body_raw)
                     if body_parsed is None and body_raw.startswith("'") and body_raw.endswith("'"):
                         body_parsed = _parse_json(body_raw[1:-1])
-                    body_dict = _as_dict(body_parsed)
+                    body_dict = as_dict(body_parsed)
                     task_id = ""
                     status = ""
                     summary = ""
@@ -897,7 +901,7 @@ def _read_hb_data(cfg: DashboardConfig, proc_info: dict[str, Any]) -> dict[str, 
                         }
                     )
 
-            if _table_exists(conn, "timers"):
+            if table_exists(conn, "timers"):
                 tm_rows = conn.execute(
                     "SELECT timer_id, inbox_id, kind, due_at, recurrence_seconds, session_id, status "
                     "FROM timers ORDER BY due_at DESC LIMIT 15"
@@ -927,11 +931,11 @@ def _read_hb_data(cfg: DashboardConfig, proc_info: dict[str, Any]) -> dict[str, 
                 }
             )
 
-    lconn = _open_ro_sqlite(cfg.ledger_db_path)
+    lconn = open_ro_sqlite(cfg.ledger_db_path)
     if lconn is not None:
         try:
             result["ledger"]["db_ok"] = True
-            if _table_exists(lconn, "runs"):
+            if table_exists(lconn, "runs"):
                 run_rows = lconn.execute(
                     "SELECT run_id, inbox_id, session_id, executor_id, runner_id, started_at, ended_at, duration_ms, "
                     "outcome_kind, emit_status, correlation_key, work_key, error_kind, error_summary, exit_code, usage_json "
@@ -954,7 +958,7 @@ def _read_hb_data(cfg: DashboardConfig, proc_info: dict[str, Any]) -> dict[str, 
                 ).fetchall()
                 result["ledger"]["stats"] = [dict(r) for r in stat_rows]
 
-            if _table_exists(lconn, "audit_events"):
+            if table_exists(lconn, "audit_events"):
                 audit_rows = lconn.execute(
                     "SELECT audit_id, occurred_at, service, stage, outcome, severity, correlation_key, scope, "
                     "run_id, task_id, actor, duration_ms, detail_json "
@@ -988,16 +992,16 @@ def build_snapshot(
         hb_data = _read_hb_data(cfg, proc_info)
         remote = f_remote.result()
 
-    rt = _as_dict(hb_cfg.get("runtime"))
-    ch = _as_dict(hb_cfg.get("channels"))
-    sb_link = _as_dict(hb_cfg.get("switchboard"))
-    projects_raw = _as_dict(hb_cfg.get("projects"))
+    rt = as_dict(hb_cfg.get("runtime"))
+    ch = as_dict(hb_cfg.get("channels"))
+    sb_link = as_dict(hb_cfg.get("switchboard"))
+    projects_raw = as_dict(hb_cfg.get("projects"))
     projects_summary: list[dict[str, Any]] = []
     for name, pcfg_raw in projects_raw.items():
-        pcfg = _as_dict(pcfg_raw)
+        pcfg = as_dict(pcfg_raw)
         if not pcfg:
             continue
-        deliv = _as_dict(pcfg.get("delivery"))
+        deliv = as_dict(pcfg.get("delivery"))
         projects_summary.append(
             {
                 "name": str(name),
@@ -1016,16 +1020,16 @@ def build_snapshot(
         st = str(t.get("status") or "unknown")
         tb_status_counts[st] = tb_status_counts.get(st, 0) + 1
 
-    sb_routing = _as_dict(sb_cfg.get("routing"))
-    sb_github = _as_dict(sb_cfg.get("github"))
-    sb_outbound = _as_dict(sb_cfg.get("outbound"))
-    sb_http = _as_dict(sb_cfg.get("http"))
-    sb_relay = _as_dict(sb_cfg.get("relay"))
-    tb_http = _as_dict(tb_cfg.get("http"))
-    tb_sb = _as_dict(tb_cfg.get("switchboard"))
-    tb_intake = _as_dict(tb_cfg.get("intake"))
-    gdrive_cfg = _as_dict(hb_cfg.get("gdrive"))
-    executors_raw = _as_dict(hb_cfg.get("executors"))
+    sb_routing = as_dict(sb_cfg.get("routing"))
+    sb_github = as_dict(sb_cfg.get("github"))
+    sb_outbound = as_dict(sb_cfg.get("outbound"))
+    sb_http = as_dict(sb_cfg.get("http"))
+    sb_relay = as_dict(sb_cfg.get("relay"))
+    tb_http = as_dict(tb_cfg.get("http"))
+    tb_sb = as_dict(tb_cfg.get("switchboard"))
+    tb_intake = as_dict(tb_cfg.get("intake"))
+    gdrive_cfg = as_dict(hb_cfg.get("gdrive"))
+    executors_raw = as_dict(hb_cfg.get("executors"))
 
     daemon_info = proc_info["daemon"]
     hub_base = str(remote["hub_base"])
@@ -1078,19 +1082,19 @@ def build_snapshot(
                 "require_label": sb_github.get("require_label", ""),
                 "unmatched_policy": sb_routing.get("unmatched_policy", ""),
                 "default_scope": sb_routing.get("default_scope", ""),
-                "github_repos": _as_dict(sb_routing.get("github_repos")),
-                "github_owners": _as_dict(sb_routing.get("github_owners")),
-                "feishu_chats": _as_dict(sb_routing.get("feishu_chats")),
+                "github_repos": as_dict(sb_routing.get("github_repos")),
+                "github_owners": as_dict(sb_routing.get("github_owners")),
+                "feishu_chats": as_dict(sb_routing.get("feishu_chats")),
                 "approval_channel": sb_outbound.get("approval_channel", ""),
                 "reply_to_origin": sb_outbound.get("reply_to_origin", []),
                 "relay": sb_relay,
             },
-            "observed_sources": _as_dict(hb_data["counts"]).get("sb_sources", {}),
+            "observed_sources": as_dict(hb_data["counts"]).get("sb_sources", {}),
             "observed_events": hb_data["sb_events"],
             "observed_audits": [
-                _as_dict(a)
+                as_dict(a)
                 for a in cast(list[Any], hb_data["ledger"]["audits"])
-                if _as_dict(a).get("service") == "switchboard"
+                if as_dict(a).get("service") == "switchboard"
             ],
         },
     }
