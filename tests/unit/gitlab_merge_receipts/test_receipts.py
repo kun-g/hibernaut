@@ -31,6 +31,16 @@ def test_invalid_or_untrusted_context_never_leaves_host(session, field, value):
         client.assert_not_called()
 
 
+def test_submit_conflict_reports_head_ci_and_replay_without_private_details(session):
+    with patch("agent_runtime.adapters.gitlab_merge_mcp.CredentialProxyClient") as client:
+        client.return_value.call_service.return_value = ProxyResponse(409, "private diagnostics")
+        result = session.call("request_merge", ARGS)
+        assert result["isError"]
+        text = result["content"][0]["text"]
+        assert "409" in text and "successful pipeline" in text and "original fields" in text
+        assert "private diagnostics" not in text
+
+
 def test_timeout_replays_same_scoped_request_and_no_legacy_fallback(session):
     with patch("agent_runtime.adapters.gitlab_merge_mcp.CredentialProxyClient") as factory:
         call = factory.return_value.call_service

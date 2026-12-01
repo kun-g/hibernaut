@@ -17,7 +17,7 @@
 
 ## 启用
 
-中心须已部署 `/v1/hibernaut/gitlab/merge-requests`，注册合并动作、GitLab 项目与审批人，并配置专用 HB bearer 的 SHA-256 摘要 `GRANT_HB_MERGE_TOKEN_SHA256`。旧中心返回 404。隔离联调所依据的中心修订为 `959adfb`。GitLab token 只在中心持有。
+中心须已部署 `/v1/hibernaut/gitlab/merge-requests`，注册合并动作、GitLab 项目与审批人，并配置专用 HB bearer 的 SHA-256 摘要 `GRANT_HB_MERGE_TOKEN_SHA256`。旧中心返回 404。隔离联调使用已合入的中心提交 `10368e86`。提交前与执行前，中心都要求该源 head 对应的 GitLab 流水线有正整数 ID，状态为 `success`。首次提交时缺少该证据会返回 409，不登记申请也不发卡。已发卡后流水线转为失败，批准结果为 `failed`，中心跳过合并。409 也可能是 MR 目标或重试字段冲突，须按原申请核对。GitLab token 只在中心持有。
 
 1. 给外置代理独立的服务身份，挂载专用中心 bearer 和另一份随机代理客户端 token（私有文件，0600）。中心与通用机器调用所用凭据应各自独立。以代理用户在受控服务目录运行：
 
@@ -67,7 +67,7 @@
 
 用 `pytest tests/unit/gitlab_merge_receipts tests/unit/gitlab_merge_proxy tests/integration/gitlab_merge_native` 验证输入、权限、重试和四条原生路径。集成测试使用临时客户端目录、真实双端 CLI、真实 HB 凭据代理与回环模拟中心，无模型回合。缺任一原生 CLI 时该用例会跳过。
 
-双仓隔离联调使用真实中心 HTTP 入口、模拟飞书本人回调与模拟 GitLab。观察到同一申请从 pending 经 approved-executing 到已合并，以及拒绝、审批后换 head、过期、PUT 回执丢失后的同 ID 核对、持续待审六种场景。六次重放均返回各自原 ID，六次跨会话 GET 均为 404。
+双仓隔离联调使用真实中心 HTTP 入口、模拟飞书本人回调与模拟 GitLab。观察到同一申请从 pending 经 approved-executing 到已合并，以及拒绝、审批后换 head、过期、PUT 回执丢失后的同 ID 核对、持续待审六种场景。另以运行中的流水线提交，收到 HTTP 409；以绿色流水线提交后将其改为失败，原卡批准后得到 failed。七份已登记申请重放均返回各自原 ID，七次跨会话 GET 均为 404。
 
 退出时关闭手动启动的客户端，移除 HB 的 `gitlab_merge_profile` 并重载。需立即停用提交与查询时停止凭据代理，必要时由中心撤销专用 bearer。已在中心登记的申请需在中心核对状态，对待审申请在原卡拒绝。已经执行的 GitLab 合并通过新的 revert MR 回退，随后核验部署与数据状态。
 

@@ -80,7 +80,7 @@ curl -s localhost:8080/events -H 'Content-Type: application/json' -d @docs/dispa
 
 本机还可把已授权的 SCYS 搜索共享给手动启动和 HB 托管的 Claude Code、Codex。入口为 `python -m agent_runtime.app.main host-mcp`，Claude 打印模式可把逐次审批交给本机前台终端，安装与退出见[本机 SCYS MCP 试点](docs/host-mcp.md)。
 
-手动启动或 HB 托管的 Claude Code、Codex 也可通过权限中心申请合并指定 GitLab MR 的一个 head，并用原申请 ID 查询结果。默认关闭。部署、本人审批、会话恢复和回退见[GitLab 合并试点](docs/gitlab-merge-mcp.md)。
+手动启动或 HB 托管的 Claude Code、Codex 也可通过权限中心申请合并指定 GitLab MR 的一个 head，并用原申请 ID 查询结果。中心要求该 head 的流水线在申请和执行前均已通过。默认关闭。部署、本人审批、会话恢复和回退见[GitLab 合并试点](docs/gitlab-merge-mcp.md)。
 
 ## 配置
 

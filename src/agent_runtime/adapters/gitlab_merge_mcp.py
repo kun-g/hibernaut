@@ -90,6 +90,10 @@ class MergeSession:
                                           headers=headers, allow_redirects=False)
             response = proxy.call_service(service_name="grant-console", method="POST" if tool == _SUBMIT else "GET",
                                           path=path, payload=args if tool == _SUBMIT else None)
+            if tool == _SUBMIT and response.status_code == 409:
+                return error("Grant center HTTP 409. Check that the MR is open on the registered target branch "
+                             "and its exact source head has a successful pipeline. For a replay, "
+                             "use the original fields and session.")
             if response.status_code not in (200, 201, 202):
                 return error(f"Grant center HTTP {response.status_code}. Check this session and v1 route. "
                              "After an uncertain submission, repeat the same request.")
