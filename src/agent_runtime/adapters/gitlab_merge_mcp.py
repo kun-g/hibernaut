@@ -28,7 +28,7 @@ _SUBMIT = "request_merge"
 _STATUS = "merge_status"
 _HEAD = re.compile(r"[0-9a-f]{40}")
 REQUEST_ID = re.compile(r"exec-[A-Za-z0-9_-]{1,120}")
-_PROJECT = re.compile(r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_.-]+)+")
+_PROJECT = re.compile(r"[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)+")
 _STATES = {"pending", "approved-executing", "completed", "denied", "expired", "failed", "uncertain"}
 _FIELDS = {"project_path", "mr_iid", "expected_head_sha", "summary", "reason", "recovery"}
 
@@ -57,7 +57,8 @@ class MergeSession:
             raise ValueError("use an HTTPS credential proxy or loopback HTTP")
         projects = config["projects"]
         if not isinstance(projects, list) or not projects or not all(
-            _matches(_PROJECT, item) for item in cast(list[object], projects)
+            isinstance(item, str) and len(item) <= 255 and _PROJECT.fullmatch(item)
+            for item in cast(list[object], projects)
         ):
             raise ValueError("configure the allowed GitLab project paths")
         self.projects = frozenset(cast(list[str], projects))

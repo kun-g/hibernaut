@@ -31,6 +31,18 @@ def test_invalid_or_untrusted_context_never_leaves_host(session, field, value):
         client.assert_not_called()
 
 
+@pytest.mark.parametrize("project,allowed", [("ops.team/tools/infra", True), ("a/" + "b" * 253, True),
+                                              ("a/" + "b" * 254, False)])
+def test_configured_project_paths_match_the_center_contract(tmp_path, project, allowed):
+    tmp_path.chmod(0o700)
+    (tmp_path / "merge.toml").write_text(f'projects=["{project}"]\nproxy_url="http://127.0.0.1:1"')
+    if allowed:
+        assert project in MergeSession(tmp_path, "caller", "session", AutoModePermissionAdapter()).projects
+    else:
+        with pytest.raises(ValueError, match="GitLab project paths"):
+            MergeSession(tmp_path, "caller", "session", AutoModePermissionAdapter())
+
+
 def test_submit_conflict_reports_head_ci_and_replay_without_private_details(session):
     with patch("agent_runtime.adapters.gitlab_merge_mcp.CredentialProxyClient") as client:
         client.return_value.call_service.return_value = ProxyResponse(409, "private diagnostics")
