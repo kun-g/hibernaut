@@ -113,6 +113,7 @@ class TestMCPServerAdapter(unittest.IsolatedAsyncioTestCase):
                 "hibernaut_get_held_return",
                 "hibernaut_resolve_approval",
                 "hibernaut_reclaim_workspace",
+                "hibernaut_abandon_delivery",
                 "hibernaut_close_session",
                 "hibernaut_list_runs",
                 "hibernaut_get_run_log",

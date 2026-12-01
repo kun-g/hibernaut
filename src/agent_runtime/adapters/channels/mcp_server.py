@@ -7,14 +7,18 @@ from typing import Any, TextIO, cast, get_args
 
 from agent_runtime import __version__
 from agent_runtime.adapters.channels.http_types import WebhookResponse
+from agent_runtime.adapters.delivery import abandoned_head
+from agent_runtime.adapters.executor_cli.abandon import abandon_delivery
 from agent_runtime.adapters.executor_cli.worktree import OrcaWorktreeManager
 from agent_runtime.adapters.collaboration_bridge import CollaborationControlPlane
 from agent_runtime.adapters.ledger_bridge import RunLedger
 from agent_runtime.adapters.memory_bridge import MemoryControlPlane
+from agent_runtime.adapters.storage_sqlite.deliveries import SQLiteDeliveryStore
 from agent_runtime.adapters.storage_sqlite.stores import (
     SQLiteInboxAdapter,
     SQLiteSessionStoreAdapter,
 )
+from agent_runtime.adapters.storage_sqlite.usage import SQLiteWorkUsage
 from agent_runtime.adapters.storage_sqlite.workspaces import SQLiteWorkspaceStore
 from agent_runtime.core.models import CLOSE_SOURCE, MCP_APPROVAL_SOURCE, Event, explicit_trace_id, new_id
 from agent_runtime.core.ports import LockPort, OutboxPort
@@ -112,6 +116,22 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "work_key": {"type": "string"},
             },
             "required": ["work_key"],
+        },
+    },
+    {
+        "name": "hibernaut_abandon_delivery",
+        "description": "Give up the delivery of a task that will not be delivered (duplicate, fixed elsewhere) so "
+        "its worktree can be reclaimed: refused while a session, queued event, open Run or open PR remains or the "
+        "worktree has uncommitted changes. Records the reason, actor and HEAD; never pushes or touches the remote. "
+        "The reclaim then keeps that HEAD in refs/hb-abandoned/<branch>.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "work_key": {"type": "string"},
+                "reason": {"type": "string"},
+                "actor": {"type": "string"},
+            },
+            "required": ["work_key", "reason"],
         },
     },
     {
@@ -232,8 +252,12 @@ class MCPServerAdapter:
         worktree_manager_for: Callable[[str | None, str], OrcaWorktreeManager | None] | None = None,
         ledger: RunLedger | None = None,
         memory: MemoryControlPlane | None = None,
+        deliveries: SQLiteDeliveryStore | None = None,
+        usage: SQLiteWorkUsage | None = None,
     ) -> None:
         self._handler = handler
+        self._deliveries = deliveries
+        self._usage = usage
         self._memory = memory
         self._collaboration: CollaborationControlPlane | None = None
         self._ledger = ledger
@@ -520,12 +544,16 @@ class MCPServerAdapter:
         if tool_name == "hibernaut_reclaim_workspace":
             work_key = str(args["work_key"])
             mgr = self._manager_for(None, work_key)
-            res = mgr.reclaim(work_key, notify_outbox=self._outbox)
+            abandoned = abandoned_head(self._deliveries, work_key) if self._deliveries is not None else None
+            res = mgr.reclaim(work_key, notify_outbox=self._outbox, abandoned_head=abandoned)
             return {
                 "reclaimed": res.reclaimed,
                 "reason": res.reason,
                 "workdir": res.workdir,
             }
+
+        if tool_name == "hibernaut_abandon_delivery":
+            return self._abandon_delivery(args, remote)
 
         if tool_name == "hibernaut_close_session":
             return self._close_session(str(args["session_id"]))
@@ -537,6 +565,16 @@ class MCPServerAdapter:
             return self._replay_event(args)
 
         raise KeyError(tool_name)
+
+    def _abandon_delivery(self, args: dict[str, Any], remote: bool) -> dict[str, Any]:
+        if self._deliveries is None or self._usage is None:
+            raise ValueError("delivery records are not attached to MCPServerAdapter")
+        work_key = str(args["work_key"])
+        actor = str(args.get("actor") or "").strip() or ("mcp (remote)" if remote else "mcp")
+        res = abandon_delivery(work_key, reason=str(args["reason"]), actor=actor,
+                               manager=self._manager_for(None, work_key), deliveries=self._deliveries,
+                               activity=self._usage.activity)
+        return {"abandoned": res.abandoned, "reason": res.reason, "head": res.head, "workdir": res.workdir}
 
     def _close_session(self, session_id: str) -> dict[str, Any]:
         existing = self._sessions.get(session_id)

@@ -48,7 +48,9 @@ def _never() -> bool:
 
 class WorktreeReclaimSweeper:
     # Background fallback for the reclaim a delivery attempts once: every task worktree Hibernaut recorded whose PR
-    # is merged and that nothing uses any more is reclaimed through OrcaWorktreeManager.reclaim, with all its gates.
+    # is merged, or whose delivery a person abandoned, and that nothing uses any more is reclaimed through
+    # OrcaWorktreeManager.reclaim, with all its gates (an abandoned one keeps its HEAD in a local ref instead of
+    # proving it on a remote).
     # Only rows of the workspaces table in 'ready' state are looked at, and only those whose checkout belongs to a
     # configured project (target_for). A skip is logged once per worktree and reason, never sent to the Outbox; the
     # Outbox hears of a worktree only when the sweep finally reclaims it, or forgets one whose directory is gone.
@@ -139,8 +141,10 @@ class WorktreeReclaimSweeper:
         in_use = target.manager.in_use(record)
         if in_use is not None:
             return skipped(in_use)
-        merged = DeliveryRecord.from_dict(self._deliveries.get(record.work_key)).state == "merged"
-        if not merged:
+        delivery = DeliveryRecord.from_dict(self._deliveries.get(record.work_key))
+        if delivery.state == "abandoned":
+            return self._reclaim_abandoned(record, target, delivery)
+        if delivery.state != "merged":
             at_head = target.manager.merged_at_head(record)
             if at_head is None:
                 return skipped(f"could not tell whether the PR of '{record.branch}' is merged")
@@ -157,6 +161,20 @@ class WorktreeReclaimSweeper:
             metadata={"kind": "reclaim_alert"},
         )
         return SweepOutcome(record.work_key, record.workdir, True, "reclaimed")
+
+    def _reclaim_abandoned(self, record: WorkspaceRecord, target: SweepTarget, delivery: DeliveryRecord) -> SweepOutcome:
+        result = target.manager.reclaim(record.work_key, abandoned_head=delivery.abandon_head or None)
+        if not result.reclaimed:
+            return SweepOutcome(record.work_key, record.workdir, False, result.reason)
+        kept = f"; HEAD {delivery.abandon_head[:12]} kept as {result.kept_ref}" if result.kept_ref else ""
+        detail = f"; {result.branch}" if result.branch else ""
+        self._outbox.enqueue(
+            target.inbox_id,
+            f"Reclaimed '{record.workdir}' in the background sweep: its delivery was abandoned by "
+            f"{delivery.abandon_by} ({delivery.abandon_reason}), nothing was pushed{kept}{detail}",
+            metadata={"kind": "reclaim_alert"},
+        )
+        return SweepOutcome(record.work_key, record.workdir, True, "reclaimed (delivery abandoned)")
 
     def _report(self, outcome: SweepOutcome) -> None:
         if outcome.reclaimed:
