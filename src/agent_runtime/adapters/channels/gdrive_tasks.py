@@ -25,6 +25,7 @@ from agent_runtime.adapters.gdrive_contract import (
 from agent_runtime.core.models import FORWARD_SOURCE, Emit, Event, Suspend, utc_now_iso
 from agent_runtime.core.ports import ChannelPort, SessionStorePort
 from agent_runtime.engine.attempts import ATTEMPT_NOTES_KEY
+from agent_runtime.engine.base_ref import BASE_REF_KEY, base_ref_problem
 from agent_runtime.engine.handler import EventHandler, IngestResult
 from agent_runtime.engine.worker import RunReport
 
@@ -42,6 +43,10 @@ _ATX_PREFIX = re.compile(r"^#{1,6}\s+")
 _MD_ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])")
 _ANY_KEY_LINE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:(.*)$")
 _KNOWN_KEY_AT = re.compile(r"(?:^|(?<=\s))(" + "|".join(TASK_META_KEYS) + r")\s*:")
+# Any other `name: ` (a space or the line end after the colon) in a joined line; `proj:x` or a URL is not one.
+_OTHER_KEY_AT = re.compile(r"(?<=\s)([A-Za-z_][A-Za-z0-9_-]*):(?=\s|$)")
+# Free text, where `word: ` is prose: only a known key ends it.
+_FREE_TEXT_KEYS = frozenset({"title"})
 # `attachments:` with no value may be followed by a YAML block list, one `- item` per line (`*` in a Google export).
 _OPENS_LIST = re.compile(r"(?:^|\s)attachments\s*:\s*$")
 _LIST_ITEM = re.compile(r"^[-*+]\s+(\S.*)$")
@@ -91,9 +96,18 @@ def _metadata_text(line: str) -> str:
     return _MD_ESCAPE.sub(r"\1", _ATX_PREFIX.sub("", line.strip()).rstrip("#").strip())
 
 
-def _split_known_keys(text: str) -> dict[str, str] | None:
+def _other_key(text: str, start: int, end: int) -> re.Match[str] | None:
+    for match in _OTHER_KEY_AT.finditer(text, start, end):
+        if match.group(1) not in TASK_META_KEYS:
+            return match
+    return None
+
+
+def _split_known_keys(text: str, dropped: list[str]) -> dict[str, str] | None:
     # "scope: a priority: b title: c" (lines a Google Doc joined into one) splits at each known key;
-    # a quoted value is kept whole, so `title: "Fix tags: parsing"` stays one title.
+    # a quoted value is kept whole, so `title: "Fix tags: parsing"` stays one title. A key Hibernaut does not know
+    # ends the value before it and is dropped with its value, named in `dropped`: `base_ref: origin/main
+    # created_at: …` is the base origin/main, not the whole rest of the line.
     first = _KNOWN_KEY_AT.match(text)
     if first is None:
         return None
@@ -110,13 +124,19 @@ def _split_known_keys(text: str) -> dict[str, str] | None:
         nxt = _KNOWN_KEY_AT.search(text, search_from)
         while nxt is not None and nxt.group(1) in pairs | {key: ""}:
             nxt = _KNOWN_KEY_AT.search(text, nxt.end())
-        pairs[key] = _unquote(text[start : nxt.start() if nxt else len(text)])
+        end = nxt.start() if nxt else len(text)
+        other = _other_key(text, search_from, end) if key not in _FREE_TEXT_KEYS else None
+        if other is not None:
+            dropped += [m.group(1) for m in _OTHER_KEY_AT.finditer(text, other.start(), end)
+                        if m.group(1) not in TASK_META_KEYS]
+            end = other.start()
+        pairs[key] = _unquote(text[start:end])
         if nxt is None:
             return pairs
         key, pos = nxt.group(1), nxt.end()
 
 
-def parse_task_markdown(raw_text: str) -> tuple[dict[str, str], str]:
+def parse_task_markdown(raw_text: str, dropped: list[str] | None = None) -> tuple[dict[str, str], str]:
     # Frontmatter opens with a rule. Closed by a second rule (or a setext underline) it is read as before, any
     # `key: value` included. Unclosed, as a Google Doc export leaves it, only lines starting with a known key count,
     # and the block ends at the first other line. Anything not recognised stays in the body untouched.
@@ -144,12 +164,13 @@ def parse_task_markdown(raw_text: str) -> tuple[dict[str, str], str]:
 
     meta: dict[str, str] = {}
     block_list = _ListCollector(meta)
+    dropped = [] if dropped is None else dropped
     if close is not None:
         for line in lines[start + 1 : close]:
             content = _metadata_text(line)
             if not content or block_list.take(content):
                 continue
-            known = _split_known_keys(content)
+            known = _split_known_keys(content, dropped)
             if known is not None:
                 meta.update(known)
             elif not line.strip().startswith("#") and (match := _ANY_KEY_LINE.match(content)):
@@ -166,7 +187,7 @@ def parse_task_markdown(raw_text: str) -> tuple[dict[str, str], str]:
         if block_list.take(content):
             body_from = idx + 1
             continue
-        known = _split_known_keys(content)
+        known = _split_known_keys(content, dropped)
         if known is None:
             break
         meta.update(known)
@@ -392,7 +413,16 @@ class DriveTaskPoller:
                 if external_id in self._dropped_revisions or self._is_open(known_inbox, external_id):
                     continue
             raw_text = self._client.read_text(meta)
-            frontmatter, body = parse_task_markdown(raw_text)
+            dropped: list[str] = []
+            frontmatter, body = parse_task_markdown(raw_text, dropped)
+            if dropped:
+                logging.getLogger(__name__).warning(
+                    "Drive task %s (%s): dropped unknown frontmatter key(s) %s from a joined line",
+                    meta.file_id, meta.name, ", ".join(dropped),
+                )
+            if problem := base_ref_problem(frontmatter.get(BASE_REF_KEY, "")):
+                self._refuse(meta, problem)
+                continue
             inbox_id = frontmatter.get("scope") or self._default_inbox_id
             listed[external_id] = inbox_id
             if self._is_open(inbox_id, external_id):
@@ -413,7 +443,7 @@ class DriveTaskPoller:
                     payload[key] = frontmatter[key]
             # Guidance selection for role executors, as comma-separated lists.
             # attachments: Drive file IDs or names in 附件/, fetched when the Run starts; also `[a, b]`.
-            for key in ("activities", "tags", "base_ref", "attachments"):
+            for key in ("activities", "tags", BASE_REF_KEY, "attachments"):
                 if frontmatter.get(key):
                     payload[key] = frontmatter[key]
             # As written, empty or unusable too: the Run refuses it, and the task's file says why.
@@ -440,6 +470,29 @@ class DriveTaskPoller:
         self._inbox_by_revision = listed
         self._dropped_revisions &= listed.keys()
         return results
+
+    def _refuse(self, meta: DriveFileMeta, problem: str) -> None:
+        # Moved before the reason is appended: the append changes modifiedTime, and a new revision still in 待执行/
+        # would be read and refused again on every poll. A failed move leaves the file as it is for the next poll.
+        log = logging.getLogger(__name__)
+        try:
+            self._client.move_file(meta.file_id, add_parent=self.ensure_folders().failed_id,
+                                   remove_parent=self.ensure_folders().pending_id)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Drive task %s (%s) refused (%s) but did not move to 失败/: %s", meta.file_id, meta.name,
+                        problem, exc)
+            return
+        log.warning("Drive task %s (%s) refused: %s", meta.file_id, meta.name, problem)
+        block = (
+            "## 执行结果（Hibernaut）\n"
+            f"- 时间：{utc_now_iso()}\n"
+            "- 状态：未受理（frontmatter 无效，没有派给执行器）\n\n"
+            f"错误摘要：{problem}\n改好后把文件移回 待执行/ 重新派发。"
+        )
+        try:
+            self._client.append_text(meta.file_id, meta.mime_type, block)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Drive task %s (%s) moved to 失败/ without its reason: %s", meta.file_id, meta.name, exc)
 
     async def run_forever(
         self,
