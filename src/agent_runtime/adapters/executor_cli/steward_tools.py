@@ -83,12 +83,20 @@ class OpsTools(Protocol):
     def run(self, call: PlannedCall) -> str: ...
 
 
+@dataclass(frozen=True, slots=True)
+class ReleaseApproval:
+    # A person's yes to one release: who clicked (verified by Hibernaut, empty when unknown), for this tag on this commit.
+    decided_by: str
+    tag: str
+    commit: str
+
+
 class ReleaseTools(Protocol):
     # A project Steward's release_tag: plan() reads which commit the tag goes on and which gate it passes (blocking);
-    # run() pushes it.
+    # run() pushes it, a production tag only with an approval of that tag and commit by a listed person.
     def plan(self, tag: str) -> PlannedCall: ...
 
-    def run(self, call: PlannedCall) -> str: ...
+    def run(self, call: PlannedCall, approval: ReleaseApproval | None = None) -> str: ...
 
 
 HELD_DOKPLOY = "dokploy"
@@ -546,19 +554,20 @@ class StewardTools:
         if decision.action == "block":
             raise ToolError(f"{call.summary} is not permitted (block): {decision.reason}")
         if decision.action == "defer":
-            self.deferred.append({"kind": HELD_RELEASE, "tag": tag, "summary": call.summary})
+            self.deferred.append({"kind": HELD_RELEASE, "tag": tag, "commit": call.args["commit"],
+                                  "summary": call.summary})
             return (f"Held for a person's approval: {call.summary} ({decision.reason}). Hibernaut asks for it when this "
                     "turn ends, pushes the tag once it is approved and tells you; do not push it again.")
         self.calls += 1
         return await asyncio.to_thread(release.run, call)
 
-    def run_held(self, held: dict[str, Any], approved: bool) -> str:
+    def run_held(self, held: dict[str, Any], approved: bool, decided_by: str | None = None) -> str:
         # An operation a person decided on: planned again, so it is made as it is now, and only a block stops it then.
         summary = str(held.get("summary", ""))
         if not approved:
             return f"declined: {summary}"
         if held.get("kind") == HELD_RELEASE:
-            return self._run_held_release(held, summary)
+            return self._run_held_release(held, summary, decided_by or "")
         ops = self.ops
         if ops is None:
             return f"refused (this inbox has no operations tools any more): {summary}"
@@ -574,17 +583,23 @@ class StewardTools:
         except (ToolError, OSError, ValueError) as exc:
             return f"approved, but it failed ({exc}): {summary}"
 
-    def _run_held_release(self, held: dict[str, Any], summary: str) -> str:
+    def _run_held_release(self, held: dict[str, Any], summary: str, decided_by: str) -> str:
         release = self.release
         if release is None:
             return f"refused (this project has no release tools any more): {summary}"
+        tag, commit = str(held.get("tag", "")), str(held.get("commit", ""))
         try:
-            call = release.plan(str(held.get("tag", "")))
+            call = release.plan(tag)
+            if call.args.get("commit") != commit:
+                # The approval was for that commit; what the tag would go on now has not been approved.
+                return f"refused (it would now go on {str(call.args.get('commit'))[:12]}, not the approved " \
+                       f"{commit[:12]}; ask again): {summary}"
             decision = self.caps.permissions.check(call.tool, call.args)
             if decision.action == "block":
                 return f"refused ({decision.reason}): {call.summary}"
             self.calls += 1
-            return f"approved and made: {call.summary}\n{clip(release.run(call))}"
+            made = release.run(call, ReleaseApproval(decided_by=decided_by, tag=tag, commit=commit))
+            return f"approved and made: {call.summary}\n{clip(made)}"
         except (ToolError, OSError, ValueError) as exc:
             return f"approved, but it failed ({exc}): {summary}"
 

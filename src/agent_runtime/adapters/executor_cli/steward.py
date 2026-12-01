@@ -52,6 +52,7 @@ from agent_runtime.core.models import (
 )
 from agent_runtime.core.ports import RunCapabilities, SessionStorePort
 from agent_runtime.engine.forwarding import returned_pieces
+from agent_runtime.engine.handler import DECIDED_BY_KEY
 
 STEWARD_ROLE = "steward"
 GLOBAL_STEWARD_SKILL = "steward-global"
@@ -292,6 +293,12 @@ class GlobalScope:
     ops: OpsTools | None = None
 
 
+def decider(event: Event) -> str | None:
+    # The verified card clicker Hibernaut stamped on this approval; None for one any other way.
+    who = event.payload.get(DECIDED_BY_KEY)
+    return who if isinstance(who, str) and who else None
+
+
 class StewardExecutor:
     def __init__(
         self,
@@ -428,6 +435,7 @@ class StewardExecutor:
         if not answers:
             return self._suspend(session_id, native, pending, state)
         approved = answers[-1].payload.get("approved") is True
+        decided_by = decider(answers[-1])
         followups, state.followups = state.followups, []
         note = _returns_note(arrived, session)
         if state.stage in ("launch", "retry"):
@@ -437,7 +445,7 @@ class StewardExecutor:
                                       approved=state.launch)
         operations = any(wanted.get("kind") in HELD_CALLS for wanted in state.forwards)
         results = [
-            await asyncio.to_thread(tools.run_held, wanted, approved) if wanted.get("kind") in HELD_CALLS
+            await asyncio.to_thread(tools.run_held, wanted, approved, decided_by) if wanted.get("kind") in HELD_CALLS
             else self._send(tools, wanted, pending) if approved else f"declined: {_summary(wanted)}"
             for wanted in state.forwards
         ]

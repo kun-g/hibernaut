@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_runtime.adapters.executor_cli.steward_git import ToolError
-from agent_runtime.adapters.executor_cli.steward_tools import HELD_RELEASE, StewardTools
+from agent_runtime.adapters.executor_cli.steward_tools import HELD_RELEASE, PlannedCall, ReleaseApproval, StewardTools
 from agent_runtime.adapters.permissions import AutoModePermissionAdapter
 from agent_runtime.app.release_tools import PRODUCTION, STAGING, ReleaseConfig, ReleaseTagTools
 from agent_runtime.core.models import Event
@@ -20,6 +20,9 @@ from tests.support.new_project import done
 def git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", "-c", "maintenance.auto=false", *args], cwd=cwd, check=True, capture_output=True,
                           text=True).stdout.strip()
+
+
+KUN = "ou_kun"
 
 
 class FakeRemoteTools:
@@ -63,6 +66,7 @@ class Fixture(unittest.TestCase):
         self.config = ReleaseConfig(
             staging_health_url="https://pre.example/health", production_health_url="https://pro.example/health",
             deploy_timeout_seconds=60, poll_seconds=1, pretest_bot="bot:探索式测试",
+            production_approvers=(KUN,),
         )
         self.tools = self.make()
 
@@ -148,7 +152,7 @@ class RunTests(Fixture):
     def test_production_asks_for_no_test_and_a_deploy_that_never_finishes_times_out(self) -> None:
         self.tools.run(self.tools.plan("c0.9.47-1"))
         self.started.clear()
-        self.tools.run(self.tools.plan("v0.9.47-1"))
+        self.tools.run(self.tools.plan("v0.9.47-1"), ReleaseApproval(KUN, "v0.9.47-1", self.main))
         self.remote.runs = [{"databaseId": 9, "status": "in_progress", "conclusion": "", "url": "u",
                              "headSha": self.main}]
         self.started[0]()
@@ -182,7 +186,8 @@ class StewardTests(Fixture):
         self.assertEqual(held["kind"], HELD_RELEASE)
         self.assertTrue(tools.run_held(held, approved=False).startswith("declined"))
         self.assertNotIn("refs/tags/v0.9.47-1", self.remote_tags())
-        made = tools.run_held(held, approved=True)
+        self.assertEqual(held["commit"], self.main)
+        made = tools.run_held(held, approved=True, decided_by=KUN)
         self.assertTrue(made.startswith("approved and made"), made)
         self.assertIn("refs/tags/v0.9.47-1", self.remote_tags())
 
@@ -192,6 +197,84 @@ class StewardTests(Fixture):
         self.assertNotIn("release_tag", [t["name"] for t in tools.offered()])
         _said, failed = asyncio.run(tools.call("release_tag", {"tag": "c0.9.47-1"}))
         self.assertTrue(failed)
+
+
+class ProductionLockTests(Fixture):
+    # A production tag goes out only on an approval by a listed person, for that very tag and commit.
+    def setUp(self) -> None:
+        super().setUp()
+        self.tools.run(self.tools.plan("c0.9.47-1"))
+        self.planned = self.tools.plan("v0.9.47-1")
+
+    def refused(self, call: PlannedCall, approval: ReleaseApproval | None) -> str:
+        with self.assertRaises(ToolError) as caught:
+            self.tools.run(call, approval)
+        self.assertFalse([t for t in self.remote_tags() if t.lower().startswith("refs/tags/v")])
+        return str(caught.exception)
+
+    def test_no_approval_or_the_wrong_one_pushes_nothing(self) -> None:
+        self.assertIn("approval", self.refused(self.planned, None))
+        self.assertIn("ou_someone", self.refused(self.planned, ReleaseApproval("ou_someone", "v0.9.47-1", self.main)))
+        self.assertIn("approval", self.refused(self.planned, ReleaseApproval("", "v0.9.47-1", self.main)))
+        self.assertIn("v0.9.47-2", self.refused(self.planned, ReleaseApproval(KUN, "v0.9.47-2", self.main)))
+        self.assertIn("0" * 12, self.refused(self.planned, ReleaseApproval(KUN, "v0.9.47-1", "0" * 40)))
+        self.tools.run(self.planned, ReleaseApproval(KUN, "v0.9.47-1", self.main))
+        self.assertIn("refs/tags/v0.9.47-1", self.remote_tags())
+
+    def test_no_approvers_configured_means_no_production_release(self) -> None:
+        tools = self.make(ReleaseConfig(staging_health_url="https://pre.example/health",
+                                        production_health_url="https://pro.example/health"))
+        with self.assertRaises(ToolError) as caught:
+            tools.run(self.planned, ReleaseApproval(KUN, "v0.9.47-1", self.main))
+        self.assertIn("production_approvers", str(caught.exception))
+
+    def test_a_call_cannot_pass_a_production_tag_off_as_staging(self) -> None:
+        for tag in ("v0.9.47-1", "V0.9.47-1", "refs/tags/v0.9.47-1", "REFS/TAGS/V0.9.47-1", " v0.9.47-1",
+                    "v0.9.47-1\n", "refs/tags/refs/tags/v0.9.47-1"):
+            with self.subTest(tag=tag):
+                forged = PlannedCall(tool=STAGING, args={"tag": tag, "commit": self.main, "environment": "staging"},
+                                     summary="")
+                self.refused(forged, None)
+
+    def test_every_spelling_of_a_production_tag_is_refused_at_planning(self) -> None:
+        for tag in ("V0.9.47-1", "refs/tags/v0.9.47-1", "Refs/Tags/v0.9.47-1", "refs/tags/V0.9.47-1", "v0.9.47-1 ",
+                    "\tv0.9.47-1", "C0.9.47-1", "refs/tags/c0.9.47-1", "refs/heads/v0.9.47-1", "v0.9.47-1^{}"):
+            with self.subTest(tag=tag), self.assertRaises(ToolError):
+                self.tools.plan(tag)
+
+    def test_a_steward_held_tag_needs_the_listed_person_and_the_same_commit(self) -> None:
+        tools = StewardTools(caps=_Caps(), checkout=self.checkout, inbox_id="proj:auradesk", sessions=None,  # type: ignore[arg-type]
+                             events=None, in_project=lambda _i: True, release=self.tools)  # type: ignore[arg-type]
+        asyncio.run(tools.call("release_tag", {"tag": "v0.9.47-1"}))
+        [held] = tools.deferred
+        for who in (None, "ou_someone"):
+            said = tools.run_held(held, approved=True, decided_by=who)
+            self.assertTrue(said.startswith("approved, but it failed"), said)
+        self.assertNotIn("refs/tags/v0.9.47-1", self.remote_tags())
+        # The staging tag moved after the request was approved: what was approved is not what would go out.
+        seed = self.dir / "seed"
+        (seed / "a.txt").write_text("two\n")
+        git(seed, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-am", "two")
+        git(seed, "push", "-q", "origin", "HEAD:main")
+        git(seed, "push", "-q", "origin", ":refs/tags/c0.9.47-1")
+        git(seed, "tag", "c0.9.47-1")
+        git(seed, "push", "-q", "origin", "refs/tags/c0.9.47-1")
+        said = tools.run_held(held, approved=True, decided_by=KUN)
+        self.assertTrue(said.startswith("refused"), said)
+        self.assertNotIn("refs/tags/v0.9.47-1", self.remote_tags())
+
+    def test_a_gate_that_lets_production_through_still_pushes_nothing(self) -> None:
+        class Allow:
+            def check(self, _tool: str, _args: dict[str, Any]) -> Any:
+                return type("D", (), {"action": "allow", "reason": ""})()
+
+        caps = _Caps()
+        caps.permissions = Allow()  # type: ignore[assignment]
+        tools = StewardTools(caps=caps, checkout=self.checkout, inbox_id="proj:auradesk", sessions=None,  # type: ignore[arg-type]
+                             events=None, in_project=lambda _i: True, release=self.tools)  # type: ignore[arg-type]
+        said, failed = asyncio.run(tools.call("release_tag", {"tag": "v0.9.47-1"}))
+        self.assertTrue(failed, said)
+        self.assertNotIn("refs/tags/v0.9.47-1", self.remote_tags())
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ from typing import Any, cast
 
 from agent_runtime.adapters.delivery.pr_delivery import remote_env
 from agent_runtime.adapters.executor_cli.steward_git import ToolError
-from agent_runtime.adapters.executor_cli.steward_tools import PlannedCall
+from agent_runtime.adapters.executor_cli.steward_tools import PlannedCall, ReleaseApproval
 from agent_runtime.core.models import Event
 
 # What the gate is asked: a staging tag deploys to pre-release and goes ahead; a production tag waits for a person.
@@ -26,9 +26,11 @@ _PREFIX = re.compile(r"[a-z]{1,10}")
 _SHA = re.compile(r"[0-9a-f]{40}")
 _WORKFLOW = re.compile(r"[A-Za-z0-9._-]{1,100}\.ya?ml")
 _BOT = re.compile(r"bot:\S{1,100}")
+_OPEN_ID = re.compile(r"ou_[0-9a-z]{1,64}")
+_TAGS_REF = "refs/tags/"
 _KEYS = frozenset({
     "staging_prefix", "production_prefix", "workflow", "staging_health_url", "production_health_url",
-    "deploy_timeout_seconds", "poll_seconds", "pretest_bot",
+    "deploy_timeout_seconds", "poll_seconds", "pretest_bot", "production_approvers",
 })
 
 Runner = Callable[[Sequence[str], str], subprocess.CompletedProcess[str]]
@@ -47,6 +49,8 @@ class ReleaseConfig:
     poll_seconds: float = 30.0
     # The Orca bot that tests pre-release once it is healthy; empty: nobody is asked.
     pretest_bot: str = ""
+    # Feishu open ids whose own card click lets a production tag out; empty: no production tag goes out at all.
+    production_approvers: tuple[str, ...] = ()
 
 
 def parse_release(where: str, raw: object) -> ReleaseConfig:
@@ -71,8 +75,11 @@ def parse_release(where: str, raw: object) -> ReleaseConfig:
         return float(value)
 
     staging, production = text("staging_prefix", d.staging_prefix), text("production_prefix", d.production_prefix)
-    if not (_PREFIX.fullmatch(staging) and _PREFIX.fullmatch(production)) or staging == production:
-        raise ValueError(f"{where}: staging_prefix and production_prefix must be two different lower-case words")
+    if not (_PREFIX.fullmatch(staging) and _PREFIX.fullmatch(production)) or (
+        staging.startswith(production) or production.startswith(staging)
+    ):
+        raise ValueError(f"{where}: staging_prefix and production_prefix must be two lower-case words, neither "
+                         "starting the other")
     workflow = text("workflow", d.workflow)
     if not _WORKFLOW.fullmatch(workflow):
         raise ValueError(f"{where}: workflow must be a workflow file name such as deploy.yml")
@@ -83,7 +90,13 @@ def parse_release(where: str, raw: object) -> ReleaseConfig:
     bot = text("pretest_bot", "")
     if bot and not _BOT.fullmatch(bot):
         raise ValueError(f"{where}: pretest_bot must be an Orca bot address such as bot:<name>")
+    approvers: object = item.get("production_approvers", [])
+    if not isinstance(approvers, list) or not all(
+        isinstance(a, str) and _OPEN_ID.fullmatch(a) for a in cast(list[object], approvers)
+    ):
+        raise ValueError(f"{where}: production_approvers must be a list of Feishu open ids (ou_...)")
     return ReleaseConfig(
+        production_approvers=tuple(cast(list[str], approvers)),
         staging_prefix=staging, production_prefix=production, workflow=workflow,
         staging_health_url=urls["staging_health_url"], production_health_url=urls["production_health_url"],
         deploy_timeout_seconds=seconds("deploy_timeout_seconds", d.deploy_timeout_seconds),
@@ -159,13 +172,32 @@ class ReleaseTagTools:
         sha = found.get(f"{ref}^{{}}") or found.get(ref)
         return sha if sha and _SHA.fullmatch(sha) else None
 
+    def _environment_of(self, tag: str) -> str | None:
+        # Read as loosely as git or a person might: any spelling of a production tag counts as production.
+        name = tag.strip().lower()
+        while name.startswith(_TAGS_REF):
+            name = name[len(_TAGS_REF):].strip()
+        if name.startswith(self._config.production_prefix):
+            return "production"
+        return "staging" if name.startswith(self._config.staging_prefix) else None
+
+    def _checked(self, tag: str) -> tuple[str, str]:
+        # The environment and version of a tag written exactly as <prefix><version>-<n>; anything else is refused.
+        c = self._config
+        environment = self._environment_of(tag)
+        prefix = c.production_prefix if environment == "production" else c.staging_prefix
+        body = tag[len(prefix):] if environment is not None and tag.startswith(prefix) else ""
+        if not _BODY.fullmatch(body):
+            raise ToolError(f"release_tag: {tag!r} is neither {c.staging_prefix}<version>-<n> nor "
+                            f"{c.production_prefix}<version>-<n>, e.g. {c.staging_prefix}0.9.47-1 (lower case, no "
+                            "refs/tags/)")
+        assert environment is not None
+        return environment, body
+
     def plan(self, tag: str) -> PlannedCall:
         c = self._config
-        prefix = next((p for p in (c.staging_prefix, c.production_prefix) if tag.startswith(p)), None)
-        body = tag[len(prefix):] if prefix else ""
-        if prefix is None or not _BODY.fullmatch(body):
-            raise ToolError(f"release_tag: {tag!r} is neither {c.staging_prefix}<version>-<n> nor "
-                            f"{c.production_prefix}<version>-<n>, e.g. {c.staging_prefix}0.9.47-1")
+        environment, body = self._checked(tag)
+        prefix = c.production_prefix if environment == "production" else c.staging_prefix
         if self._remote_ref(f"refs/tags/{tag}") is not None:
             raise ToolError(f"release_tag: {tag} already exists; pick the next number")
         if prefix == c.staging_prefix:
@@ -184,8 +216,15 @@ class ReleaseTagTools:
         return PlannedCall(tool=kind, args=args,
                            summary=f"push {tag} on {commit[:12]} ({source}) of {self._repo}: deploys {environment}")
 
-    def run(self, call: PlannedCall) -> str:
+    def run(self, call: PlannedCall, approval: ReleaseApproval | None = None) -> str:
         tag, commit, environment = str(call.args["tag"]), str(call.args["commit"]), str(call.args["environment"])
+        # Judged from the tag itself, not from what the call says: a production tag never goes out as staging.
+        if self._checked(tag)[0] != environment:
+            raise ToolError(f"release_tag: {tag} is not a {environment} tag")
+        if not _SHA.fullmatch(commit):
+            raise ToolError(f"release_tag: {commit!r} is not a commit")
+        if environment == "production":
+            self._approved(tag, commit, approval)
         if self._run([self._git, "cat-file", "-e", f"{commit}^{{commit}}"], self._checkout).returncode != 0:
             self._git_out("fetch", "-q", self._remote, commit)
         tagger = self._git_out("var", "GIT_COMMITTER_IDENT")
@@ -195,6 +234,20 @@ class ReleaseTagTools:
         self._start(lambda: self.watch(tag, commit, environment))
         return (f"pushed {tag} on {commit[:12]}; {self._config.workflow} deploys it to {environment}. What it came to "
                 f"(the run, {self._health_url(environment)}) arrives in {self._inbox} as a new event: end this turn.")
+
+    def _approved(self, tag: str, commit: str, approval: ReleaseApproval | None) -> None:
+        approvers = self._config.production_approvers
+        if not approvers:
+            raise ToolError(f"release_tag: {self._project} has no production_approvers, so {tag} cannot go out")
+        if approval is None or not approval.decided_by:
+            raise ToolError(f"release_tag: {tag} goes out only on an approval clicked by one of "
+                            f"{', '.join(approvers)}; there is none")
+        if approval.decided_by not in approvers:
+            raise ToolError(f"release_tag: {approval.decided_by} may not approve {tag}; only "
+                            f"{', '.join(approvers)} may")
+        if (approval.tag, approval.commit) != (tag, commit):
+            raise ToolError(f"release_tag: the approval was for {approval.tag} on {approval.commit[:12]}, not {tag} "
+                            f"on {commit[:12]}")
 
     def _write_tag(self, body: str) -> str:
         # An annotated tag object in the object store, checked like any tag git writes; no ref points at it here.
