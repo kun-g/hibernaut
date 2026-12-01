@@ -70,8 +70,19 @@ def _stderr_log(msg: str) -> None:
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
 
 
-def _proc_start(pid: int) -> str | None:
-    # Claude Code records `ps -o lstart` (C locale, UTC) to tell a live owner from a recycled pid. Optional.
+def _proc_start(pid: int, platform: str | None = None, *, proc: str = "/proc") -> str | None:
+    # Claude Code records the owner's start time to tell a live owner from a recycled pid, and a registration whose
+    # value differs from what it reads itself counts as stale: the peer is "not reachable". On Linux it reads field 22
+    # of /proc/<pid>/stat (clock ticks since boot, e.g. "829861"; Claude Code 2.1.333 on codex-lab-sg-1); on macOS
+    # `ps -o lstart` (C locale, UTC). Optional.
+    platform = sys.platform if platform is None else platform
+    if platform.startswith("linux"):
+        try:
+            # comm (field 2) may hold spaces and parentheses; the fields after the last ")" start at field 3.
+            fields = Path(proc, str(pid), "stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            return None
+        return fields[19] if len(fields) > 19 and fields[19].isdigit() else None
     try:
         out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5,
                              env=dict(os.environ, LC_ALL="C", TZ="UTC"), check=True).stdout.strip()
