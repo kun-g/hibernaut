@@ -306,7 +306,7 @@ class RunnerRelayHub:
                         "type": "run.submit",
                         "conn_epoch": conn.conn_epoch,
                         "caller_id": caller_id,
-                        "request": req.to_dict(),
+                        "request": _for_node(req, runner_id).to_dict(),
                         "ts": utc_now_iso(),
                     },
                 )
@@ -594,6 +594,7 @@ class RunnerRelayHub:
             res = RunResult.from_dict(cast(Mapping[str, Any], frame["result"]))
             if not self._sent_on(res.run_id, runner_id, epoch):
                 return
+            res = _attributed(res, runner_id)
             fut = self._pending_result.get(res.run_id)
             if fut is not None and not fut.done():
                 fut.set_result(res)
@@ -671,3 +672,27 @@ def _peer_address(writer: asyncio.StreamWriter) -> ipaddress.IPv4Address | ipadd
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
         return address.ipv4_mapped
     return address
+
+
+# RunRequest.metadata key naming the node an executor_session_id came from: another node cannot resume it.
+SESSION_RUNNER_KEY = "session_runner_id"
+
+
+def _for_node(req: RunRequest, runner_id: str) -> RunRequest:
+    owner = req.metadata.get(SESSION_RUNNER_KEY)
+    if req.executor_session_id is not None and isinstance(owner, str) and owner != runner_id:
+        return replace(req, executor_session_id=None)
+    return req
+
+
+def _attributed(res: RunResult, runner_id: str) -> RunResult:
+    # The connection's authenticated runner_id decides who ran it; a node naming another one is not believed.
+    if res.runner_id == runner_id and (res.log_ref is None or res.log_ref.runner_id == runner_id):
+        return res
+    claimed = res.log_ref.runner_id if res.runner_id == runner_id and res.log_ref is not None else res.runner_id
+    _log.warning("runner %r reported run %s as %r; result discarded", runner_id, res.run_id, claimed)
+    return replace(
+        res, runner_id=runner_id, status="failed", error_kind="permission_denied", exit_code=None,
+        error_summary=f"runner {runner_id!r} reported this run as {claimed!r}; result discarded",
+        stdout_excerpt="", final_text=None, structured_output=None, log_ref=None, executor_session_id=None,
+    )

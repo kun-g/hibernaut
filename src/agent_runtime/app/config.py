@@ -1137,10 +1137,12 @@ def parse_runner_link(
     nodes = _runner_nodes(item.get("nodes"), base_dir)
     if nodes and ("token_env" in item or "token_file" in item):
         raise ValueError("runner.nodes gives each node its own token; drop runner.token_env and runner.token_file")
-    if nodes and not allowed_peers:
-        allowed_peers = tuple(dict.fromkeys(n.address for n in nodes if n.address))
+    if nodes:
+        if "allowed_peers" in item:
+            raise ValueError("runner.nodes: write each node's address instead of runner.allowed_peers")
         if any(not n.address for n in nodes) and listen_host not in _LOOPBACK_HOSTS:
             raise ValueError("runner.nodes: beyond loopback every node needs an address")
+        allowed_peers = tuple(dict.fromkeys(n.address for n in nodes if n.address))
     if mode == "relay" and listen_host not in _LOOPBACK_HOSTS and not (tls_cert_file and allowed_peers):
         raise ValueError(
             "runner.listen_host beyond loopback needs tls_cert_file, tls_key_file and allowed_peers (or runner.nodes with "
@@ -1158,11 +1160,13 @@ def parse_runner_link(
             raise ValueError("runner.fallback_command needs readonly_only = true: only read-only Runs fall back")
         if not Path(fallback_command).is_absolute():
             raise ValueError("runner.fallback_command must be an absolute path")
-        if item.get("runner_id", defaults.runner_id) == defaults.runner_id:
+        if text("runner_id", defaults.runner_id) == defaults.runner_id:
             raise ValueError(
                 'runner.fallback_command needs a runner_id other than "local": it names this host in the ledger, '
                 'where "local" means no node answered'
             )
+        if any(n.runner_id == text("runner_id", defaults.runner_id) for n in nodes):
+            raise ValueError("runner.runner_id names this host's fallback; it cannot be a node's runner_id too")
         if fallback_model and not _FALLBACK_MODEL_RE.fullmatch(fallback_model):
             raise ValueError("runner.fallback_model must be a model name")
 

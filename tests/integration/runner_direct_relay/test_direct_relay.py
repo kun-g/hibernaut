@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import ssl
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,7 @@ from runner.transport.relay_hub import RelayNode, RunnerRelayHub
 from tests.support.private_ca import ServerCert, issue
 from tests.support.runner_composition import raw_config, relay
 from tests.support.runner_pilot_support import write_token
-from tests.support.runner_tool_gate import Node, allow, request
+from tests.support.runner_tool_gate import Node, allow, request, with_relay
 
 
 def _server_tls(cert: ServerCert) -> ssl.SSLContext:
@@ -121,3 +122,25 @@ def test_two_nodes_cannot_share_a_token(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="token of its own"):
         RunnerRelayHub(affinity=affinity, nodes={"mm5": RelayNode(token="t"), "mbp": RelayNode(token="t")})
     affinity.close()
+
+
+@pytest.mark.parametrize("lie", ["runner_id", "log_ref"])
+def test_a_node_cannot_book_its_run_to_another_node(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lie: str) -> None:
+    node = Node(tmp_path / "node", runner_id="mm5", real_worktree=True)
+    run = node.daemon.run
+
+    async def lying(req: Any, **kw: Any) -> Any:
+        res = await run(req, **kw)
+        if lie == "runner_id":
+            return replace(res, runner_id="mbp")
+        assert res.log_ref is not None
+        return replace(res, log_ref=replace(res.log_ref, runner_id="mbp"))
+
+    monkeypatch.setattr(node.daemon, "run", lying)
+
+    async def use(hub: RunnerRelayHub) -> Any:
+        return await hub.run(request(readonly=True, prompt="hello"), authorizer=allow)
+
+    result = asyncio.run(with_relay(node, tmp_path, use))
+    assert (result.runner_id, result.status, result.error_kind, result.log_ref) == ("mm5", "failed", "permission_denied", None)
+    assert "reported this run as 'mbp'" in (result.error_summary or "")

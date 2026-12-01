@@ -120,8 +120,8 @@ Hibernaut 指名一个专用执行器（下文 `remote-claude`）时，这一单
 
     ```bash
     cp hibernaut.toml hibernaut.toml.before-runner-agent     # 改配置之前做，回退用
-    PYTHONPATH=src python -c 'import sys; from pathlib import Path; from agent_runtime.app.config import load_config; from runner.transport.auth import read_relay_token; r = load_config(sys.argv[1]).runner; read_relay_token(Path(r.token_file)); print(r.mode, r.listen_host, r.listen_port, r.executors, r.readonly_only)' hibernaut.toml
-    lsof -nP -iTCP:8790 -sTCP:LISTEN                         # 应无输出
+    PYTHONPATH=src python -c 'import sys; from pathlib import Path; from agent_runtime.app.config import load_config; from runner.transport.auth import read_relay_token; r = load_config(sys.argv[1]).runner; [read_relay_token(Path(f)) for f in [n.token_file for n in r.nodes] or [r.token_file]]; print(r.mode, r.listen_host, r.listen_port, r.executors, r.readonly_only, [n.runner_id for n in r.nodes], r.fallback_command)' hibernaut.toml
+    lsof -nP -iTCP:8790 -sTCP:LISTEN                         # 应无输出（Linux：ss -ltn | grep :8790）
     ```
 
     然后重启 Hibernaut。日志应有 `relay hub listening on ws://127.0.0.1:8790/ws/runner`，节点日志应有 `relay connected`。改好配置到重启之间，其他配置改动的热加载都会被拒绝（日志 `[runner] changes require a restart`）。

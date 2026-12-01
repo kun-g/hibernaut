@@ -19,7 +19,8 @@ _FALLBACK = {"readonly_only": True, "runner_id": "hb-host", "fallback_command": 
 
 
 def _runner(tmp_path: Path, **kw: Any):
-    return parse_config(raw_config(tmp_path, relay(token_file="t", **kw)), base_dir=tmp_path).runner
+    tokens = {} if "nodes" in kw else {"token_file": "t"}
+    return parse_config(raw_config(tmp_path, relay(**tokens, **kw)), base_dir=tmp_path).runner
 
 
 def test_a_hub_beyond_loopback_takes_tls_and_named_peers(tmp_path: Path) -> None:
@@ -56,6 +57,8 @@ def test_the_fallback_names_this_host(tmp_path: Path) -> None:
         ({"fallback_command": "claude"}, "absolute path"),
         ({"fallback_model": "a b"}, "model name"),
         ({"fallback_command": None, "fallback_model": "sonnet"}, "needs runner.fallback_command"),
+        ({"runner_id": " local "}, 'other than "local"'),
+        ({"runner_id": "mm5", "nodes": {"mm5": {"token_file": "a"}}}, "cannot be a node's runner_id"),
     ],
 )
 def test_the_fallback_is_read_only_and_named(tmp_path: Path, change: dict[str, Any], message: str) -> None:
@@ -127,6 +130,10 @@ def test_each_node_brings_its_own_token_and_address(tmp_path: Path) -> None:
         ({"listen_host": "100.64.0.1", "tls_cert_file": "c", "tls_key_file": "k",
           "nodes": {"mm5": {"token_file": "a", "address": "100.64.0.2"}, "mbp": {"token_file": "b"}}},
          "every node needs an address"),
+        # A list beside the nodes would let a node without an address in from any address on it.
+        ({"listen_host": "100.64.0.1", "tls_cert_file": "c", "tls_key_file": "k", "allowed_peers": ["100.64.0.2"],
+          "nodes": {"mm5": {"token_file": "a", "address": "100.64.0.2"}, "mbp": {"token_file": "b"}}},
+         "instead of runner.allowed_peers"),
     ],
 )
 def test_node_tokens_are_separate_and_complete(tmp_path: Path, section: dict[str, Any], message: str) -> None:

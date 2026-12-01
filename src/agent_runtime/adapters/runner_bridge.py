@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 from collections.abc import Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -30,12 +31,13 @@ from runner.protocol import (
     ToolCall,
     ToolDecision,
 )
-from runner.registry import NoEligibleRunnerError, NodeAffinityOfflineError
-from runner.transport.relay_hub import RunnerConnectionLostError
+from runner.registry import AffinityBusyError, NoEligibleRunnerError, NodeAffinityOfflineError
+from runner.transport.relay_hub import SESSION_RUNNER_KEY, RunnerConnectionLostError
 
 _CHECKPOINT_KIND = "runner_tool_defer"
 _PROMPT_ARGS_CHARS = 4000
 _NODE_POLL_SECONDS = 0.5
+_RUNNER_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # Free text the model words anew each time; it does not change what the call does.
 _INERT_ARGS: Mapping[str, frozenset[str]] = {
     "Bash": frozenset({"description"}),
@@ -138,11 +140,17 @@ class RunnerExecutorBridge:
         node_wait_seconds: float = 0.0,
         readonly: bool = False,
         fallback: RunnerPort | None = None,
+        fallback_runner_id: str | None = None,
+        session_owners: bool = False,
     ) -> None:
         self._runner = runner
         # Takes a Run no node took within node_wait_seconds (none online, or no free slot). Only for read-only Runs:
         # a writable one would leave its work where the next Run of the same work_key cannot find it.
         self._fallback = fallback
+        self._fallback_runner_id = fallback_runner_id
+        # Several nodes (and this host) run the same executor: a CLI session lives on the machine that made it, so the
+        # stored id carries that runner_id ("<runner>@<id>") and no other machine is asked to resume it.
+        self._session_owners = session_owners
         # Every Run is read-only, whatever its events ask for.
         self._readonly = readonly
         # None means unknown. An executor that may call tools runs only with authorize_tools, which puts each call to
@@ -213,13 +221,14 @@ class RunnerExecutorBridge:
             work_key=work_key,
             name_hint=name_hint,
             executor_id=self._executor_id,
-            executor_session_id=session.executor_session_id,
+            executor_session_id=self._session_id(session.executor_session_id)[1],
             readonly=readonly,
             interactive=interactive,
             prompt=prompt,
             authorize_tools=gated,
             timeout_seconds=self._timeout_seconds,
             metadata={
+                **({SESSION_RUNNER_KEY: owner} if (owner := self._session_id(session.executor_session_id)[0]) else {}),
                 "session_id": session.session_id,
                 "correlation_key": session.correlation_key,
                 "event_ids": [ev.event_id for ev in events],
@@ -271,10 +280,27 @@ class RunnerExecutorBridge:
                 prompt=_approval_prompt(request_id, deferred),
                 session_checkpoint=deferred.dump(),
                 session_id=session.session_id,
-                executor_session_id=result.executor_session_id or session.executor_session_id,
+                executor_session_id=self._owned(result) or session.executor_session_id,
                 telemetry=run_telemetry(result),
             )
-        return self._translate(result, session, events)
+        outcome = self._translate(result, session, events)
+        if self._session_owners and outcome.executor_session_id is not None:
+            outcome = replace(outcome, executor_session_id=self._owned(result))
+        return outcome
+
+    def _session_id(self, stored: str | None) -> tuple[str | None, str | None]:
+        if not self._session_owners or stored is None:
+            return None, stored
+        owner, sep, bare = stored.partition("@")
+        if not sep or not _RUNNER_ID_RE.fullmatch(owner):
+            return None, stored
+        return owner, bare
+
+    def _owned(self, result: RunResult) -> str | None:
+        sid = result.executor_session_id
+        if not self._session_owners or sid is None:
+            return sid
+        return f"{result.runner_id}@{sid}"
 
     def _prepare_request(self, req: RunRequest, events: Sequence[Event], session: SessionRef) -> RunRequest:
         return req
@@ -296,27 +322,41 @@ class RunnerExecutorBridge:
                 if result.status != "refused" or result.error_kind != "rate_limit":
                     return result
                 if remaining <= 0:
-                    if self._fallback is None:
+                    # workspace_busy: this very workspace is running on a node; a second copy here would race it.
+                    if self._fallback is None or (result.error_summary or "").startswith("workspace_busy"):
                         return result
-                    return await self._run_fallback(req, authorizer, result.error_summary or "no free slot")
+                    return await self._run_fallback(req, authorizer, result.error_summary or "no free slot", stop)
             except (NoEligibleRunnerError, NodeAffinityOfflineError) as exc:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
-                    if self._fallback is None:
+                    # A workspace bound to a node holds commits only that node has: it waits for that node alone.
+                    if self._fallback is None or isinstance(exc, (AffinityBusyError, NodeAffinityOfflineError)):
                         raise
-                    return await self._run_fallback(req, authorizer, str(exc))
+                    return await self._run_fallback(req, authorizer, str(exc), stop)
             if await _set_within(stop, min(_NODE_POLL_SECONDS, remaining)):
                 raise RunCancelled("interrupted while waiting for a runner node")
 
-    async def _run_fallback(self, req: RunRequest, authorizer: ToolAuthorizer | None, why: str) -> RunResult:
+    async def _run_fallback(
+        self, req: RunRequest, authorizer: ToolAuthorizer | None, why: str, stop: asyncio.Event,
+    ) -> RunResult:
         assert self._fallback is not None
         if not req.readonly:
             raise RuntimeError(f"run {req.run_id} is writable; only read-only runs fall back to this host")
+        owner = req.metadata.get(SESSION_RUNNER_KEY)
+        if req.executor_session_id is not None and owner is not None and owner != self._fallback_runner_id:
+            req = replace(req, executor_session_id=None)
         print(f"[hibernaut] [runner] run {req.run_id} ({req.executor_id}) runs on this host: {why}",
               file=sys.stderr, flush=True)
-        if authorizer is None:
-            return await self._fallback.run(req)
-        return await self._fallback.run(req, authorizer=authorizer)
+        while True:
+            if authorizer is None:
+                result = await self._fallback.run(req)
+            else:
+                result = await self._fallback.run(req, authorizer=authorizer)
+            # This host's slots are taken by other fallen-back Runs: wait for one, as long as no new event arrives.
+            if result.status != "refused" or result.error_kind != "rate_limit":
+                return result
+            if await _set_within(stop, _NODE_POLL_SECONDS):
+                raise RunCancelled("interrupted while waiting for a slot on this host")
 
     async def _try_interrupt(self, run_id: str, reason: InterruptReason) -> bool:
         # The Run is on one of them, and only that one knows its run_id.

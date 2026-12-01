@@ -157,10 +157,14 @@ def build_runtime(
 class RunnerHandle:
     # One per process and shared by every config generation: a reload hands it on, so the Runs of a retired pool and of
     # the next one go through the same daemon or hub.
-    def __init__(self, link: RunnerLinkConfig, port: RunnerPort, fallback: RunnerPort | None = None) -> None:
+    def __init__(
+        self, link: RunnerLinkConfig, port: RunnerPort, fallback: RunnerPort | None = None, *, nodes: bool = False,
+    ) -> None:
         self._link = link
         self._port = port
         self._fallback = fallback
+        # Runs may land on different machines (relay nodes, this host's fallback).
+        self._nodes = nodes
         self._closed = False
         self.started = False
 
@@ -180,6 +184,8 @@ class RunnerHandle:
             node_wait_seconds=self._link.node_wait_seconds,
             readonly=self._link.readonly_only,
             fallback=self._fallback,
+            fallback_runner_id=self._link.runner_id if self._fallback is not None else None,
+            session_owners=self._nodes,
         )
 
     def apply(self, config: HibernautConfig) -> None:
@@ -273,7 +279,7 @@ class RelayRunnerHandle(RunnerHandle):
             if self._fallback_daemon is not None
             else None
         )
-        super().__init__(link, self._hub, fallback)
+        super().__init__(link, self._hub, fallback, nodes=True)
 
     def apply(self, config: HibernautConfig) -> None:
         if self._fallback_daemon is not None:

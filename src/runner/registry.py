@@ -21,6 +21,11 @@ class NoEligibleRunnerError(RuntimeError):
     pass
 
 
+class AffinityBusyError(NoEligibleRunnerError):
+    # The workspace is bound to a node that is online but has no free slot: the run waits for that node only.
+    pass
+
+
 class WorkspaceAffinityStore:
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path
@@ -265,7 +270,7 @@ class RunnerRouter:
             if rec is not None and rec.online and bound not in excluded and self._matches(rec, req):
                 if rec.effective_available > 0:
                     return bound
-                raise NoEligibleRunnerError(f"affinity runner {bound!r} has no available slots")
+                raise AffinityBusyError(f"affinity runner {bound!r} has no available slots")
             # 2A: Write tasks (and local-dependent readonly tasks) strictly wait for their affinity node.
             if not (req.readonly and req.remote_readonly_ok):
                 raise NodeAffinityOfflineError(bound, req.work_key)
