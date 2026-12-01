@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
-from agent_runtime.adapters.executor_cli.executor import CLITemplate, render_cli_args
+from agent_runtime.adapters.executor_cli.executor import CLICall, CLITemplate, PromptTooLong, render_cli_call
 from agent_runtime.adapters.executor_cli.orca import (
     OrcaCommandTerminal,
     TerminalRun,
@@ -226,10 +226,11 @@ class CLIReviewer:
         subject: str, slot: TurnSlot | None = None, label: str = _FIRST_TURN, before: str = "",
     ) -> str:
         t = self._template
+        call = self._call(prompt)
         try:
             run = await terminal.run(
                 title=terminal_title(t.name, CODE_REVIEWER_ROLE, subject), workdir=workdir,
-                argv=[t.command, *render_cli_args(t.args, prompt=prompt, review_schema=_COMPACT_SCHEMA)],
+                argv=[t.command, *call.argv], stdin=call.stdin,
                 env=t.env,
                 timeout_seconds=t.timeout_seconds, is_interrupted=caps.is_interrupted,
                 slot=slot, slot_label=label, slot_extra={"before": before},
@@ -245,22 +246,32 @@ class CLIReviewer:
 
     async def _run_subprocess(self, prompt: str, workdir: Path, caps: RunCapabilities) -> str:
         t = self._template
+        call = self._call(prompt)
+        stdin = asyncio.subprocess.DEVNULL if call.stdin is None else asyncio.subprocess.PIPE
         try:
             proc = await asyncio.create_subprocess_exec(
-                t.command, *render_cli_args(t.args, prompt=prompt, review_schema=_COMPACT_SCHEMA),
+                t.command, *call.argv,
                 cwd=str(workdir), env={**os.environ, **t.env},
-                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                stdin=stdin, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             )
         except OSError as exc:
             raise ReviewAborted(f"{t.name}: cannot start '{t.command}': {exc.strerror or exc}") from exc
+        data = None if call.stdin is None else call.stdin.encode()
         try:
             stdout, stderr = await supervise(
-                proc, proc.communicate(), is_interrupted=caps.is_interrupted,
+                proc, proc.communicate(data), is_interrupted=caps.is_interrupted,
                 timeout_seconds=t.timeout_seconds, poll_interval=self._poll,
             )
         except ProcessTimeout as exc:
             raise ReviewAborted(f"{t.name}: '{t.command}' timed out after {t.timeout_seconds:g}s") from exc
         return self._stdout(proc.returncode, stdout, stderr)
+
+    def _call(self, prompt: str) -> CLICall:
+        t = self._template
+        try:
+            return render_cli_call(t.args, prompt=prompt, prompt_via=t.prompt_via, review_schema=_COMPACT_SCHEMA)
+        except PromptTooLong as exc:
+            raise ReviewAborted(f"{t.name}: {exc}") from exc
 
     def _stdout(self, code: int | None, stdout: bytes, stderr: bytes) -> str:
         t = self._template

@@ -39,6 +39,9 @@ args = ["-p", "{prompt}", "--output-format", "json"]
 # 可选：当 session.executor_id == "claude" 且存在 executor_session_id 时，自动使用原生会话续接参数
 resume_args = ["-p", "{prompt}", "--resume", "{executor_session_id}", "--output-format", "json"]
 timeout_seconds = 300.0
+# 可选：提示词怎么交给 CLI。stdin（默认）：单独一项 "{prompt}" 从参数里去掉，提示词写进 stdin；没写 "{prompt}" 时同样走 stdin。
+# Linux 限制单个参数不超过 128 KiB，评审提示词带整份 diff 会超。CLI 读不了 stdin 时写 argv（内置 dsh 模板就是）。
+# prompt_via = "stdin"
 # 可选：透传本地模型网关（如 yetone/magpie）所需环境变量
 # [executors.claude.env]
 # ANTHROPIC_BASE_URL = "http://127.0.0.1:8787"
@@ -392,6 +395,25 @@ issue_link = "refs"             # 任务来自 GitHub Issue 时 PR 正文开头�
 # Hibernaut 调用前剥离 GH_TOKEN / GITHUB_TOKEN 等变量，进程里不持有 token。
 git_command = "git"
 gh_command = "gh"
+
+# 可选：项目 Steward 的 release_tag（打 c* / v* tag 部署，见 README 配置表）。写了 pretest_inbox 时，预发布健康后向它投一张测试单，
+# payload.test 写明这次测哪个环境、哪个 tag，报告投回哪里（<项目主 Inbox>:pretest-<tag>，由项目 Steward 分拣）；不写 = 不测。
+# [projects.hibernaut.release]
+# staging_health_url = "https://pre.example.com/health"
+# production_health_url = "https://example.com/health"
+# production_approvers = ["ou_xxx"]
+# pretest_inbox = "sys:exploratory-testing"   # 须有下面这样的绑定；旧键 pretest_bot（Orca bot）只在没写本项时照旧交 bot
+#
+# 测试角色：一个命令执行器，在自己的目录里收测试单（最后一个参数是含 ## events 的提示），用无头浏览器测、出报告、投回 report_inbox。
+# [executors.exploratory-tester]
+# command = "/usr/bin/python3"
+# args = ["/absolute/path/to/workspace/runtime/tools/exploratory_testing/exploratory_tester.py"]
+# timeout_seconds = 7200.0
+# [[runtime.inbox_bindings]]
+# pattern = "sys:exploratory-testing"
+# default_agent = "exploratory-tester"
+# agents = ["exploratory-tester"]
+# workdir = "/absolute/path/to/tester-state"   # 可写，只给这一个 Inbox
 
 # 可选：handoff = "peer" 的项目所用的 ccpeer 接收端（launchd 常驻，见 deploy/ccpeer/README.md；hb 只读它的收件箱，不启动它）。
 # 任务、返工、跟进以 peer 消息发给 Orca 终端里的 Claude Code 会话，会话用 SendMessage 把结果 JSON 发回这个名字。

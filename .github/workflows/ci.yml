@@ -5,6 +5,10 @@ on:
     branches: ["main"]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   plan:
     runs-on: ubuntu-latest
@@ -27,43 +31,31 @@ jobs:
           matrix=$(python3 -m scripts.ci_test_matrix "${args[@]}")
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
-  checks:
-    needs: plan
+  static-gates:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    name: Checks ${{ matrix.lane }}
+    name: Static Gates
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-      - uses: actions/setup-python@v5
+          fetch-depth: 1
+      - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-      - name: Cache dev virtualenv and pyright
-        id: venv-cache
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+      - name: Cache pyright runtime
         uses: actions/cache@v4
         with:
-          path: |
-            .venv
-            ~/.cache/pyright-python
-          key: venv-${{ runner.os }}-py312-${{ hashFiles('pyproject.toml') }}
+          path: ~/.cache/pyright-python
+          key: pyright-${{ runner.os }}-py312-${{ hashFiles('uv.lock') }}
+          restore-keys: |
+            pyright-${{ runner.os }}-py312-
       - name: Install dev dependencies
-        if: steps.venv-cache.outputs.cache-hit != 'true'
-        run: |
-          python -m venv .venv
-          .venv/bin/pip install --disable-pip-version-check -e ".[dev]"
-      - name: Run checks
-        env:
-          LANE: ${{ matrix.lane }}
-          MODE: ${{ matrix.mode }}
-          TEST_ARGS: ${{ toJSON(matrix.args) }}
+        run: uv sync --locked --extra dev
+      - name: Run static gates
         run: |
           set -euo pipefail
           export PATH="$PWD/.venv/bin:$PATH"
-          jq -r '.[]' <<< "$TEST_ARGS" > "$RUNNER_TEMP/pytest-args"
-          mapfile -t args < "$RUNNER_TEMP/pytest-args"
 
           run_gate() {
             local label=$1 start=$SECONDS
@@ -75,19 +67,10 @@ jobs:
           }
 
           pids=()
-          labels=()
-          if [[ "$LANE" == 1 ]]; then
-            run_gate imports lint-imports & pids+=($!)
-            run_gate lint ruff check --output-format=github & pids+=($!)
-            run_gate types pyright & pids+=($!)
-            labels+=(imports lint types)
-          fi
-          case "$MODE" in
-            parallel) run_gate pytest pytest -n auto --dist worksteal -v "${args[@]}" & pids+=($!); labels+=(pytest) ;;
-            serial) run_gate pytest pytest -v "${args[@]}" & pids+=($!); labels+=(pytest) ;;
-            skip) echo "No tests affected." >> "$GITHUB_STEP_SUMMARY" ;;
-            *) exit 1 ;;
-          esac
+          labels=(imports lint types)
+          run_gate imports lint-imports & pids+=($!)
+          run_gate lint ruff check --output-format=github & pids+=($!)
+          run_gate types pyright & pids+=($!)
 
           rc=0
           for pid in "${pids[@]}"; do wait "$pid" || rc=$?; done
@@ -100,13 +83,54 @@ jobs:
           done
           exit "$rc"
 
+  checks:
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    name: Checks ${{ matrix.lane }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+      - name: Install dev dependencies
+        run: uv sync --locked --extra dev
+      - name: Run tests
+        env:
+          MODE: ${{ matrix.mode }}
+          TEST_ARGS: ${{ toJSON(matrix.args) }}
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/.venv/bin:$PATH"
+          jq -r '.[]' <<< "$TEST_ARGS" > "$RUNNER_TEMP/pytest-args"
+          mapfile -t args < "$RUNNER_TEMP/pytest-args"
+
+          start=$SECONDS
+          rc=0
+          case "$MODE" in
+            parallel) pytest -n auto --dist worksteal -v "${args[@]}" || rc=$? ;;
+            serial) pytest -v "${args[@]}" || rc=$? ;;
+            skip) echo "No tests affected." >> "$GITHUB_STEP_SUMMARY"; exit 0 ;;
+            *) exit 1 ;;
+          esac
+
+          echo -e "Gate | Duration | Exit code\n--- | ---: | ---:\npytest | $((SECONDS - start)) s | $rc" >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
   gates:
-    needs: [plan, checks]
+    needs: [plan, static-gates, checks]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Require successful selection and all checks
+      - name: Require successful selection, static gates, and all checks
         env:
           PLAN: ${{ needs.plan.result }}
+          STATIC_GATES: ${{ needs.static-gates.result }}
           CHECKS: ${{ needs.checks.result }}
-        run: '[[ "$PLAN" == success && "$CHECKS" == success ]]'
+        run: '[[ "$PLAN" == success && "$STATIC_GATES" == success && "$CHECKS" == success ]]'

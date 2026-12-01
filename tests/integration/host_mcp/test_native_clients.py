@@ -101,15 +101,15 @@ async def native_call(client, mode, env, cwd, profile, *, extra_args=()):
     # Supply the operator's control input over a pipe, in place of a keyboard or a paid model turn.
     args += ["-c", "developer_instructions={prompt}"] if client == "codex" else ["--append-system-prompt", "{prompt}"]
     cfg = parse_config({"runtime": {"host_mcp_profile": str(profile)},
-                        "executors": {client: {"command": client, "args": args, "env": env}}})
+                        "executors": {client: {"command": client, "args": args, "env": env, "prompt_via": "argv"}}})
     executor = LocalCLIExecutor(worktree_manager=Mock(), inbox_checkout_map={}, templates=cfg.executors,
                                 default_executor=client, bound_workdir=cwd, host_mcp_profile=cfg.runtime.host_mcp_profile)
     spawn = asyncio.create_subprocess_exec
 
     async def with_input(*argv, **kwargs):
         # Inherit only the isolated test environment, including for HB-managed children.
-        kwargs["env"] = env
-        return await spawn(*argv, **kwargs, stdin=asyncio.subprocess.PIPE)
+        kwargs.update(env=env, stdin=asyncio.subprocess.PIPE)
+        return await spawn(*argv, **kwargs)
 
     async def control(proc, **kwargs):
         try:

@@ -26,7 +26,7 @@ from agent_runtime.adapters.executor_cli.claude_code import (
     parse_launchers,
     parse_profile,
 )
-from agent_runtime.adapters.executor_cli.executor import CLI_TERMINALS, DEFAULT_CLI_TEMPLATES, CLITemplate
+from agent_runtime.adapters.executor_cli.executor import CLI_TERMINALS, DEFAULT_CLI_TEMPLATES, PROMPT_VIAS, CLITemplate
 from agent_runtime.adapters.executor_cli.orca import registered_checkout
 from agent_runtime.adapters.executor_cli.peer_handoff import PeerHandoffConfig
 from agent_runtime.adapters.executor_cli.quota import parse_quota_errors
@@ -665,6 +665,22 @@ def _parse_timers(raw: object, runtime: RuntimeConfig, projects: Mapping[str, Pr
         result[name] = ConfiguredTimer(name, inbox, interval, cast(dict[str, Any], payload), enabled,
                                        _timer_start(item.get("start_at"), where))
     return tuple(result.values())
+
+
+def _validate_pretest_inboxes(runtime: RuntimeConfig, projects: Mapping[str, ProjectConfig]) -> None:
+    # Checked like a timer's target: a request queued where nothing is bound would stay pending for good.
+    router = ProjectRouter(projects.values())
+    for project in projects.values():
+        inbox = project.release.pretest_inbox if project.release is not None else ""
+        if not inbox:
+            continue
+        where = f"projects.{project.name}.release.pretest_inbox"
+        bound = runtime.workdir_binding(inbox)
+        if bound and bound.person_only:
+            raise ValueError(f"{where}: {inbox} has {'system_tools' if bound.system_tools else 'ops_tools'}")
+        owner = router.resolve(inbox)
+        if not bound and (not owner or (owner.inbox_bindings and not owner.route(inbox).binding)):
+            raise ValueError(f"{where} {inbox!r} has no binding")
 
 
 def _timer_start(raw: object, where: str) -> str | None:
@@ -1609,6 +1625,11 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
             raise ValueError(
                 f"executors.{name}: unsupported terminal {cli_terminal!r} (supported: {', '.join(CLI_TERMINALS)})"
             )
+        prompt_via = item.get("prompt_via", "stdin")
+        if prompt_via not in PROMPT_VIAS:
+            raise ValueError(
+                f"executors.{name}: unsupported prompt_via {prompt_via!r} (supported: {', '.join(PROMPT_VIAS)})"
+            )
         executors[str(name)] = CLITemplate(
             name=str(name),
             command=table_entry.text("command"),
@@ -1620,6 +1641,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
             terminal=cli_terminal,
             max_concurrency=_max_concurrency(f"executors.{name}", item),
             quota_errors=parse_quota_errors(f"executors.{name}", item.get("quota_errors")),
+            prompt_via=prompt_via,
         )
 
     agents: dict[str, AgentConfig] = {
@@ -1745,6 +1767,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     ))
     validate_workdir_bindings(runtime.inbox_bindings, projects.values(),
                               {name: role.workdir for name, role in roles.items() if role.workdir})
+    _validate_pretest_inboxes(runtime, projects)
 
     for where, limit in (
         *((f"executors.{n}", e.max_concurrency) for n, e in {**executors, **roles}.items()),
