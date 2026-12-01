@@ -598,14 +598,51 @@ def _whole_number(raw: object) -> str:
     return str(int(raw)) if isinstance(raw, int) or raw.is_integer() else ""
 
 
-def git_output(workdir: Path, *args: str, env: Mapping[str, str] | None = None) -> str:
+def git_bytes(workdir: Path, *args: str, env: Mapping[str, str] | None = None) -> bytes:
     proc = subprocess.run(
-        ["git", *args], cwd=str(workdir), capture_output=True, text=True, check=False,
+        ["git", *args], cwd=str(workdir), capture_output=True, check=False,
         env=dict(env) if env is not None else None,
     )
     if proc.returncode != 0:
-        raise ReviewAborted(f"git {' '.join(args[:2])} failed in {workdir}: {proc.stderr.strip()[:500]}")
+        stderr = proc.stderr.decode("utf-8", "replace").strip()[:500]
+        raise ReviewAborted(f"git {' '.join(args[:2])} failed in {workdir}: {stderr}")
     return proc.stdout
+
+
+def git_output(workdir: Path, *args: str, env: Mapping[str, str] | None = None) -> str:
+    # Replaced, not strict: file content in git's output need not be UTF-8.
+    return git_bytes(workdir, *args, env=env).decode("utf-8", "replace")
+
+
+BINARY_OMITTED = "[binary or non-UTF-8 file, content omitted]"
+_FILE_START = re.compile(rb"^diff --git ", re.M)
+_HUNKS_START = re.compile(rb"^(--- |@@ |Binary files |GIT binary patch)", re.M)
+
+
+def review_diff(workdir: Path, *args: str) -> str:
+    # `git diff <args>` for a prompt: a file whose part is not UTF-8 text (a NUL, or bytes such as a PNG signature git
+    # took for text) keeps its header lines and gets one placeholder line instead of its content.
+    raw = git_bytes(workdir, "diff", *args)
+    starts = [m.start() for m in _FILE_START.finditer(raw)] or [0]
+    parts = [raw[:starts[0]], *(raw[a:b] for a, b in zip(starts, [*starts[1:], len(raw)]))]
+    out: list[str] = []
+    for part in parts:
+        text = _utf8_text(part)
+        if text is None:
+            hunks = _HUNKS_START.search(part)
+            header = part[: hunks.start()] if hunks else part.split(b"\n", 1)[0] + b"\n"
+            text = f"{header.decode('utf-8', 'replace')}{BINARY_OMITTED}\n"
+        out.append(text)
+    return "".join(out)
+
+
+def _utf8_text(data: bytes) -> str | None:
+    if b"\0" in data:
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
 
 
 def git_paths(workdir: Path, *args: str) -> list[str]:
@@ -635,7 +672,7 @@ def worktree_fingerprint(workdir: Path) -> str:
 
 def snapshot_diff(workdir: Path, before: str, after: str) -> str:
     # Fingerprints are "<head>:<tree>"; their tree objects stay in the object store, so two snapshots diff directly.
-    diff = git_output(workdir, "diff", before.split(":", 1)[1], after.split(":", 1)[1])
+    diff = review_diff(workdir, before.split(":", 1)[1], after.split(":", 1)[1])
     if len(diff) > _MAX_DIFF_CHARS:
         diff = diff[:_MAX_DIFF_CHARS] + f"\n[diff truncated at {_MAX_DIFF_CHARS} characters]"
     return diff
@@ -657,7 +694,7 @@ def _collect_diff(workdir: Path, base_ref: str) -> tuple[str, list[str]]:
     commits = git_output(workdir, "log", "--oneline", f"{base}..HEAD").strip()
     stat = git_output(workdir, "diff", "--stat", base).strip()
     untracked = git_output(workdir, "ls-files", "--others", "--exclude-standard").strip()
-    diff = git_output(workdir, "diff", base)
+    diff = review_diff(workdir, base)
     # -z: raw NUL-separated names; the default output quotes non-ASCII paths, which no glob would match.
     changed = git_paths(workdir, "diff", "--name-only", "--no-relative", "-z", base)
     changed += git_paths(workdir, "ls-files", "--others", "--exclude-standard", "--full-name", "-z")
