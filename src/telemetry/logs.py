@@ -1,0 +1,225 @@
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sys
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
+from datetime import UTC, datetime
+from typing import IO, Any, cast
+
+from telemetry.scrub import clip_message, scrub_text
+
+DEFAULT_MAX_MESSAGE_CHARS = 500
+CONTEXT_FIELDS: tuple[str, ...] = (
+    "inbox_id",
+    "session_id",
+    "run_id",
+    "event_id",
+    "project_key",
+)
+
+_CONTEXT: ContextVar[dict[str, str]] = ContextVar("hibernaut_log_context", default={})
+
+
+def current_log_context() -> dict[str, str]:
+    return dict(_CONTEXT.get())
+
+
+def clear_log_context() -> None:
+    _CONTEXT.set({})
+
+
+@contextmanager
+def log_context(**fields: str | None) -> Generator[None, None, None]:
+    unknown = [k for k in fields if k not in CONTEXT_FIELDS]
+    if unknown:
+        raise ValueError(f"unsupported log context fields: {', '.join(sorted(unknown))}")
+    merged = dict(_CONTEXT.get())
+    for key, value in fields.items():
+        if value is None or value == "":
+            merged.pop(key, None)
+        else:
+            merged[key] = str(value)
+    token: Token[dict[str, str]] = _CONTEXT.set(merged)
+    try:
+        yield
+    finally:
+        _CONTEXT.reset(token)
+
+
+def _utc_iso_ms(created: float) -> str:
+    dt = datetime.fromtimestamp(created, tz=UTC)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+
+
+def _record_event(record: logging.LogRecord) -> str:
+    raw = getattr(record, "hb_event", None)
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return f"{record.name}.{record.levelname.lower()}"
+
+
+def _clean_fields(
+    record: logging.LogRecord,
+    *,
+    service: str,
+    secrets: tuple[str, ...],
+    max_message_chars: int,
+) -> dict[str, Any]:
+    raw_msg = record.getMessage()
+    if record.exc_info and record.exc_info[1] is not None:
+        exc = record.exc_info[1]
+        exc_line = f"{type(exc).__name__}: {exc}"
+        raw_msg = f"{raw_msg} | {exc_line}" if raw_msg else exc_line
+    safe_msg = clip_message(scrub_text(raw_msg, secrets=secrets), limit=max_message_chars)
+
+    entry: dict[str, Any] = {
+        "ts": _utc_iso_ms(record.created),
+        "level": record.levelname,
+        "service": service,
+        "event": _record_event(record),
+        "msg": safe_msg,
+    }
+
+    ctx = _CONTEXT.get()
+    for key in CONTEXT_FIELDS:
+        val = getattr(record, f"hb_{key}", None)
+        if not isinstance(val, str) or not val:
+            val = ctx.get(key)
+        if isinstance(val, str) and val:
+            entry[key] = val
+
+    duration_ms = getattr(record, "hb_duration_ms", None)
+    if isinstance(duration_ms, (int, float)) and not isinstance(duration_ms, bool):
+        entry["duration_ms"] = round(float(duration_ms), 2)
+
+    err_kind = getattr(record, "hb_err_kind", None)
+    if isinstance(err_kind, str) and err_kind.strip():
+        entry["err_kind"] = err_kind.strip()
+
+    extra_fields = getattr(record, "hb_fields", None)
+    if isinstance(extra_fields, Mapping):
+        typed_extra = cast(Mapping[object, object], extra_fields)
+        for raw_k, raw_v in typed_extra.items():
+            k = str(raw_k)
+            if k in entry or raw_v is None:
+                continue
+            if isinstance(raw_v, (int, float, bool)):
+                entry[k] = raw_v
+            else:
+                entry[k] = clip_message(
+                    scrub_text(str(raw_v), secrets=secrets),
+                    limit=max_message_chars,
+                )
+    return entry
+
+
+class JsonLogFormatter(logging.Formatter):
+    def __init__(
+        self,
+        *,
+        service: str,
+        secrets: Sequence[str] = (),
+        max_message_chars: int = DEFAULT_MAX_MESSAGE_CHARS,
+    ) -> None:
+        super().__init__()
+        self._service = service
+        self._secrets = tuple(s for s in secrets if s)
+        self._max_message_chars = max_message_chars
+
+    def format(self, record: logging.LogRecord) -> str:
+        payload = _clean_fields(
+            record,
+            service=self._service,
+            secrets=self._secrets,
+            max_message_chars=self._max_message_chars,
+        )
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+class TextLogFormatter(logging.Formatter):
+    def __init__(
+        self,
+        *,
+        service: str,
+        secrets: Sequence[str] = (),
+        max_message_chars: int = DEFAULT_MAX_MESSAGE_CHARS,
+    ) -> None:
+        super().__init__()
+        self._service = service
+        self._secrets = tuple(s for s in secrets if s)
+        self._max_message_chars = max_message_chars
+
+    def format(self, record: logging.LogRecord) -> str:
+        payload = _clean_fields(
+            record,
+            service=self._service,
+            secrets=self._secrets,
+            max_message_chars=self._max_message_chars,
+        )
+        parts = [
+            str(payload["ts"]),
+            str(payload["level"]),
+            f"[{payload['service']}]",
+            str(payload["event"]),
+        ]
+        for key in (*CONTEXT_FIELDS, "duration_ms", "err_kind"):
+            if key in payload:
+                parts.append(f"{key}={payload[key]}")
+        parts.append(f"- {payload['msg']}")
+        return " ".join(parts)
+
+
+def configure_logging(
+    service: str,
+    *,
+    level: str | int | None = None,
+    log_format: str | None = None,
+    secrets: Sequence[str] = (),
+    stream: IO[str] | None = None,
+    max_message_chars: int = DEFAULT_MAX_MESSAGE_CHARS,
+) -> logging.Handler:
+    fmt_name = (log_format or os.environ.get("HB_LOG_FORMAT", "json")).strip().lower()
+    if fmt_name not in ("json", "text"):
+        raise ValueError(f"unsupported log format {fmt_name!r}; expected 'json' or 'text'")
+
+    resolved_level: str | int = (
+        level if level is not None else os.environ.get("HB_LOG_LEVEL", "INFO").strip().upper()
+    )
+    formatter: logging.Formatter = (
+        JsonLogFormatter(service=service, secrets=secrets, max_message_chars=max_message_chars)
+        if fmt_name == "json"
+        else TextLogFormatter(service=service, secrets=secrets, max_message_chars=max_message_chars)
+    )
+    handler = logging.StreamHandler(stream if stream is not None else sys.stderr)
+    handler.setFormatter(formatter)
+
+    root = logging.getLogger()
+    root.handlers.clear()
+    root.addHandler(handler)
+    root.setLevel(resolved_level)
+    return handler
+
+
+def emit_event(
+    logger: logging.Logger,
+    level: int,
+    event: str,
+    msg: str,
+    *,
+    duration_ms: float | None = None,
+    err_kind: str | None = None,
+    fields: Mapping[str, Any] | None = None,
+    exc_info: bool = False,
+) -> None:
+    extra: dict[str, Any] = {"hb_event": event}
+    if duration_ms is not None:
+        extra["hb_duration_ms"] = duration_ms
+    if err_kind is not None:
+        extra["hb_err_kind"] = err_kind
+    if fields is not None:
+        extra["hb_fields"] = dict(fields)
+    logger.log(level, msg, extra=extra, exc_info=exc_info)
