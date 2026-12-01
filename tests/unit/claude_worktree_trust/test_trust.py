@@ -2,16 +2,17 @@
 starts, without losing anything else in that file."""
 import json
 import os
-from pathlib import Path
-
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
+from agent_runtime.adapters.executor_cli import claude_gate
 from agent_runtime.adapters.executor_cli.claude_gate import (
     LOCK_STALE_SECONDS,
     ConfigLockBusy,
+    ConfigLockLost,
     claude_config_file,
     config_lock,
     trust_folder,
@@ -148,4 +149,98 @@ def test_a_busy_lock_gives_up_without_writing(tmp_path: Path) -> None:
     (tmp_path / ".claude.json.lock").mkdir()
     with pytest.raises(ConfigLockBusy):
         trust_folder(config, tmp_path, timeout=0.2)
+    assert config.read_text() == "{}"
+
+
+def test_a_folder_reached_through_a_symbolic_link_is_refused(tmp_path: Path) -> None:
+    config = tmp_path / ".claude.json"
+    config.write_text("{}")
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    link = tmp_path / "hb-task-1"
+    link.symlink_to(target)
+    result = trust_folder(config, link)
+    assert result.startswith("refused") and str(target) in result
+    assert config.read_text() == "{}"
+
+
+def _take_over(lock: Path) -> None:
+    # Another writer found the lock stale, removed it and made its own.
+    os.rmdir(lock)
+    os.mkdir(lock)
+
+
+def test_a_lock_lost_before_the_write_writes_nothing_and_keeps_the_new_holders_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / ".claude.json"
+    config.write_text("{}")
+    folder = tmp_path / "hb-task-1"
+    folder.mkdir()
+    lock = tmp_path / ".claude.json.lock"
+    chmod = os.chmod
+
+    def chmod_then_lose(path: Path, mode: int) -> None:
+        chmod(path, mode)
+        _take_over(lock)
+
+    monkeypatch.setattr(claude_gate.os, "chmod", chmod_then_lose)
+    with pytest.raises(ConfigLockLost):
+        trust_folder(config, folder)
+    monkeypatch.undo()
+    assert config.read_text() == "{}"
+    assert lock.is_dir()
+    assert [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
+
+
+def test_a_lock_someone_else_holds_now_is_not_removed_on_release(tmp_path: Path) -> None:
+    config = tmp_path / ".claude.json"
+    lock = tmp_path / ".claude.json.lock"
+    with config_lock(config) as held:
+        assert held.owned()
+        _take_over(lock)
+        assert not held.owned()
+        assert not held.renew()
+    assert lock.is_dir()
+
+
+def test_a_lock_whose_mtime_another_writer_set_is_not_owned(tmp_path: Path) -> None:
+    config = tmp_path / ".claude.json"
+    lock = tmp_path / ".claude.json.lock"
+    with config_lock(config) as held:
+        os.utime(lock, ns=(1_000_000_000, 1_000_000_000))
+        assert not held.owned()
+    assert lock.is_dir()
+
+
+def test_the_lock_is_renewed_while_held(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(claude_gate, "LOCK_RENEW_SECONDS", 0.05)
+    config = tmp_path / ".claude.json"
+    lock = tmp_path / ".claude.json.lock"
+    with config_lock(config) as held:
+        first = lock.stat().st_mtime_ns
+        time.sleep(0.3)
+        assert lock.stat().st_mtime_ns > first
+        assert held.owned()
+    assert not lock.exists()
+
+
+def test_a_stale_lock_that_cannot_be_removed_ends_at_the_deadline_with_a_warning(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / ".claude.json"
+    config.write_text("{}")
+    folder = tmp_path / "hb-task-1"
+    folder.mkdir()
+    lock = tmp_path / ".claude.json.lock"
+    lock.mkdir()
+    (lock / "pinned").write_text("")  # rmdir of a non-empty directory fails
+    old = time.time() - LOCK_STALE_SECONDS - 5
+    os.utime(lock, (old, old))
+    started = time.monotonic()
+    with pytest.raises(ConfigLockBusy):
+        trust_folder(config, folder, timeout=0.3)
+    assert time.monotonic() - started < 2
+    claude_gate._trust({"HOME": str(tmp_path)}, folder, timeout=0.3)  # pyright: ignore[reportPrivateUsage]
+    assert "WARNING" in capsys.readouterr().err
     assert config.read_text() == "{}"

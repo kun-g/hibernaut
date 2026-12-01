@@ -335,10 +335,11 @@ class OrcaVisibleRunner:
         liveness_interval: float = 5.0,
         peer: PeerHandoff | None = None,
         notify: Callable[[str, str], None] | None = None,
-        trust_check: Callable[[Path], str | None] | None = None,
+        trust_check: Callable[[Path, str], str | None] | None = None,
     ) -> None:
         self._bindings = bindings
-        # Linux only: why a workdir must not be marked trusted for Claude Code (None: it is a Hibernaut task worktree).
+        # Linux only: why a workdir must not be marked trusted for Claude Code, given the workspace key of the task
+        # the turn is for (None: it is that task's worktree, at the canonical path recorded when it was made).
         # Without a check nothing is marked.
         self._trust_check = trust_check
         self._roots = list(transcript_roots) if transcript_roots is not None else None
@@ -373,11 +374,13 @@ class OrcaVisibleRunner:
         slot: TurnSlot | None = None,
         slot_label: str = "turn",
         slot_extra: Mapping[str, Any] | None = None,
+        workspace: str | None = None,
     ) -> RoleReply:
         # One turn of a role conversation in a visible Orca terminal. With session_id the conversation bound to
         # that session continues (live terminal, else --resume); without it every call starts a fresh one.
         # With a slot (peer handoff only) the turn is recorded in the Run's directory and its wait can be detached;
         # a turn the slot recorded before a restart is waited on again, never sent twice.
+        # workspace is the workspaces-table key of the task whose worktree workdir is; without it nothing is trusted.
         workdir = Path(os.path.realpath(workdir))
         binding: TerminalBinding | None = None
         if session_id is not None and self._bindings is not None:
@@ -393,7 +396,7 @@ class OrcaVisibleRunner:
                 self._peer, profile, title=title, workdir=workdir, prompt=prompt, schema=schema,
                 schema_name=schema_name, role_args=role_args, is_interrupted=is_interrupted, session_id=session_id,
                 native=native, binding=binding, inbox_id=inbox_id, slot=slot, slot_label=slot_label,
-                slot_extra=slot_extra or {},
+                slot_extra=slot_extra or {}, workspace=workspace,
             )
         if binding is not None and binding.handle and binding.peer_socket:
             # A peer-handoff session has no handoff MCP server to fetch a turn from; it is ended and resumed with one.
@@ -423,7 +426,8 @@ class OrcaVisibleRunner:
                     native = native or str(uuid.uuid4())
                     continuation = ("--session-id", native) if fresh else ("--resume", native)
                     args = [*with_handoff(role_args, root), *continuation, "--name", title]
-                    handle, incarnation = await self._start(profile, title, workdir, turn, args, instruction)
+                    handle, incarnation = await self._start(profile, title, workdir, turn, args, instruction,
+                                                            workspace=workspace)
                     if session_id is not None:
                         binding = TerminalBinding(session_id=session_id, executor_id=profile.name, agent=ROLE_AGENT,
                                                   workdir=str(workdir), handle=handle, incarnation_id=incarnation,
@@ -472,6 +476,7 @@ class OrcaVisibleRunner:
         slot: TurnSlot | None = None,
         slot_label: str = "turn",
         slot_extra: Mapping[str, Any] | None = None,
+        workspace: str | None = None,
     ) -> RoleReply:
         # The task goes to the session as a peer message and the result comes back through the receiver's inbox, so
         # nothing the session needs lives in a directory this process owns.
@@ -512,7 +517,7 @@ class OrcaVisibleRunner:
                     args = [*with_peer_handoff(role_args), *continuation, "--name", title]
                     launched = time.time() - 1
                     handle, incarnation = await self._start(profile, title, workdir, turn, args, None,
-                                                            unset_extra=PEER_UNSET_ENV)
+                                                            unset_extra=PEER_UNSET_ENV, workspace=workspace)
                     if session_id is not None:
                         binding = TerminalBinding(session_id=session_id, executor_id=profile.name, agent=ROLE_AGENT,
                                                   workdir=str(workdir), handle=handle, incarnation_id=incarnation,
@@ -771,7 +776,7 @@ class OrcaVisibleRunner:
 
     async def _start(
         self, profile: ClaudeCodeProfile, title: str, workdir: Path, turn: Path, args: Sequence[str],
-        instruction: str | None, *, unset_extra: Sequence[str] = (),
+        instruction: str | None, *, unset_extra: Sequence[str] = (), workspace: str | None = None,
     ) -> tuple[str, str | None]:
         spec = {
             **session_gate(profile, unset_extra=unset_extra),
@@ -785,9 +790,13 @@ class OrcaVisibleRunner:
         if _marks_trust():
             # Claude Code on Linux prompts for every new worktree, and the prompt blocks the session (claude_gate.py).
             # The Mac's Claude Code has not asked for hb's worktrees, so its config is left alone there. Only a
-            # worktree Hibernaut made for a task is marked; an explicitly given directory never is.
-            refusal = ("no check of Hibernaut's worktrees is configured" if self._trust_check is None
-                       else await asyncio.to_thread(self._trust_check, workdir))
+            # worktree Hibernaut made for the task this turn is for is marked; an explicitly given directory never is.
+            if self._trust_check is None:
+                refusal = "no check of Hibernaut's worktrees is configured"
+            elif not workspace:
+                refusal = "the turn names no task workspace"
+            else:
+                refusal = await asyncio.to_thread(self._trust_check, workdir, workspace)
             if refusal is None:
                 spec["trust"] = str(workdir)
             else:

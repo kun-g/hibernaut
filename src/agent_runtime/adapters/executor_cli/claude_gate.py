@@ -125,49 +125,123 @@ def claude_config_file(env: dict[str, str]) -> Path:
     return Path(config_dir or home, f".claude{suffix}.json")
 
 
-# Claude Code guards its config with proper-lockfile: `mkdir <config>.lock`, a lock older than 10 s is stale and may be
-# taken over (its holder refreshes the mtime every 5 s). Taking the same lock keeps a running session's save and this
-# one from overwriting each other; inside it the file is read again, so neither side's keys are lost.
+# Claude Code guards its config with proper-lockfile: `mkdir <config>.lock`, a lock whose mtime is older than 10 s is
+# stale and may be taken over with `rmdir` (its holder refreshes the mtime every 5 s). Taking the same lock keeps a
+# running session's save and this one from overwriting each other; inside it the file is read again, so neither side's
+# keys are lost. The lock stays an empty directory (a file in it would make Claude Code's rmdir fail), so this holder
+# is known by the directory's inode and an mtime only it sets, renewed every second.
 LOCK_STALE_SECONDS = 10.0
 LOCK_TIMEOUT_SECONDS = 15.0
+LOCK_RENEW_SECONDS = 1.0
 
 
 class ConfigLockBusy(Exception):
     pass
 
 
-@contextlib.contextmanager
-def config_lock(config: Path, *, timeout: float = LOCK_TIMEOUT_SECONDS) -> Generator[None]:
-    lock = config.with_name(f"{config.name}.lock")
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            os.mkdir(lock)
-            break
-        except FileExistsError:
-            try:
-                stale = time.time() - lock.stat().st_mtime > LOCK_STALE_SECONDS
-            except FileNotFoundError:
-                continue
-            if stale:
-                with contextlib.suppress(OSError):
-                    os.rmdir(lock)
-                continue
+class ConfigLockLost(Exception):
+    pass
+
+
+class ConfigLock:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._ino = -1
+        self._mtime_ns = -1
+        self._guard = threading.Lock()
+        self._lost = False
+
+    def _stamp(self) -> None:
+        # An mtime nobody else writes: now, with this process's own nanoseconds below the millisecond.
+        stamp = time.time_ns() // 1_000_000 * 1_000_000 + (os.getpid() * 7919 + threading.get_ident()) % 999_983 + 1
+        os.utime(self.path, ns=(stamp, stamp))
+        self._mtime_ns = os.stat(self.path).st_mtime_ns
+
+    def acquire(self, timeout: float) -> None:
+        deadline = time.monotonic() + timeout
+        while True:
             if time.monotonic() >= deadline:
-                raise ConfigLockBusy(f"{lock} held for over {timeout:g}s") from None
-            time.sleep(0.02)
+                raise ConfigLockBusy(f"{self.path} not acquired within {timeout:g}s")
+            try:
+                os.mkdir(self.path)
+            except FileExistsError:
+                try:
+                    stale = time.time() - self.path.stat().st_mtime > LOCK_STALE_SECONDS
+                except FileNotFoundError:
+                    continue
+                if stale:
+                    # Taken over as Claude Code does; when the rmdir fails the deadline still ends the wait.
+                    with contextlib.suppress(OSError):
+                        os.rmdir(self.path)
+                time.sleep(0.02)
+                continue
+            self._ino = os.stat(self.path).st_ino
+            self._stamp()
+            return
+
+    def owned(self) -> bool:
+        with self._guard:
+            if self._lost:
+                return False
+            try:
+                st = os.stat(self.path)
+            except OSError:
+                self._lost = True
+                return False
+            if st.st_ino != self._ino or st.st_mtime_ns != self._mtime_ns:
+                self._lost = True
+            return not self._lost
+
+    def renew(self) -> bool:
+        with self._guard:
+            if self._lost:
+                return False
+            try:
+                st = os.stat(self.path)
+                if st.st_ino != self._ino or st.st_mtime_ns != self._mtime_ns:
+                    self._lost = True
+                    return False
+                self._stamp()
+            except OSError:
+                self._lost = True
+                return False
+            return True
+
+    def release(self) -> None:
+        # Removed only while still this holder's: a lock someone took over after it went stale is theirs.
+        if self.owned():
+            with contextlib.suppress(OSError):
+                os.rmdir(self.path)
+
+
+@contextlib.contextmanager
+def config_lock(config: Path, *, timeout: float = LOCK_TIMEOUT_SECONDS) -> Generator[ConfigLock]:
+    lock = ConfigLock(config.with_name(f"{config.name}.lock"))
+    lock.acquire(timeout)
+    done = threading.Event()
+
+    def keep() -> None:
+        while not done.wait(LOCK_RENEW_SECONDS) and lock.renew():
+            pass
+
+    renewer = threading.Thread(target=keep, daemon=True)
+    renewer.start()
     try:
-        yield
+        yield lock
     finally:
-        with contextlib.suppress(OSError):
-            os.rmdir(lock)
+        done.set()
+        renewer.join()
+        lock.release()
 
 
 def trust_folder(config: Path, folder: Path, *, timeout: float = LOCK_TIMEOUT_SECONDS) -> str:
     # Marks the folder trusted, as Orca does for the agents it launches itself. Claude Code on Linux asks about every
     # new worktree (a trusted parent does not count), and an unanswered prompt keeps the session from ever registering.
-    keys = list(dict.fromkeys([os.path.abspath(folder), os.path.realpath(folder)]))
-    with config_lock(config, timeout=timeout):
+    # Only the canonical path is recorded: a folder reached through a symbolic link is refused.
+    key = os.path.abspath(folder)
+    if os.path.realpath(key) != key:
+        return f"refused ({key} resolves to {os.path.realpath(key)})"
+    with config_lock(config, timeout=timeout) as lock:
         try:
             raw: object = json.loads(config.read_text(encoding="utf-8"))
             mode = config.stat().st_mode & 0o777
@@ -180,12 +254,11 @@ def trust_folder(config: Path, folder: Path, *, timeout: float = LOCK_TIMEOUT_SE
         if not isinstance(projects, dict):
             return "refused"
         entries = cast(dict[str, Any], projects)
-        if any(isinstance(entries.get(k), dict) and entries[k].get("hasTrustDialogAccepted") is True for k in keys):
+        found: object = entries.get(key)
+        entry = cast(dict[str, Any], found) if isinstance(found, dict) else {}
+        if entry.get("hasTrustDialogAccepted") is True:
             return "unchanged"
-        for key in keys:
-            entry = entries.get(key)
-            entries[key] = ({**entry, "hasTrustDialogAccepted": True} if isinstance(entry, dict)
-                            else {"hasTrustDialogAccepted": True})
+        entries[key] = {**entry, "hasTrustDialogAccepted": True}
         data["projects"] = entries
         # Same directory and mode, then one rename: a reader never sees a half-written file.
         tmp = config.with_name(f"{config.name}.hibernaut-{os.getpid()}-{threading.get_ident()}.tmp")
@@ -194,6 +267,9 @@ def trust_folder(config: Path, folder: Path, *, timeout: float = LOCK_TIMEOUT_SE
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 stream.write(json.dumps(data, indent=2) + "\n")
             os.chmod(tmp, mode)
+            # A lock lost meanwhile (taken over as stale) means another writer may be in the file: write nothing.
+            if not lock.owned():
+                raise ConfigLockLost(f"{lock.path} is no longer held by this writer")
             os.replace(tmp, config)
         except BaseException:
             tmp.unlink(missing_ok=True)
@@ -201,16 +277,17 @@ def trust_folder(config: Path, folder: Path, *, timeout: float = LOCK_TIMEOUT_SE
     return "granted"
 
 
-def _trust(env: dict[str, str], folder: Path) -> None:
+def _trust(env: dict[str, str], folder: Path, *, timeout: float = LOCK_TIMEOUT_SECONDS) -> None:
     config = claude_config_file(env)
     try:
-        result = trust_folder(config, folder)
-    except (OSError, ValueError, ConfigLockBusy) as exc:
+        result = trust_folder(config, folder, timeout=timeout)
+    except (OSError, ValueError, ConfigLockBusy, ConfigLockLost) as exc:
         result = f"failed ({type(exc).__name__}: {exc})"
-    if result != "unchanged":
+    if result == "granted":
+        print(f"[hibernaut] trust for {folder} in {config}: granted", flush=True)
+    elif result != "unchanged":
         # Not fatal: without trust Claude Code shows its prompt and Hibernaut reports that it never registered.
-        print(f"[hibernaut] trust for {folder} in {config}: {result}", file=sys.stderr if result != "granted" else sys.stdout,
-              flush=True)
+        print(f"[hibernaut] WARNING: trust for {folder} in {config}: {result}", file=sys.stderr, flush=True)
 
 
 def _probe(argv: list[str], env: dict[str, str], timeout: float, lease: Path,

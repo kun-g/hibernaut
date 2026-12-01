@@ -1253,8 +1253,8 @@ def build_daemon_from_config(
         # Instantiate all configured [executors.<id>] per project so AgentWorker can sticky-route.
         # Role executors are rebuilt with each config reload, so the next run uses the new profile and launcher.
         terminal_bindings = SQLiteTerminalBindingStore(daemon.db)
-        def _trust_check(workdir: Path) -> str | None:
-            return task_worktree_refusal(daemon.workspaces, workdir)
+        def _trust_check(workdir: Path, workspace: str) -> str | None:
+            return task_worktree_refusal(daemon.workspaces, workdir, workspace)
 
         terminal_runner = OrcaVisibleRunner(bindings=terminal_bindings, trust_check=_trust_check)
 

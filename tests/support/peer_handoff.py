@@ -263,11 +263,13 @@ class PeerCase(unittest.IsolatedAsyncioTestCase):
                                  timeout_seconds=20.0)
 
     async def converse(self, runner: OrcaVisibleRunner | None = None, *, session_id: str | None = "sess-1",
-                       prompt: str = "## Task requirements\ndivide must reject a zero divisor"):
+                       prompt: str = "## Task requirements\ndivide must reject a zero divisor",
+                       workspace: str | None = None):
         return await (runner or self.runner).converse(
             self.profile(), title="sde · task:1", workdir=self.workdir, prompt=prompt, schema=SDE_SCHEMA,
             role_args=("--allowedTools", "Read,Bash", "--append-system-prompt", "contract"),
             is_interrupted=lambda: False, session_id=session_id, schema_name="sde-report", inbox_id="proj:x",
+            workspace=workspace,
         )
 
     def tasks(self, session: FakeClaude) -> list[Incoming]:

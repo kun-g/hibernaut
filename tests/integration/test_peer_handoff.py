@@ -231,29 +231,36 @@ if __name__ == "__main__":
 
 
 class TestWorktreeTrust(PeerCase):
-    # Linux: the gate marks a worktree trusted for Claude Code only when it is a Hibernaut task worktree.
-    async def converse_on_linux(self, check):
+    # Linux: the gate marks a worktree trusted for Claude Code only when it is the worktree of the task the turn is for.
+    async def converse_on_linux(self, check, workspace: str | None = "task:1"):
         self.orca.scripts.append([result()])
         with patch("agent_runtime.adapters.executor_cli.orca._marks_trust", return_value=True):
-            reply = await self.converse(self.make_runner(trust_check=check))
+            reply = await self.converse(self.make_runner(trust_check=check), workspace=workspace)
         self.assertEqual(reply.data, DONE)
         return self.orca.specs[-1]
 
-    async def test_a_task_worktree_is_marked_trusted(self):
-        seen: list[Path] = []
-        spec = await self.converse_on_linux(lambda workdir: seen.append(workdir))
+    async def test_the_tasks_worktree_is_marked_trusted(self):
+        seen: list[tuple[Path, str]] = []
+        spec = await self.converse_on_linux(lambda workdir, workspace: seen.append((workdir, workspace)))
         self.assertEqual(Path(spec["trust"]), self.workdir)
-        self.assertEqual(seen, [self.workdir])
+        self.assertEqual(seen, [(self.workdir, "task:1")])
 
     async def test_another_directory_is_not_marked_and_the_refusal_is_logged(self):
         with self.assertLogs("agent_runtime.adapters.executor_cli.orca", level="WARNING") as logs:
-            spec = await self.converse_on_linux(lambda workdir: f"{workdir} is not the worktree of a Hibernaut task")
+            spec = await self.converse_on_linux(lambda workdir, workspace: f"{workdir} is not the worktree of {workspace}")
         self.assertNotIn("trust", spec)
-        self.assertIn("is not the worktree of a Hibernaut task", logs.output[0])
+        self.assertIn("is not the worktree of task:1", logs.output[0])
+
+    async def test_a_turn_naming_no_task_workspace_is_not_marked(self):
+        seen: list[Path] = []
+        with self.assertLogs("agent_runtime.adapters.executor_cli.orca", level="WARNING") as logs:
+            spec = await self.converse_on_linux(lambda workdir, workspace: seen.append(workdir), workspace=None)
+        self.assertNotIn("trust", spec)
+        self.assertEqual(seen, [])
+        self.assertIn("the turn names no task workspace", logs.output[0])
 
     async def test_without_a_check_nothing_is_marked(self):
         with self.assertLogs("agent_runtime.adapters.executor_cli.orca", level="WARNING") as logs:
             spec = await self.converse_on_linux(None)
         self.assertNotIn("trust", spec)
         self.assertIn("no check of Hibernaut's worktrees is configured", logs.output[0])
-

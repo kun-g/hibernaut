@@ -102,8 +102,9 @@ gh --version                               # 2.50.0 以上
 ## Claude Code 的目录信任
 
 Linux 版 Claude Code 对每个新 worktree 都先问一次「是否信任这个目录」，上级目录已信任也照样问（2026-12-01 在 codex-lab-sg-1 上实测，Claude Code 2.1.333）。SDE 会话停在这个提示上就不会登记 peer 会话，hb 等 120 秒后报失败。所以 Linux 上 hb 启动交互式 Claude Code 前，`claude_gate.py` 先把这个 worktree 记进 `~/.claude.json` 的已信任目录；Orca 自己启动 agent 时也这么做。
-- 只登记 hb 为任务建的 worktree（工作区表里有记录、`hb-*` 目录、`hb/*` 分支、git 列为该分支的 worktree）；别的目录不登记，日志里写原因。
-- 写入前取和 Claude Code 相同的锁（`~/.claude.json.lock`），锁内重读再写，正在运行的会话同时保存配置也不会丢内容。
+- 只登记当前这个任务的 worktree：按任务的工作区键查记录，记录是 `ready`、目录名 `hb-*`、分支 `hb/*`、git 列为该分支的 worktree。别的任务的 worktree、别的目录不登记，日志里写原因。
+- 只登记建 worktree 时记下的规范路径。记录里的路径被换成软链接，或者给的路径解析后不是它，都拒绝。
+- 写入前取和 Claude Code 相同的锁（`~/.claude.json.lock`），锁内重读再写，正在运行的会话同时保存配置也不会丢内容。持锁期间每秒续租；写入前核对锁还是自己的，不是就不写，也不删别人的锁。取锁总共最多等 15 秒，超时放弃，在终端打一条 WARNING。
 
 ## 安装只动 hb 自己的用户
 
