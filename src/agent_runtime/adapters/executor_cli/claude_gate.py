@@ -105,9 +105,70 @@ def _main(spec: dict[str, Any], running: list[subprocess.Popen[bytes]]) -> int:
     if once:
         return _become(spec["exec"], env, lease)
     _report(Path(spec["status"]), {"ok": True})
+    if isinstance(spec.get("trust"), str):
+        _trust(env, Path(spec["trust"]))
     print(f"[hibernaut] {spec['title']}: starting {p['launcher']} ({p['billing']}, {p['model']}, effort {p['effort']})",
           flush=True)
     return _supervise(spec["exec"], env, lease, running)
+
+
+def claude_config_file(env: dict[str, str]) -> Path:
+    # Where Claude Code keeps per-folder trust, found the way Claude Code and Orca find it.
+    home = env.get("HOME") or str(Path.home())
+    config_dir = env.get("CLAUDE_CONFIG_DIR")
+    nested = Path(config_dir or Path(home, ".claude"), ".config.json")
+    if nested.exists():
+        return nested
+    suffix = "-custom-oauth" if env.get("CLAUDE_CODE_CUSTOM_OAUTH_URL") else ""
+    return Path(config_dir or home, f".claude{suffix}.json")
+
+
+def trust_folder(config: Path, folder: Path) -> str:
+    # Marks the folder trusted, as Orca does for the agents it launches itself. Claude Code on Linux asks about every
+    # new worktree (a trusted parent does not count), and an unanswered prompt keeps the session from ever registering.
+    keys = list(dict.fromkeys([os.path.abspath(folder), os.path.realpath(folder)]))
+    try:
+        raw: object = json.loads(config.read_text(encoding="utf-8"))
+        mode = config.stat().st_mode & 0o777
+    except FileNotFoundError:
+        raw, mode = {}, 0o600
+    if not isinstance(raw, dict):
+        return "refused"
+    data = cast(dict[str, Any], raw)
+    projects: object = data.get("projects", {})
+    if not isinstance(projects, dict):
+        return "refused"
+    entries = cast(dict[str, Any], projects)
+    if any(isinstance(entries.get(k), dict) and entries[k].get("hasTrustDialogAccepted") is True for k in keys):
+        return "unchanged"
+    for key in keys:
+        entry = entries.get(key)
+        entries[key] = {**entry, "hasTrustDialogAccepted": True} if isinstance(entry, dict) else {"hasTrustDialogAccepted": True}
+    data["projects"] = entries
+    # Same directory and mode, then one rename: a running Claude Code never reads a half-written file.
+    tmp = config.with_name(f"{config.name}.hibernaut-{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(data, indent=2) + "\n")
+        os.chmod(tmp, mode)
+        os.replace(tmp, config)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return "granted"
+
+
+def _trust(env: dict[str, str], folder: Path) -> None:
+    config = claude_config_file(env)
+    try:
+        result = trust_folder(config, folder)
+    except (OSError, ValueError) as exc:
+        result = f"failed ({type(exc).__name__}: {exc})"
+    if result != "unchanged":
+        # Not fatal: without trust Claude Code shows its prompt and Hibernaut reports that it never registered.
+        print(f"[hibernaut] trust for {folder} in {config}: {result}", file=sys.stderr if result != "granted" else sys.stdout,
+              flush=True)
 
 
 def _probe(argv: list[str], env: dict[str, str], timeout: float, lease: Path,

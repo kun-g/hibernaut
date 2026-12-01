@@ -773,6 +773,10 @@ class OrcaVisibleRunner:
                      *(("--", instruction) if instruction is not None else ())],
             "status": str(turn / "gate-status.json"),
         }
+        if sys.platform.startswith("linux"):
+            # Claude Code on Linux prompts for every new worktree, and the prompt blocks the session (claude_gate.py).
+            # The Mac's Claude Code has not asked for hb's worktrees, so its config is left alone there.
+            spec["trust"] = str(workdir)
         lease = _new_lease()
         spec["lease"] = str(lease)
         spec_path = turn / "gate.json"

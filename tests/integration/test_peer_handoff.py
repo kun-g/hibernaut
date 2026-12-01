@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sys
 import time
 import unittest
 from pathlib import Path
@@ -39,6 +40,11 @@ class TestPeerTaskAndResult(PeerCase):
         self.assertEqual(argv[argv.index("--name") + 1], "sde · task:1")
         self.assertEqual(argv[argv.index("--session-id") + 1], reply.native_session_id)
         self.assertIn("CLAUDE_CONFIG_DIR", spec["unset"])
+        # Linux only: the gate marks the worktree trusted, or Claude Code's trust prompt keeps it from registering.
+        if sys.platform.startswith("linux"):
+            self.assertEqual(Path(spec["trust"]).resolve(), self.workdir.resolve())
+        else:
+            self.assertNotIn("trust", spec)
         binding = self.bindings.get("sess-1")
         assert binding is not None
         self.assertEqual((binding.handle, binding.native_session_id), (reply.handle, reply.native_session_id))
