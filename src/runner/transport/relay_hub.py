@@ -19,6 +19,7 @@ from runner.protocol import (
     RunRequest,
     RunResult,
     RunnerCapabilities,
+    SESSION_RUNNER_KEY,
     ToolAuthorizer,
     ToolCall,
     ToolDecision,
@@ -398,7 +399,8 @@ class RunnerRelayHub:
             return None
         resp = await self._rpc(conn, "run.query", {"caller_id": caller_id, "run_id": run_id})
         res_raw = resp.get("result")
-        return RunResult.from_dict(cast(Mapping[str, Any], res_raw)) if isinstance(res_raw, Mapping) else None
+        return _attributed(RunResult.from_dict(cast(Mapping[str, Any], res_raw)), runner_id) if isinstance(
+            res_raw, Mapping) else None
 
     async def interrupt(self, req: InterruptRequest, *, caller_id: str = "hibernaut") -> InterruptResult:
         # Only the caller that submitted a run may stop it; the node checks the same against its own record.
@@ -673,9 +675,6 @@ def _peer_address(writer: asyncio.StreamWriter) -> ipaddress.IPv4Address | ipadd
         return address.ipv4_mapped
     return address
 
-
-# RunRequest.metadata key naming the node an executor_session_id came from: another node cannot resume it.
-SESSION_RUNNER_KEY = "session_runner_id"
 
 
 def _for_node(req: RunRequest, runner_id: str) -> RunRequest:

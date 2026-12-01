@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 import sys
 from collections.abc import Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -27,17 +26,17 @@ from runner.protocol import (
     RunRequest,
     RunResult,
     RunnerPort,
+    SESSION_RUNNER_KEY,
     ToolAuthorizer,
     ToolCall,
     ToolDecision,
 )
 from runner.registry import AffinityBusyError, NoEligibleRunnerError, NodeAffinityOfflineError
-from runner.transport.relay_hub import SESSION_RUNNER_KEY, RunnerConnectionLostError
+from runner.transport.relay_hub import RunnerConnectionLostError
 
 _CHECKPOINT_KIND = "runner_tool_defer"
 _PROMPT_ARGS_CHARS = 4000
 _NODE_POLL_SECONDS = 0.5
-_RUNNER_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # Free text the model words anew each time; it does not change what the call does.
 _INERT_ARGS: Mapping[str, frozenset[str]] = {
     "Bash": frozenset({"description"}),
@@ -149,7 +148,8 @@ class RunnerExecutorBridge:
         self._fallback = fallback
         self._fallback_runner_id = fallback_runner_id
         # Several nodes (and this host) run the same executor: a CLI session lives on the machine that made it, so the
-        # stored id carries that runner_id ("<runner>@<id>") and no other machine is asked to resume it.
+        # stored id carries that runner_id ("<id>@<runner>") and no other machine is asked to resume it. An id without
+        # one predates this and resumes nowhere.
         self._session_owners = session_owners
         # Every Run is read-only, whatever its events ask for.
         self._readonly = readonly
@@ -291,16 +291,16 @@ class RunnerExecutorBridge:
     def _session_id(self, stored: str | None) -> tuple[str | None, str | None]:
         if not self._session_owners or stored is None:
             return None, stored
-        owner, sep, bare = stored.partition("@")
-        if not sep or not _RUNNER_ID_RE.fullmatch(owner):
-            return None, stored
+        bare, sep, owner = stored.rpartition("@")
+        if not sep or not bare or not owner:
+            return None, None
         return owner, bare
 
     def _owned(self, result: RunResult) -> str | None:
         sid = result.executor_session_id
         if not self._session_owners or sid is None:
             return sid
-        return f"{result.runner_id}@{sid}"
+        return f"{sid}@{result.runner_id}"
 
     def _prepare_request(self, req: RunRequest, events: Sequence[Event], session: SessionRef) -> RunRequest:
         return req
@@ -311,6 +311,8 @@ class RunnerExecutorBridge:
     async def _submit(self, req: RunRequest, authorizer: ToolAuthorizer | None, stop: asyncio.Event) -> RunResult:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._node_wait_seconds
+        # Once the workspace has been busy on a node, it is that node's until the wait is over: this host would race it.
+        pinned = False
         while True:
             try:
                 if authorizer is None:
@@ -321,16 +323,16 @@ class RunnerExecutorBridge:
                 # slots_full, workspace_busy: nothing ran, and the same request may run once the cause is gone.
                 if result.status != "refused" or result.error_kind != "rate_limit":
                     return result
+                pinned = pinned or (result.error_summary or "").startswith("workspace_busy")
                 if remaining <= 0:
-                    # workspace_busy: this very workspace is running on a node; a second copy here would race it.
-                    if self._fallback is None or (result.error_summary or "").startswith("workspace_busy"):
+                    if self._fallback is None or pinned:
                         return result
                     return await self._run_fallback(req, authorizer, result.error_summary or "no free slot", stop)
             except (NoEligibleRunnerError, NodeAffinityOfflineError) as exc:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
                     # A workspace bound to a node holds commits only that node has: it waits for that node alone.
-                    if self._fallback is None or isinstance(exc, (AffinityBusyError, NodeAffinityOfflineError)):
+                    if self._fallback is None or pinned or isinstance(exc, (AffinityBusyError, NodeAffinityOfflineError)):
                         raise
                     return await self._run_fallback(req, authorizer, str(exc), stop)
             if await _set_within(stop, min(_NODE_POLL_SECONDS, remaining)):

@@ -709,6 +709,9 @@ RunIdentity: TypeAlias = tuple[str, str, str, str, str, str, bool, str]
 
 # Fields that do not change what runs: the key itself, a lease that a retry may carry refreshed, caller bookkeeping.
 _NON_EXECUTION_FIELDS: Final = frozenset({"run_id", "credential_lease", "metadata", "schema_version"})
+# RunRequest.metadata key naming the node an executor_session_id came from: another node cannot resume it, so unlike
+# the rest of metadata it changes what runs.
+SESSION_RUNNER_KEY: Final = "session_runner_id"
 
 
 def run_identity(req: RunRequest, caller_id: str) -> RunIdentity:
@@ -716,6 +719,8 @@ def run_identity(req: RunRequest, caller_id: str) -> RunIdentity:
     # workspace and executor, and ask for the same execution (prompt, session, interactive, schema, timeouts, ...).
     # Hub and daemon both refuse a run_id reused for anything else.
     execution = {k: v for k, v in req.to_dict().items() if k not in _NON_EXECUTION_FIELDS}
+    if SESSION_RUNNER_KEY in req.metadata:
+        execution[SESSION_RUNNER_KEY] = req.metadata[SESSION_RUNNER_KEY]
     digest = hashlib.sha256(
         json.dumps(execution, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     ).hexdigest()

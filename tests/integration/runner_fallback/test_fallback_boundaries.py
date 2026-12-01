@@ -27,15 +27,15 @@ def test_a_session_made_on_a_node_is_not_resumed_on_this_host(tmp_path: Path) ->
     hub, _ = _hub(tmp_path)
     bridge = bridge_to(hub, fallback=here.client, fallback_runner_id="hb-host", session_owners=True, readonly=True,
                        node_wait_seconds=0)
-    on_mm5 = session(executor_session_id="mm5@claude:native-on-mm5")
+    on_mm5 = session(executor_session_id="claude:native-on-mm5@mm5")
     outcome = asyncio.run(bridge.execute([event(READ)], on_mm5, Caps(Policy())))  # type: ignore[arg-type]
     (start,) = here.entries("start")
     assert "--resume" not in start["argv"]
     # Its own session is tagged with this host, so this host resumes it next time and nodes do not.
-    assert outcome.executor_session_id == "hb-host@claude:native-1"
+    assert outcome.executor_session_id == "claude:native-1@hb-host"
     again = asyncio.run(bridge.execute(  # type: ignore[arg-type]
         [event(READ)], session(executor_session_id=outcome.executor_session_id), Caps(Policy())))
-    assert here.entries("start")[-1]["session"] == "native-1" and again.executor_session_id == "hb-host@claude:native-1"
+    assert here.entries("start")[-1]["session"] == "native-1" and again.executor_session_id == "claude:native-1@hb-host"
 
 
 def test_a_node_is_not_handed_another_nodes_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -55,7 +55,7 @@ def test_a_node_is_not_handed_another_nodes_session(tmp_path: Path, monkeypatch:
         async def use(hub: RunnerRelayHub) -> None:
             bridge = bridge_to(hub, session_owners=True, readonly=True)
             for owner in ("mm5", "mbp"):
-                await bridge.execute([event(READ)], session(executor_session_id=f"{owner}@claude:native-1"),  # type: ignore[arg-type]
+                await bridge.execute([event(READ)], session(executor_session_id=f"claude:native-1@{owner}"),  # type: ignore[arg-type]
                                      Caps(Policy()))
 
         await with_relay(node, tmp_path, use)
