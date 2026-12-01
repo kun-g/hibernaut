@@ -156,3 +156,10 @@ def test_ops_tools_reach_dokploy_through_the_credential_proxy(make_config: Modul
         }
     assert "ops_tools" not in tomllib.loads(make_config.convert(MAC, mac_home="/Users/someone", home="/h",
                                                                 max_concurrency=2))
+
+
+def test_this_hosts_slots_under_their_new_name_become_the_given_number(make_config: ModuleType) -> None:
+    mac = '[runtime]\ndb_path = "./hb.db"\n[runner.local]\nmax_concurrent = 6  # this host\n'
+    out = make_config.convert(mac, mac_home="/Users/someone", home="/home/hibernaut", max_concurrency=2)
+    assert tomllib.loads(out)["runner"]["local"]["max_concurrent"] == 2
+    assert "max_concurrent = 2  # this host" in out

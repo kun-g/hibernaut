@@ -78,6 +78,8 @@ class RuntimeConfig:
     # The run ledger's own SQLite file (runs, audits); "" puts ledger.db beside db_path.
     ledger_db_path: str = ""
     memory_root: str = "./agent_memory"
+    # The slots of this host as a Runner: [runner.local] max_concurrent ([runtime] max_concurrency is its old name).
+    # Runs on relay nodes take none of them.
     max_concurrency: int = 4
     new_event_policy: NewEventPolicy = "defer"
     # default_agent; default_executor is its old name and always holds the same value.
@@ -1070,6 +1072,34 @@ def runner_driver(agent: AgentConfig, template: CLITemplate) -> TemplateCLIDrive
     )
 
 
+def remote_executors(link: RunnerLinkConfig) -> tuple[str, ...]:
+    # Executors whose Runs go to relay nodes; in_process Runs execute on this host.
+    return link.executors if link.enabled and link.mode == "relay" else ()
+
+
+def _local_slots(runner_raw: Any, rt: _Table) -> int:
+    local = cast(dict[str, Any], runner_raw).get("local") if isinstance(runner_raw, dict) else None
+    legacy = "max_concurrency" in rt.raw
+    if local is None:
+        if legacy:
+            _log.warning("runtime.max_concurrency is the old name of this host's slots; "
+                         "write [runner.local] max_concurrent instead")
+        return rt.count("max_concurrency", 4)
+    if not isinstance(local, dict):
+        raise ValueError("[runner.local] must be a table")
+    table = cast(dict[str, Any], local)
+    unknown = sorted(set(table) - {"max_concurrent"})
+    if unknown:
+        raise ValueError(f"[runner.local] has unknown keys: {', '.join(unknown)}")
+    if legacy:
+        raise ValueError("runtime.max_concurrency and runner.local.max_concurrent both set this host's slots; "
+                         "keep only [runner.local] max_concurrent")
+    value = table.get("max_concurrent", 4)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError("runner.local.max_concurrent must be an integer of at least 1")
+    return value
+
+
 def parse_runner_link(
     raw: Any, *, agents: Mapping[str, AgentConfig], templates: Mapping[str, CLITemplate], base_dir: Path | None = None,
 ) -> RunnerLinkConfig:
@@ -1077,7 +1107,8 @@ def parse_runner_link(
         return RunnerLinkConfig()
     if not isinstance(raw, dict):
         raise ValueError("[runner] must be a table")
-    item = cast(dict[str, Any], raw)
+    # [runner.local] is this host's slots, read into runtime.max_concurrency; it is not part of the link.
+    item = {k: v for k, v in cast(dict[str, Any], raw).items() if k != "local"}
     unknown = sorted(set(item) - _RUNNER_KEYS)
     if unknown:
         raise ValueError(f"[runner] has unknown keys: {', '.join(unknown)}")
@@ -1648,7 +1679,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
         db_path=rt.string("db_path", "./hibernaut.db"),
         ledger_db_path=rt.string("ledger_db_path"),
         memory_root=rt.string("memory_root", "./agent_memory"),
-        max_concurrency=rt.count("max_concurrency", 4),
+        max_concurrency=_local_slots(raw.get("runner"), rt),
         new_event_policy=policy,
         default_agent=runtime_default,
         default_executor=runtime_default,
@@ -1882,15 +1913,18 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
                               {name: role.workdir for name, role in roles.items() if role.workdir})
     _validate_pretest_inboxes(runtime, projects)
 
+    runner = parse_runner_link(raw.get("runner"), agents=agents, templates=executors, base_dir=base_dir)
+    # Runs of executors sent to relay nodes take no slot of this host, so this host's slots do not cap their limits.
+    remote = set(remote_executors(runner))
     for where, limit in (
-        *((f"executors.{n}", e.max_concurrency) for n, e in {**executors, **roles}.items()),
-        *((f"executors.{n}", value) for n, value in base_limits.items()),
-        *((f"agents.{n}", a.max_concurrency) for n, a in agents.items()),
+        *((f"executors.{n}", e.max_concurrency) for n, e in {**executors, **roles}.items() if n not in remote),
+        *((f"executors.{n}", value) for n, value in base_limits.items() if n not in remote),
+        *((f"agents.{n}", a.max_concurrency) for n, a in agents.items() if a.executor not in remote),
         *((f"projects.{n}", p.max_concurrency) for n, p in projects.items()),
     ):
         if limit is not None and limit > runtime.max_concurrency:
             _log.warning(
-                "%s.max_concurrency = %d is above runtime.max_concurrency = %d, which caps it",
+                "%s.max_concurrency = %d is above runner.local.max_concurrent = %d, which caps it",
                 where, limit, runtime.max_concurrency,
             )
 
@@ -1960,7 +1994,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
         gdrive=gdrive,
         switchboard=parse_switchboard_link(raw.get("switchboard"), base_dir=base_dir),
         peer=parse_peer(raw.get("peer"), base_dir=base_dir),
-        runner=parse_runner_link(raw.get("runner"), agents=agents, templates=executors, base_dir=base_dir),
+        runner=runner,
         memory_hub=memory_hub,
         collaboration=collaboration,
         runner_pilot=parse_runner_pilot(raw.get("runner_pilot"), base_dir=base_dir),

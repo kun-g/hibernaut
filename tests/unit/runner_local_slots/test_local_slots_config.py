@@ -1,0 +1,62 @@
+# [runner.local] max_concurrent sets this host's slots; [runtime] max_concurrency is its old name for one release.
+import logging
+
+import pytest
+
+from agent_runtime.app.config import parse_config
+
+CONFIG_LOGGER = "agent_runtime.app.config"
+
+
+def _parse(**sections):
+    return parse_config({"executors": {"claude": {"command": "claude"}}, **sections})
+
+
+def test_this_hosts_slots_come_from_runner_local(caplog: pytest.LogCaptureFixture):
+    with caplog.at_level(logging.WARNING, CONFIG_LOGGER):
+        cfg = _parse(runner={"local": {"max_concurrent": 3}})
+    assert cfg.runtime.max_concurrency == 3
+    assert caplog.records == []
+
+
+def test_runner_local_needs_no_other_runner_setting():
+    cfg = _parse(runner={"local": {"max_concurrent": 2}})
+    assert cfg.runtime.max_concurrency == 2 and not cfg.runner.enabled
+
+
+def test_the_old_name_still_works_and_says_so(caplog: pytest.LogCaptureFixture):
+    with caplog.at_level(logging.WARNING, CONFIG_LOGGER):
+        cfg = _parse(runtime={"max_concurrency": 2})
+    assert cfg.runtime.max_concurrency == 2
+    assert ["[runner.local] max_concurrent" in r.getMessage() for r in caplog.records] == [True]
+
+
+def test_without_either_this_host_has_four_slots(caplog: pytest.LogCaptureFixture):
+    with caplog.at_level(logging.WARNING, CONFIG_LOGGER):
+        assert _parse().runtime.max_concurrency == 4
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize(
+    ("sections", "message"),
+    [
+        ({"runner": {"local": {"max_concurrent": 2}}, "runtime": {"max_concurrency": 2}}, "keep only"),
+        ({"runner": {"local": {"max_concurrent": 0}}}, "integer of at least 1"),
+        ({"runner": {"local": {"max_concurrent": True}}}, "integer of at least 1"),
+        ({"runner": {"local": {"max_concurrent": "2"}}}, "integer of at least 1"),
+        ({"runner": {"local": {"slots": 2}}}, "unknown keys: slots"),
+        ({"runner": {"local": 2}}, "must be a table"),
+    ],
+)
+def test_unusable_local_slots_are_refused(sections, message):
+    with pytest.raises(ValueError, match=message):
+        _parse(**sections)
+
+
+def test_a_remote_executors_limit_is_not_capped_by_this_hosts_slots(caplog: pytest.LogCaptureFixture):
+    with caplog.at_level(logging.WARNING, CONFIG_LOGGER):
+        _parse(executors={"claude": {"command": "claude", "max_concurrency": 3},
+                          "remote-claude": {"command": "/usr/bin/false", "max_concurrency": 5}},
+               runner={"enabled": True, "mode": "relay", "listen_port": 0, "token_file": "/tmp/t",
+                       "executors": ["remote-claude"], "local": {"max_concurrent": 2}})
+    assert [r.getMessage().split(" = ")[0] for r in caplog.records] == ["executors.claude.max_concurrency"]

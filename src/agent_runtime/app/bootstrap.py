@@ -37,7 +37,7 @@ from agent_runtime.adapters.storage_sqlite import (
     SQLiteSessionStoreAdapter,
     SQLiteTimerAdapter,
 )
-from agent_runtime.adapters.runner_bridge import RunnerExecutorBridge
+from agent_runtime.adapters.runner_bridge import HostSlots, RunnerExecutorBridge
 from agent_runtime.app.config import (
     CollaborationConfig,
     HibernautConfig,
@@ -172,7 +172,9 @@ class RunnerHandle:
     def address(self) -> tuple[str, int] | None:
         return None
 
-    def bridge(self, executor_id: str, project: ProjectConfig) -> RunnerExecutorBridge:
+    def bridge(
+        self, executor_id: str, project: ProjectConfig, *, host_slots: HostSlots | None = None,
+    ) -> RunnerExecutorBridge:
         return RunnerExecutorBridge(
             runner=self._port,
             executor_id=executor_id,
@@ -186,6 +188,7 @@ class RunnerHandle:
             fallback=self._fallback,
             fallback_runner_id=self._link.runner_id if self._fallback is not None else None,
             session_owners=self._nodes,
+            host_slots=host_slots if self._fallback is not None else None,
         )
 
     def apply(self, config: HibernautConfig) -> None:
@@ -485,15 +488,19 @@ def _address_missing(host: str) -> bool:
     return bool(infos)
 
 
+_FALLBACK_CEILING = 1024
+
+
 def _fallback_daemon(config: HibernautConfig) -> RunnerDaemon:
-    # The node's shape on this host: one slot unless told otherwise, read-only, Read / Grep / Glob confined to the Run's
+    # The node's shape on this host: read-only, Read / Grep / Glob confined to the Run's
     # detached worktree of the project checkout, each call still put to the worker's PermissionPort.
     link = config.runner
     state_dir = _runner_dir(config, link.state_dir) / "fallback"
     return RunnerDaemon(
         RunnerConfig(
             runner_id=link.runner_id,
-            max_concurrent=link.max_concurrent or 1,
+            # This host's slots ([runner.local]) admit each fallen-back Run; max_concurrent only caps them further.
+            max_concurrent=link.max_concurrent or _FALLBACK_CEILING,
             worktree_backend="git",
             interactive_surface="none",
             namespaces={

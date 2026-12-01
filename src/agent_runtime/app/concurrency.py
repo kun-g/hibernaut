@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from itertools import count as _counter
 
 from agent_runtime.app.projects import AmbiguousProjectMatch
 from agent_runtime.core.models import Event, InboxBinding
@@ -18,6 +20,8 @@ class ConcurrencyLimits:
     projects: Mapping[str, int] = field(default_factory=dict[str, int])
     executors: Mapping[str, int] = field(default_factory=dict[str, int])
     agents: Mapping[str, int] = field(default_factory=dict[str, int])
+    # Executors whose Runs go to relay nodes: they take a slot of this host only when they fall back to it.
+    remote_executors: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,12 +33,18 @@ class LimitKeys:
 
 
 class ConcurrencyLimiter:
+    # This host is one Runner among the relay nodes: local_slots ([runner.local] max_concurrent) caps the Runs executed
+    # here, nodes cap their own. Project, executor and agent limits are policy and count Runs wherever they execute.
     # Used only on the pool's event loop: check and take happen without an await in between, so they are atomic.
     # Shared across config-reload generations so retired Runs keep counting against the current limits until they finish.
-    def __init__(self, max_concurrency: int, limits: ConcurrencyLimits | None = None) -> None:
-        self._max_concurrency = max_concurrency
+    def __init__(self, local_slots: int, limits: ConcurrencyLimits | None = None) -> None:
+        self._local_slots = local_slots
         self._limits = limits or ConcurrencyLimits()
         self._held: dict[str, LimitKeys] = {}
+        # Held inboxes admitted for a remote executor; they hold no local slot.
+        self._remote: set[str] = set()
+        # Local slots taken by Runs that fell back from the relay nodes.
+        self._fallen_back = 0
         # Every driver and agent counted for an inbox until its dispatch ends: the keys it was admitted with and those
         # of later batches, which have no limit then but may be given one by a reload.
         self._counted: dict[str, tuple[set[str], set[str]]] = {}
@@ -42,6 +52,11 @@ class ConcurrencyLimiter:
         self._executors: Counter[str] = Counter()
         self._agents: Counter[str] = Counter()
         self._listeners: list[Callable[[], None]] = []
+        # First come first served between fallen-back Runs (tickets) and local work queued in the pool: both draw a
+        # sequence number when they start waiting; the pool reports the oldest inbox held back by local slots alone.
+        self._seq = _counter()
+        self._tickets: dict[int, asyncio.Future[None]] = {}
+        self._queue_head: Callable[[], int | None] = lambda: None
 
     def subscribe(self, listener: Callable[[], None]) -> Callable[[], None]:
         self._listeners.append(listener)
@@ -54,42 +69,72 @@ class ConcurrencyLimiter:
 
         return _unsubscribe
 
+    def attach_queue(self, head: Callable[[], int | None]) -> Callable[[], None]:
+        self._queue_head = head
+
+        def _detach() -> None:
+            if self._queue_head is head:
+                self._queue_head = lambda: None
+
+        return _detach
+
     def _notify(self) -> None:
         for listener in tuple(self._listeners):
             listener()
 
-    def reconfigure(self, max_concurrency: int, limits: ConcurrencyLimits | None = None) -> None:
-        if max_concurrency < 1:
-            raise ValueError("max_concurrency must be >= 1")
-        self._max_concurrency = max_concurrency
+    def next_seq(self) -> int:
+        return next(self._seq)
+
+    def reconfigure(self, local_slots: int, limits: ConcurrencyLimits | None = None) -> None:
+        if local_slots < 1:
+            raise ValueError("[runner.local] max_concurrent must be >= 1")
+        self._local_slots = local_slots
         self._limits = limits or ConcurrencyLimits()
+        self.settle()
         self._notify()
 
     @property
     def active(self) -> int:
         return len(self._held)
 
+    @property
+    def local_active(self) -> int:
+        return len(self._held) - len(self._remote) + self._fallen_back
+
+    def _local_full(self) -> bool:
+        return self.local_active >= self._local_slots
+
+    def _is_remote(self, executor_key: str | None) -> bool:
+        return executor_key is not None and executor_key in self._limits.remote_executors
+
     def saturated(self) -> bool:
-        return len(self._held) >= self._max_concurrency
+        # Nothing queued can start: this host is full and no executor runs elsewhere.
+        return self._local_full() and not self._limits.remote_executors
 
     def held(self, inbox_id: str) -> LimitKeys | None:
         return self._held.get(inbox_id)
 
-    def covers(self, held: LimitKeys, needed: LimitKeys) -> bool:
-        # Whether work of the needed agent may run in the slot held for another event of the inbox.
+    def admits(self, inbox_id: str, needed: LimitKeys) -> bool:
+        # Whether work of the needed agent may run in the slot held for another event of the inbox: a slot taken for a
+        # relay node never runs work on this host, nor the other way round.
+        held = self._held.get(inbox_id)
+        if held is None:
+            # A worker used outside the pool has no slot to compare with.
+            return True
+        if (inbox_id in self._remote) != self._is_remote(needed.executor):
+            return False
         return (
             (needed.executor is None or needed.executor == held.executor
              or needed.executor not in self._limits.executors)
             and (needed.agent is None or needed.agent == held.agent or needed.agent not in self._limits.agents)
         )
 
-    def available(
-        self, inbox_id: str, *, project_key: str | None, executor_key: str | None, agent_key: str | None = None,
-    ) -> bool:
-        if inbox_id in self._held or self.saturated():
-            return False
+    def _ticket_ahead(self, since: int | None) -> bool:
+        return bool(self._tickets) and (since is None or min(self._tickets) < since)
+
+    def _policy_allows(self, project_key: str | None, executor_key: str | None, agent_key: str | None) -> bool:
         return all(
-            key is None or used[key] < limits.get(key, self._max_concurrency)
+            key is None or key not in limits or used[key] < limits[key]
             for key, used, limits in (
                 (project_key, self._projects, self._limits.projects),
                 (executor_key, self._executors, self._limits.executors),
@@ -97,12 +142,33 @@ class ConcurrencyLimiter:
             )
         )
 
-    def try_acquire(
+    def available(
+        self, inbox_id: str, *, project_key: str | None, executor_key: str | None, agent_key: str | None = None,
+        since: int | None = None,
+    ) -> bool:
+        # since: when the inbox started waiting; a fallen-back Run waiting from earlier goes first.
+        if inbox_id in self._held:
+            return False
+        if not self._is_remote(executor_key) and (self._local_full() or self._ticket_ahead(since)):
+            return False
+        return self._policy_allows(project_key, executor_key, agent_key)
+
+    def waits_for_local_slot_only(
         self, inbox_id: str, *, project_key: str | None, executor_key: str | None, agent_key: str | None = None,
     ) -> bool:
-        if not self.available(inbox_id, project_key=project_key, executor_key=executor_key, agent_key=agent_key):
+        return (inbox_id not in self._held and not self._is_remote(executor_key)
+                and self._policy_allows(project_key, executor_key, agent_key))
+
+    def try_acquire(
+        self, inbox_id: str, *, project_key: str | None, executor_key: str | None, agent_key: str | None = None,
+        since: int | None = None,
+    ) -> bool:
+        if not self.available(inbox_id, project_key=project_key, executor_key=executor_key, agent_key=agent_key,
+                              since=since):
             return False
         self._held[inbox_id] = LimitKeys(project_key, executor_key, agent_key)
+        if self._is_remote(executor_key):
+            self._remote.add(inbox_id)
         self._counted[inbox_id] = (set(), set())
         if project_key is not None:
             self._projects[project_key] += 1
@@ -126,6 +192,7 @@ class ConcurrencyLimiter:
         keys = self._held.pop(inbox_id, None)
         if keys is None:
             return
+        self._remote.discard(inbox_id)
         if keys.project is not None:
             self._projects[keys.project] -= 1
             if self._projects[keys.project] <= 0:
@@ -135,7 +202,51 @@ class ConcurrencyLimiter:
                 used[key] -= 1
                 if used[key] <= 0:
                     del used[key]
+        self.settle()
         self._notify()
+
+    def settle(self) -> None:
+        # Hand free local slots to waiting tickets older than any local work the pool holds back for want of one.
+        while self._tickets and not self._local_full():
+            seq = min(self._tickets)
+            head = self._queue_head()
+            if head is not None and head < seq:
+                return
+            future = self._tickets.pop(seq)
+            if not future.done():
+                self._fallen_back += 1
+                future.set_result(None)
+
+    async def host_slot(self, stop: asyncio.Event) -> Callable[[], None] | None:
+        # A slot of this host for a Run that fell back from the relay nodes; None when stop is set first.
+        seq = self.next_seq()
+        future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._tickets[seq] = future
+        self.settle()
+        if not future.done():
+            stopped = asyncio.ensure_future(stop.wait())
+            try:
+                await asyncio.wait({future, stopped}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                stopped.cancel()
+            if not future.done():
+                del self._tickets[seq]
+                future.cancel()
+                # Local work queued behind this ticket may start now.
+                self._notify()
+                return None
+        released = False
+
+        def _release() -> None:
+            nonlocal released
+            if released:
+                return
+            released = True
+            self._fallen_back -= 1
+            self.settle()
+            self._notify()
+
+        return _release
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,8 +358,4 @@ class ExecutorQuotaHold:
         return "waiting for an executor slot"
 
     def _covered(self, event: Event) -> bool:
-        held = self._limiter.held(self._inbox_id)
-        if held is None:
-            # A worker used outside the pool has no slot to compare with.
-            return True
-        return self._limiter.covers(held, self._keys_of(event))
+        return self._limiter.admits(self._inbox_id, self._keys_of(event))
