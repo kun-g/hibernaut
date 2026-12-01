@@ -29,6 +29,9 @@ def raw_config(tmp_path: Path, runner: dict[str, Any] | None, **sections: Any) -
             },
         },
     }
+    if runner is not None and runner.get("mode") == "relay":
+        # An agent sent to relay nodes needs a limit of its own.
+        raw["executors"]["claude"]["max_concurrency"] = 2
     raw.update(sections)
     if runner is not None:
         raw["runner"] = runner

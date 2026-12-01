@@ -25,7 +25,7 @@ def _relay(**extra):
 
 def test_only_relay_executors_are_remote(tmp_path):
     base = {"runtime": {"db_path": str(tmp_path / "hb.db"), "memory_root": str(tmp_path / "m")},
-            "executors": {"claude": {"command": "claude"}, REMOTE: {"command": "/usr/bin/false"}}}
+            "executors": {"claude": {"command": "claude"}, REMOTE: {"command": "/usr/bin/false", "max_concurrency": 2}}}
     relay = parse_config({**base, "runner": _relay()}, base_dir=tmp_path)
     assert concurrency_limits(relay).remote_executors == frozenset({REMOTE})
     local = parse_config({**base, "runner": {"enabled": True, "mode": "in_process", "executors": ["claude"]}},
@@ -35,46 +35,20 @@ def test_only_relay_executors_are_remote(tmp_path):
     assert concurrency_limits(off).remote_executors == frozenset()
 
 
-
-def test_only_remote_agents_without_an_explicit_limit_are_bounded_by_capacity(tmp_path):
-    # The default bound is not a policy limit: it counts only the agent's Runs sent to the nodes.
-    raw = {"runtime": {"db_path": str(tmp_path / "hb.db"), "memory_root": str(tmp_path / "m")},
-           "executors": {"claude": {"command": "claude"}, REMOTE: {"command": "/usr/bin/false"}},
-           "runner": {**_relay(), "local": {"max_concurrent": 3}}}
-    limits = concurrency_limits(parse_config(raw, base_dir=tmp_path))
-    assert limits.agents == {} and limits.remote_unbounded == frozenset({REMOTE})
-    raw["executors"][REMOTE]["max_concurrency"] = 2
-    limits = concurrency_limits(parse_config(raw, base_dir=tmp_path))
-    assert limits.executors == {REMOTE: 2} and limits.remote_unbounded == frozenset()
-
 class _ProbeRunner(RunnerHandle):
     # The relay hub replaced by the probe: each bridged executor runs in-process and is counted like the others.
     def __init__(self, link, probe):
         super().__init__(link, port=None)  # type: ignore[arg-type]
         self._probe = probe
 
-        self.nodes = 0
-        self.listener = None
-
     def bridge(self, executor_id, project, *, host_slots=None):
         return self._probe.executor(executor_id)
 
-    def node_capacity(self):
-        return self.nodes
-
-    def watch_nodes(self, listener):
-        self.listener = listener
-
-    def set_nodes(self, slots):
-        self.nodes = slots
-        if self.listener is not None:
-            self.listener()
-
 
 class RemoteCase(PoolCase):
-    def raw(self, *, max_concurrency=1, remote_limit=None, executors=None, projects=None, agents=None, relay=None,
+    def raw(self, *, max_concurrency=1, remote_limit=4, executors=None, projects=None, agents=None, relay=None,
             bindings=None):
-        remote = {} if remote_limit is None else {"max_concurrency": remote_limit}
+        remote = {"max_concurrency": remote_limit}
         raw = super().raw(executors={REMOTE: remote, **(executors or {})}, projects=projects or {"a": TASKS})
         del raw["runtime"]["max_concurrency"]
         if bindings is not None:
@@ -86,9 +60,8 @@ class RemoteCase(PoolCase):
         return raw
 
     def build(self, config):
-        if not hasattr(self, "runner"):
-            self.runner = _ProbeRunner(config.runner, self.probe)
-        return build_daemon_from_config(config, database=SQLiteDatabase(), runner=self.runner)
+        return build_daemon_from_config(config, database=SQLiteDatabase(),
+                                        runner=_ProbeRunner(config.runner, self.probe))
 
     @contextlib.asynccontextmanager
     async def daemon(self, **limits):
@@ -278,7 +251,7 @@ class TestReloadLocalSlots(RemoteCase):
                 stop.set()
                 await asyncio.wait_for(serving, 10)
 
-    async def test_a_reload_resizes_this_hosts_slots_and_the_remote_limit(self):
+    async def test_a_reload_resizes_this_hosts_slots(self):
         async with self.serving(remote_limit=1) as daemon:
             self.post(daemon, "proj:a:sde", "block-local")
             self.post(daemon, "proj:a:sde-2", "block-local-2")
@@ -287,14 +260,33 @@ class TestReloadLocalSlots(RemoteCase):
             await self.until(lambda: len(self.probe.active) == 2)
             await self.observe_for(0.1)
             self.assertEqual(self.probe.active_texts(), ["block-local", "block-ro-0"])
-            self.write(max_concurrency=2, remote_limit=2)
-            await self.until(lambda: len(self.probe.active) == 4)
-            self.assertEqual(self.probe.active_texts(),
-                             ["block-local", "block-local-2", "block-ro-0", "block-ro-1"])
-            self.probe.release(*self.probe.gates)
+            self.write(max_concurrency=2, remote_limit=1)
+            await self.until(lambda: len(self.probe.active) == 3)
+            self.assertEqual(self.probe.active_texts(), ["block-local", "block-local-2", "block-ro-0"])
+            self.probe.release("block-local", "block-local-2", "block-ro-0", "block-ro-1")
             await self.until(lambda: len(self.probe.finished) == 4)
         self.assertIn("[config] Reloaded", self.stderr.getvalue())
         self.assertEqual(self.probe.peak("executor", "claude"), 2)
+        self.assertEqual(self.probe.peak("executor", REMOTE), 1)
+
+    async def test_a_remote_agents_limit_changes_only_on_restart(self):
+        # Runs in flight were admitted and counted under the old limit; a reload must not drop or move it.
+        async with self.serving(remote_limit=2) as daemon:
+            self.remote(daemon, "proj:a:ro-0", "block-ro-0")
+            self.remote(daemon, "proj:a:ro-1", "block-ro-1")
+            self.remote(daemon, "proj:a:ro-2", "block-ro-2")
+            await self.until(lambda: len(self.probe.active) == 2)
+            limiter = daemon.pool.limiter
+            self.write(remote_limit=3)
+            await self.until(lambda: "require a restart" in self.stderr.getvalue())
+            await self.observe_for(0.1)
+            self.assertEqual(len(self.probe.active), 2)
+            self.assertEqual(limiter._limits.executors[REMOTE], 2)
+            self.assertEqual(limiter._executors[REMOTE], 2)
+            self.probe.release(*(f"block-ro-{n}" for n in range(3)))
+            await self.until(lambda: len(self.probe.finished) == 3)
+        self.assertNotIn("[config] Reloaded", self.stderr.getvalue())
+        self.assertEqual(self.probe.peak("executor", REMOTE), 2)
 
     async def test_local_work_queued_before_a_fallback_keeps_its_turn_across_a_reload(self):
         async with self.serving(remote_limit=1) as daemon:
@@ -304,7 +296,7 @@ class TestReloadLocalSlots(RemoteCase):
             await self.waiting_for_quota(daemon, "proj:a:sde-2")
             ticket = asyncio.create_task(daemon.pool.limiter.host_slot(asyncio.Event()))
             await asyncio.sleep(0.01)
-            self.write(remote_limit=2)
+            self.write(remote_limit=1, executors={"sde": {"max_concurrency": 5}})
             await self.until(lambda: "[config] Reloaded" in self.stderr.getvalue())
             self.probe.release("block-local")
             await self.until(lambda: "block-local-2" in self.probe.started)
@@ -400,7 +392,8 @@ class TestWhereARunExecutes(RemoteCase):
             await self.assert_waits_for_the_local_slot(daemon, "sys:ro", "bound", REMOTE)
 
     async def test_an_alias_listed_for_relay_takes_no_local_slot(self):
-        async with self.daemon(agents={"ro-alias": {"executor": REMOTE}}, relay=["ro-alias"]) as daemon:
+        async with self.daemon(agents={"ro-alias": {"executor": REMOTE, "max_concurrency": 2}},
+                               relay=["ro-alias"]) as daemon:
             self.post(daemon, "proj:a:sde", "block-local")
             await self.until(lambda: self.probe.active_texts() == ["block-local"])
             self.post(daemon, "proj:a:alias", "block-alias", agent_id="ro-alias")
@@ -408,49 +401,8 @@ class TestWhereARunExecutes(RemoteCase):
             self.assertEqual(daemon.pool.limiter.local_active, 1)
 
 
-class TestRemoteBacklog(RemoteCase):
-    async def test_online_node_slots_are_used_whatever_runs_here_under_the_same_agent(self):
-        # One local slot, a node with 3 online: a local Run of the same agent outside a project does not hold the node back.
-        workdir = self.root / "ro-workdir"
-        workdir.mkdir()
-        bindings = [{"pattern": "sys:ro", "workdir": str(workdir), "checkout_access": "readonly",
-                     "default_agent": REMOTE, "agents": [REMOTE]}]
-        async with self.daemon(bindings=bindings) as daemon:
-            self.runner.set_nodes(3)
-            self.post(daemon, "sys:ro", "block-here", agent_id=REMOTE)
-            await self.until(lambda: self.probe.active_texts() == ["block-here"])
-            for n in range(3):
-                self.remote(daemon, f"proj:a:ro-{n}", f"block-ro-{n}")
-            await self.until(lambda: len(self.probe.active) == 4)
-            self.probe.release("block-here", *(f"block-ro-{n}" for n in range(3)))
-            await self.idle(daemon)
-
-    async def test_a_node_coming_online_admits_waiting_remote_work(self):
-        async with self.daemon() as daemon:
-            for n in range(4):
-                self.remote(daemon, f"proj:a:ro-{n}", f"block-ro-{n}")
-            await self.until(lambda: len(self.probe.active) == 1)
-            await self.observe_for(0.05)
-            self.assertEqual(len(self.probe.active), 1)
-            self.runner.set_nodes(2)
-            await self.until(lambda: len(self.probe.active) == 3)
-            self.probe.release(*(f"block-ro-{n}" for n in range(4)))
-            await self.idle(daemon)
-
-    async def test_without_a_limit_remote_work_is_capped_at_this_hosts_slots(self):
-        # All nodes offline: every remote Run would fall back here, so more of them than this host's slots only wait.
-        async with self.daemon(max_concurrency=2) as daemon:
-            self.post(daemon, "proj:a:sde", "block-local")
-            for n in range(20):
-                self.remote(daemon, f"proj:a:ro-{n}", f"block-ro-{n}")
-            await self.until(lambda: len(self.probe.active) == 3)
-            await self.observe_for(0.1)
-            self.assertEqual(len(daemon.pool._tasks), 3)
-            self.assertEqual(self.probe.peak("executor", REMOTE), 2)
-            self.probe.release("block-local", *(f"block-ro-{n}" for n in range(20)))
-            await self.idle(daemon)
-
-    async def test_an_explicit_remote_limit_is_kept(self):
+class TestRemoteLimit(RemoteCase):
+    async def test_the_remote_agents_own_limit_bounds_what_waits_for_nodes(self):
         async with self.daemon(max_concurrency=1, remote_limit=3) as daemon:
             for n in range(5):
                 self.remote(daemon, f"proj:a:ro-{n}", f"block-ro-{n}")

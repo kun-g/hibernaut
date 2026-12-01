@@ -479,6 +479,7 @@ gh_command = "gh"
 # mode = "in_process"                    # in_process：本进程执行 | relay：本进程只调度，由远端节点反向连入执行
 # executors = ["claude"]                 # 不填 = 命令名或执行器名为 claude / grok / cursor-agent 的全部 CLI agent（dsh 没有工具钩子）
 #                                        # in_process 下其 args / resume_args 不得带 --settings、--permission-mode 等会改掉钩子的参数
+#                                        # relay 下每个都要显式写 max_concurrency（[agents.<id>] 或同名 [executors.<id>]），改它要重启
 # allow_tools = ["Read", "Grep", "Glob", "Edit", "Write"]   # 工具名按各 CLI 的叫法；不在这里也不在内置名单里的工具一律挂起问人
 # block_tools = ["WebFetch"]             # 优先于 allow_tools；参数含 rm -rf 等危险内容的调用始终拒绝
 # readonly_only = false                  # true = 这些 agent 的每个 Run 都只读，不论事件怎么写

@@ -139,6 +139,7 @@ from agent_runtime.app.config import (
     SwitchboardLinkConfig,
     config_changes,
     load_config,
+    remote_agent_limits,
     remote_executors,
 )
 from agent_runtime.app.projects import (
@@ -776,14 +777,11 @@ def concurrency_limits(config: HibernautConfig) -> ConcurrencyLimits:
         **config.driver_limits,
         **{n: e.max_concurrency for n, e in templates.items() if e.max_concurrency is not None},
     }
-    agents = {n: a.max_concurrency for n, a in config.agents.items() if a.max_concurrency is not None}
-    remote = frozenset(remote_executors(config.runner))
     return ConcurrencyLimits(
         projects={n: p.max_concurrency for n, p in config.projects.items() if p.max_concurrency is not None},
         executors=executors,
-        agents=agents,
-        remote_executors=remote,
-        remote_unbounded=frozenset(n for n in remote if n not in agents and config.agents[n].executor not in executors),
+        agents={n: a.max_concurrency for n, a in config.agents.items() if a.max_concurrency is not None},
+        remote_executors=frozenset(remote_executors(config.runner)),
     )
 
 
@@ -1308,8 +1306,6 @@ def build_daemon_from_config(
     if config.runner.enabled and not demo:
         # A reload passes the running one, whose settings cannot change without a restart.
         daemon.runner = runner if runner is not None else open_runner(config)
-        if daemon.runner is not None:
-            daemon.runner.watch_nodes(limiter.attach_nodes(daemon.runner.node_capacity))
 
     if has_configured_executor and not demo:
         # Instantiate all configured [executors.<id>] per project so AgentWorker can sticky-route.
@@ -2090,6 +2086,10 @@ async def serve_configured(
                     continue
                 if replace(candidate.runner, executors=()) != replace(config.runner, executors=()):
                     refuse("[runner] changes require a restart.")
+                    continue
+                if remote_agent_limits(candidate) != remote_agent_limits(config):
+                    # Runs in flight were admitted and counted under the old limit.
+                    refuse("max_concurrency changes of agents sent to relay nodes require a restart.")
                     continue
                 if candidate.memory_hub != config.memory_hub:
                     refuse("[memory_hub] changes require a restart.")

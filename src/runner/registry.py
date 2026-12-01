@@ -5,7 +5,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
 from runner.protocol import PINNED_RUNNER_KEY, RunRequest, RunnerCapabilities, utc_now_iso
 
@@ -178,16 +178,6 @@ class NodeRegistry:
         self._lock = threading.RLock()
         self._nodes: dict[str, NodeRecord] = {}
         self._epochs: dict[str, int] = {}
-        # Called, outside the lock, whenever the online nodes or their slot counts change.
-        self.on_change: Callable[[], None] | None = None
-
-    def _changed(self) -> None:
-        if self.on_change is not None:
-            self.on_change()
-
-    def online_capacity(self) -> int:
-        with self._lock:
-            return sum(r.capabilities.slots.max_concurrent for r in self._nodes.values() if r.online)
 
     def next_epoch(self, runner_id: str) -> int:
         with self._lock:
@@ -205,21 +195,17 @@ class NodeRegistry:
                 last_seen_mono=time.monotonic(),
                 online=True,
             )
-        self._changed()
 
     def calibrate_heartbeat(self, runner_id: str, conn_epoch: int, caps: RunnerCapabilities) -> bool:
         with self._lock:
             rec = self._nodes.get(runner_id)
             if rec is None or rec.conn_epoch != conn_epoch:
                 return False
-            changed = not rec.online or rec.capabilities.slots.max_concurrent != caps.slots.max_concurrent
             rec.capabilities = caps
             rec.reserved_slots = caps.slots.active_runs
             rec.last_seen_mono = time.monotonic()
             rec.online = True
-        if changed:
-            self._changed()
-        return True
+            return True
 
     def mark_offline(self, runner_id: str, conn_epoch: int) -> bool:
         with self._lock:
@@ -228,8 +214,7 @@ class NodeRegistry:
                 return False
             rec.online = False
             rec.reserved_slots = 0
-        self._changed()
-        return True
+            return True
 
     def sweep_stale(self, *, stale_after_seconds: float) -> list[str]:
         now = time.monotonic()
@@ -240,8 +225,6 @@ class NodeRegistry:
                     rec.online = False
                     rec.reserved_slots = 0
                     offlined.append(rec.runner_id)
-        if offlined:
-            self._changed()
         return offlined
 
     def get(self, runner_id: str) -> NodeRecord | None:

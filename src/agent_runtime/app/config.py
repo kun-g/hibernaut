@@ -1077,6 +1077,17 @@ def remote_executors(link: RunnerLinkConfig) -> tuple[str, ...]:
     return link.executors if link.enabled and link.mode == "relay" else ()
 
 
+def _remote_limit(name: str, agents: Mapping[str, AgentConfig], templates: Mapping[str, CLITemplate]) -> int | None:
+    # [agents.<id>] max_concurrency, or the [executors.<id>] of the same name an agent of the old form is.
+    limit = agents[name].max_concurrency
+    template = templates.get(name)
+    return limit if limit is not None or template is None else template.max_concurrency
+
+
+def remote_agent_limits(config: HibernautConfig) -> dict[str, int | None]:
+    return {n: _remote_limit(n, config.agents, config.executors) for n in remote_executors(config.runner)}
+
+
 def _local_slots(runner_raw: Any, rt: _Table) -> int:
     local = cast(dict[str, Any], runner_raw).get("local") if isinstance(runner_raw, dict) else None
     legacy = "max_concurrency" in rt.raw
@@ -1914,6 +1925,12 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     _validate_pretest_inboxes(runtime, projects)
 
     runner = parse_runner_link(raw.get("runner"), agents=agents, templates=executors, base_dir=base_dir)
+    for name in remote_executors(runner):
+        # The pool cannot know the nodes' free slots when it admits a Run: this bounds how many wait for a node or a
+        # fallback to this host.
+        if _remote_limit(name, agents, executors) is None:
+            raise ValueError(f"runner.executors: '{name}' runs on relay nodes and needs max_concurrency in "
+                             f"[agents.{name}] or [executors.{name}]")
     # Runs of agents sent to relay nodes take no slot of this host, so this host's slots do not cap their limits, nor
     # those of a project whose Runs may go there. An alias of a remote driver not listed for relay runs here.
     remote = set(remote_executors(runner))
