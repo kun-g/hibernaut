@@ -303,6 +303,11 @@ def _drive_id(args: Mapping[str, Any], key: str) -> str:
     return value
 
 
+# A list narrows source reads to its folders; combined with allow_any_source_folder it would widen them instead.
+_EXCLUSIVE_SOURCES = "source_folder_ids and allow_any_source_folder cannot both be set: choose one"
+_NOT_LISTED = "only the folders in source_folder_ids can be read"
+
+
 class DriveQueueGuard:
     OPS = ("subfolders", "list", "meta", "read", "append", "move", "download", "source_folder", "source_download")
 
@@ -318,17 +323,22 @@ class DriveQueueGuard:
         attachments_folder_id: str = "",
         sources_folder_id: str = "",
         allow_any_source_folder: bool = False,
+        # Folders readable by ID wherever they are, without opening every folder shared with the service account.
+        source_folder_ids: Sequence[str] = (),
         client_email: str = "",
         max_read_bytes: int = 2 * 1024 * 1024,
         max_append_bytes: int = 256 * 1024,
         max_download_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
     ) -> None:
+        if allow_any_source_folder and source_folder_ids:
+            raise ValueError(_EXCLUSIVE_SOURCES)
         self._drive = drive
         self._root = root_folder_id
         self._explicit = (pending_folder_id, in_progress_folder_id, done_folder_id, failed_folder_id)
         self._explicit_attachments = attachments_folder_id
         self._sources = sources_folder_id
         self._allow_any_source_folder = allow_any_source_folder
+        self._source_folder_ids = frozenset(source_folder_ids)
         self._service_account = f"the service account ({client_email})" if client_email else "the service account"
         self._max_read = max_read_bytes
         self._max_append = max_append_bytes
@@ -386,14 +396,16 @@ class DriveQueueGuard:
         return self._sources
 
     def _excluded_source_ids(self) -> set[str]:
-        if not self._allow_any_source_folder:
+        if not (self._allow_any_source_folder or self._source_folder_ids):
             return set()
         return {*self._queue_ids(), self.folders().attachments_id} - {""}
 
     def _source_folder_meta(self, args: Mapping[str, Any], excluded: set[str]) -> tuple[str, str]:
         if "folder_id" in args:
-            root = None if self._allow_any_source_folder else self._sources_root()
             folder_id = _drive_id(args, "folder_id")
+            if self._source_folder_ids and folder_id not in self._source_folder_ids:
+                raise ProxyRefused(403, _NOT_LISTED)
+            root = None if self._allow_any_source_folder or self._source_folder_ids else self._sources_root()
             try:
                 meta = self._drive.get_file_meta(folder_id)
             except urllib.error.HTTPError as exc:
@@ -408,6 +420,8 @@ class DriveQueueGuard:
                 raise ProxyRefused(403, "folder is not directly inside the sources folder")
             folder_id, name = meta.file_id, meta.name
         else:
+            if self._source_folder_ids:
+                raise ProxyRefused(403, _NOT_LISTED)
             root = self._sources_root()
             name = args.get("name")
             if not isinstance(name, str) or not name.strip():
@@ -432,6 +446,9 @@ class DriveQueueGuard:
         if "folder_id" in args:
             folder_id, _ = self._source_folder_meta(args, excluded)
             folders = {folder_id}
+        elif self._source_folder_ids:
+            # A file named alone must sit directly in a listed folder, like one named with its folder.
+            folders = set(self._source_folder_ids)
         else:
             # Older clients send only file_id. Their scope stays within the configured sources root.
             folders = set(self._drive.find_subfolders(self._sources_root()).values())
@@ -707,6 +724,7 @@ _CONFIG_KEYS = frozenset(
         "attachments_folder_id",
         "sources_folder_id",
         "allow_any_source_folder",
+        "source_folder_ids",
         "max_download_bytes",
     }
 )
@@ -727,6 +745,7 @@ class DriveProxyConfig:
     attachments_folder_id: str = ""
     sources_folder_id: str = ""
     allow_any_source_folder: bool = False
+    source_folder_ids: tuple[str, ...] = ()
     max_download_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES
 
 
@@ -753,6 +772,13 @@ def load_proxy_config(path: str | Path) -> DriveProxyConfig:
     allow_any = raw.get("allow_any_source_folder", False)
     if not isinstance(allow_any, bool):
         raise ValueError("allow_any_source_folder must be a boolean")
+    listed: object = raw.get("source_folder_ids", [])
+    if not isinstance(listed, list) or not all(
+        isinstance(i, str) and _DRIVE_ID.fullmatch(i) for i in cast(list[object], listed)
+    ):
+        raise ValueError("source_folder_ids must be a list of Drive folder IDs")
+    if allow_any and listed:
+        raise ValueError(_EXCLUSIVE_SOURCES)
 
     ids: dict[str, str] = {}
     for key in ("root_folder_id", "pending_folder_id", "in_progress_folder_id", "done_folder_id", "failed_folder_id",
@@ -785,6 +811,7 @@ def load_proxy_config(path: str | Path) -> DriveProxyConfig:
         service_name=service,
         max_download_bytes=max_download,
         allow_any_source_folder=allow_any,
+        source_folder_ids=tuple(cast(list[str], listed)),
         **ids,
     )
 
@@ -805,6 +832,7 @@ def build_guard(config: DriveProxyConfig, *, api_base: str = _GOOGLE_API_BASE) -
         attachments_folder_id=config.attachments_folder_id,
         sources_folder_id=config.sources_folder_id,
         allow_any_source_folder=config.allow_any_source_folder,
+        source_folder_ids=config.source_folder_ids,
         client_email=tokens.client_email,
         max_download_bytes=config.max_download_bytes,
     )
