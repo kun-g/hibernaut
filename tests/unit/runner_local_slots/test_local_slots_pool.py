@@ -35,6 +35,19 @@ def test_only_relay_executors_are_remote(tmp_path):
     assert concurrency_limits(off).remote_executors == frozenset()
 
 
+
+def test_remote_agents_without_a_limit_get_this_hosts_slots(tmp_path):
+    # When every node is offline each remote Run falls back here: more of them than this host's slots would only wait
+    # as fallback tickets, one worker each, so the rest wait in the pool's queue instead.
+    raw = {"runtime": {"db_path": str(tmp_path / "hb.db"), "memory_root": str(tmp_path / "m")},
+           "executors": {"claude": {"command": "claude"}, REMOTE: {"command": "/usr/bin/false"}},
+           "runner": {**_relay(), "local": {"max_concurrent": 3}}}
+    assert concurrency_limits(parse_config(raw, base_dir=tmp_path)).agents == {REMOTE: 3}
+    raw["executors"][REMOTE]["max_concurrency"] = 2
+    limits = concurrency_limits(parse_config(raw, base_dir=tmp_path))
+    assert limits.executors == {REMOTE: 2} and limits.agents == {}
+
+
 class _ProbeRunner(RunnerHandle):
     # The relay hub replaced by the probe: each bridged executor runs in-process and is counted like the others.
     def __init__(self, link, probe):
@@ -46,11 +59,17 @@ class _ProbeRunner(RunnerHandle):
 
 
 class RemoteCase(PoolCase):
-    def raw(self, *, max_concurrency=1, remote_limit=None, executors=None, projects=None):
+    def raw(self, *, max_concurrency=1, remote_limit=None, executors=None, projects=None, agents=None, relay=None,
+            bindings=None):
         remote = {} if remote_limit is None else {"max_concurrency": remote_limit}
         raw = super().raw(executors={REMOTE: remote, **(executors or {})}, projects=projects or {"a": TASKS})
         del raw["runtime"]["max_concurrency"]
-        raw["runner"] = {**_relay(), "local": {"max_concurrent": max_concurrency}}
+        if bindings is not None:
+            raw["runtime"]["inbox_bindings"] = bindings
+        if agents is not None:
+            raw["agents"] = agents
+        raw["runner"] = {**_relay(**({} if relay is None else {"executors": relay})),
+                         "local": {"max_concurrent": max_concurrency}}
         return raw
 
     def build(self, config):
@@ -99,7 +118,7 @@ class TestFullHost(RemoteCase):
         self.assertEqual(self.probe.peak("executor", "claude"), 1)
 
     async def test_workers_start_for_every_admitted_inbox(self):
-        async with self.daemon() as daemon:
+        async with self.daemon(remote_limit=4) as daemon:
             self.post(daemon, "proj:a:sde", "block-local")
             for n in range(4):
                 self.remote(daemon, f"proj:a:ro-{n}", f"block-ro-{n}")
@@ -133,7 +152,7 @@ class TestRemoteSlotKeepsToRemoteWork(RemoteCase):
 
 class TestLifecycleWithRemoteRuns(RemoteCase):
     async def test_retire_lets_remote_runs_finish_and_hands_over_what_waits(self):
-        async with self.daemon() as daemon:
+        async with self.daemon(remote_limit=2) as daemon:
             self.post(daemon, "proj:a:sde", "block-local")
             self.remote(daemon, "proj:a:ro-0", "block-ro-0")
             self.remote(daemon, "proj:a:ro-1", "block-ro-1")
@@ -262,3 +281,142 @@ class TestReloadLocalSlots(RemoteCase):
             await self.until(lambda: len(self.probe.finished) == 4)
         self.assertIn("[config] Reloaded", self.stderr.getvalue())
         self.assertEqual(self.probe.peak("executor", "claude"), 2)
+
+    async def test_local_work_queued_before_a_fallback_keeps_its_turn_across_a_reload(self):
+        async with self.serving(remote_limit=1) as daemon:
+            self.post(daemon, "proj:a:sde", "block-local")
+            await self.until(lambda: self.probe.active_texts() == ["block-local"])
+            self.post(daemon, "proj:a:sde-2", "block-local-2")
+            await self.waiting_for_quota(daemon, "proj:a:sde-2")
+            ticket = asyncio.create_task(daemon.pool.limiter.host_slot(asyncio.Event()))
+            await asyncio.sleep(0.01)
+            self.write(remote_limit=2)
+            await self.until(lambda: "[config] Reloaded" in self.stderr.getvalue())
+            self.probe.release("block-local")
+            await self.until(lambda: "block-local-2" in self.probe.started)
+            self.assertFalse(ticket.done())
+            self.probe.release("block-local-2")
+            release = await asyncio.wait_for(ticket, 5)
+            self.assertIsNotNone(release)
+            release()
+
+
+class TestFallbackOrder(RemoteCase):
+    # A fallen-back Run waiting for this host is a ticket from limiter.host_slot(), as RunnerExecutorBridge takes it.
+    async def ticket(self, daemon):
+        task = asyncio.create_task(daemon.pool.limiter.host_slot(asyncio.Event()))
+        await self.observe_for(0.01)
+        self.assertFalse(task.done())
+        return task
+
+    async def test_a_freed_slot_goes_to_local_work_queued_before_a_fallback(self):
+        async with self.daemon() as daemon:
+            self.post(daemon, "proj:a:sde", "block-local")
+            await self.until(lambda: self.probe.active_texts() == ["block-local"])
+            self.post(daemon, "proj:a:sde-2", "block-local-2")
+            await self.waiting_for_quota(daemon, "proj:a:sde-2")
+            ticket = await self.ticket(daemon)
+            self.probe.release("block-local")
+            await self.until(lambda: "block-local-2" in self.probe.started)
+            self.assertFalse(ticket.done())
+            self.probe.release("block-local-2")
+            release = await asyncio.wait_for(ticket, 5)
+            self.assertIsNotNone(release)
+            release()
+            await self.idle(daemon)
+
+    async def test_a_fallback_waiting_first_goes_before_local_work_queued_later(self):
+        async with self.daemon() as daemon:
+            self.post(daemon, "proj:a:sde", "block-local")
+            await self.until(lambda: self.probe.active_texts() == ["block-local"])
+            ticket = await self.ticket(daemon)
+            self.post(daemon, "proj:a:sde-2", "block-local-2")
+            await self.waiting_for_quota(daemon, "proj:a:sde-2")
+            self.probe.release("block-local")
+            release = await asyncio.wait_for(ticket, 5)
+            await self.observe_for(0.05)
+            self.assertNotIn("block-local-2", self.probe.started)
+            release()
+            await self.until(lambda: "block-local-2" in self.probe.started)
+
+
+class TestWhereARunExecutes(RemoteCase):
+    # Whether a Run takes a slot of this host follows the executor the worker will pick: the agent's own entry in the
+    # project's registry, where only agents listed in [runner] executors are bridged to the relay nodes.
+    async def assert_waits_for_the_local_slot(self, daemon, inbox_id, text, agent):
+        self.post(daemon, "proj:a:sde", "block-local")
+        await self.until(lambda: self.probe.active_texts() == ["block-local"])
+        self.post(daemon, inbox_id, text, agent_id=agent)
+        await self.waiting_for_quota(daemon, inbox_id)
+        await self.observe_for(0.05)
+        self.assertNotIn(text, self.probe.started)
+        self.probe.release("block-local")
+        await self.until(lambda: text in self.probe.finished)
+
+    async def test_an_alias_of_the_remote_driver_not_listed_for_relay_runs_here(self):
+        async with self.daemon(agents={"ro-alias": {"executor": REMOTE}}) as daemon:
+            await self.assert_waits_for_the_local_slot(daemon, "proj:a:alias", "alias", "ro-alias")
+
+    async def test_the_remote_executor_outside_a_project_runs_here(self):
+        workdir = self.root / "ro-workdir"
+        workdir.mkdir()
+        bindings = [{"pattern": "sys:ro", "workdir": str(workdir), "checkout_access": "readonly",
+                     "default_agent": REMOTE, "agents": [REMOTE]}]
+        async with self.daemon(bindings=bindings) as daemon:
+            await self.assert_waits_for_the_local_slot(daemon, "sys:ro", "bound", REMOTE)
+
+    async def test_an_alias_listed_for_relay_takes_no_local_slot(self):
+        async with self.daemon(agents={"ro-alias": {"executor": REMOTE}}, relay=["ro-alias"]) as daemon:
+            self.post(daemon, "proj:a:sde", "block-local")
+            await self.until(lambda: self.probe.active_texts() == ["block-local"])
+            self.post(daemon, "proj:a:alias", "block-alias", agent_id="ro-alias")
+            await self.until(lambda: "block-alias" in self.probe.started)
+            self.assertEqual(daemon.pool.limiter.local_active, 1)
+
+
+class TestRemoteBacklog(RemoteCase):
+    async def test_without_a_limit_remote_work_is_capped_at_this_hosts_slots(self):
+        # All nodes offline: every remote Run would fall back here, so more of them than this host's slots only wait.
+        async with self.daemon(max_concurrency=2) as daemon:
+            self.post(daemon, "proj:a:sde", "block-local")
+            for n in range(20):
+                self.remote(daemon, f"proj:a:ro-{n}", f"block-ro-{n}")
+            await self.until(lambda: len(self.probe.active) == 3)
+            await self.observe_for(0.1)
+            self.assertEqual(len(daemon.pool._tasks), 3)
+            self.assertEqual(self.probe.peak("executor", REMOTE), 2)
+            self.probe.release("block-local", *(f"block-ro-{n}" for n in range(20)))
+            await self.idle(daemon)
+
+    async def test_an_explicit_remote_limit_is_kept(self):
+        async with self.daemon(max_concurrency=1, remote_limit=3) as daemon:
+            for n in range(5):
+                self.remote(daemon, f"proj:a:ro-{n}", f"block-ro-{n}")
+            await self.until(lambda: len(self.probe.active) == 3)
+            await self.observe_for(0.1)
+            self.assertEqual(self.probe.peak("executor", REMOTE), 3)
+            self.probe.release(*(f"block-ro-{n}" for n in range(5)))
+            await self.idle(daemon)
+
+
+class TestWorkerStartFailure(RemoteCase):
+    async def test_a_factory_error_leaves_no_inbox_held(self):
+        daemon = self.build(parse_config(self.raw(max_concurrency=2), base_dir=self.root))
+        self.addCleanup(daemon.close)
+        self._seq = 0
+        factory = daemon.pool._worker_factory
+
+        def flaky(inbox_id, worker_id):
+            if inbox_id == "proj:a:second":
+                raise RuntimeError("boom")
+            return factory(inbox_id, worker_id)
+
+        daemon.pool._worker_factory = flaky
+        self.post(daemon, "proj:a:first", "block-first")
+        self.post(daemon, "proj:a:second", "block-second")
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            await asyncio.wait_for(daemon.pool.run_forever(asyncio.Event()), 10)
+        self.assertEqual(daemon.pool._active, {})
+        self.assertEqual(daemon.pool.limiter.active, 0)
+        self.assertEqual(daemon.pool.limiter.local_active, 0)
+

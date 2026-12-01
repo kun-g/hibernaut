@@ -1914,13 +1914,14 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     _validate_pretest_inboxes(runtime, projects)
 
     runner = parse_runner_link(raw.get("runner"), agents=agents, templates=executors, base_dir=base_dir)
-    # Runs of executors sent to relay nodes take no slot of this host, so this host's slots do not cap their limits.
+    # Runs of agents sent to relay nodes take no slot of this host, so this host's slots do not cap their limits, nor
+    # those of a project whose Runs may go there. An alias of a remote driver not listed for relay runs here.
     remote = set(remote_executors(runner))
     for where, limit in (
         *((f"executors.{n}", e.max_concurrency) for n, e in {**executors, **roles}.items() if n not in remote),
         *((f"executors.{n}", value) for n, value in base_limits.items() if n not in remote),
-        *((f"agents.{n}", a.max_concurrency) for n, a in agents.items() if a.executor not in remote),
-        *((f"projects.{n}", p.max_concurrency) for n, p in projects.items()),
+        *((f"agents.{n}", a.max_concurrency) for n, a in agents.items() if n not in remote),
+        *((f"projects.{n}", p.max_concurrency) for n, p in projects.items() if not remote),
     ):
         if limit is not None and limit > runtime.max_concurrency:
             _log.warning(

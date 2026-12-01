@@ -60,3 +60,14 @@ def test_a_remote_executors_limit_is_not_capped_by_this_hosts_slots(caplog: pyte
                runner={"enabled": True, "mode": "relay", "listen_port": 0, "token_file": "/tmp/t",
                        "executors": ["remote-claude"], "local": {"max_concurrent": 2}})
     assert [r.getMessage().split(" = ")[0] for r in caplog.records] == ["executors.claude.max_concurrency"]
+
+
+def test_project_limits_are_not_said_to_be_capped_when_runs_may_go_to_relay_nodes(caplog: pytest.LogCaptureFixture):
+    with caplog.at_level(logging.WARNING, CONFIG_LOGGER):
+        _parse(executors={"claude": {"command": "claude"}, "remote-claude": {"command": "/usr/bin/false"}},
+               agents={"ro-alias": {"executor": "remote-claude", "max_concurrency": 3}},
+               projects={"a": {"inbox_id": "proj:a", "repo": "o/r", "checkout": "/tmp/x", "max_concurrency": 5}},
+               runner={"enabled": True, "mode": "relay", "listen_port": 0, "token_file": "/tmp/t",
+                       "executors": ["remote-claude"], "local": {"max_concurrent": 2}})
+    # The alias is not sent to the nodes, so this host caps it; the project's Runs may run on the nodes too.
+    assert [r.getMessage().split(" = ")[0] for r in caplog.records] == ["agents.ro-alias.max_concurrency"]

@@ -240,7 +240,8 @@ class InProcessRunnerHandle(RunnerHandle):
         )
 
     def apply(self, config: HibernautConfig) -> None:
-        self._daemon.reconfigure(projects=_runner_projects(config), drivers=_runner_drivers(config))
+        self._daemon.reconfigure(projects=_runner_projects(config), drivers=_runner_drivers(config),
+                                 max_concurrent=config.runner.max_concurrent or config.runtime.max_concurrency)
 
     async def _close(self) -> None:
         self._daemon.close()
@@ -286,7 +287,8 @@ class RelayRunnerHandle(RunnerHandle):
 
     def apply(self, config: HibernautConfig) -> None:
         if self._fallback_daemon is not None:
-            self._fallback_daemon.reconfigure(projects=_runner_projects(config), drivers=_fallback_drivers(config))
+            self._fallback_daemon.reconfigure(projects=_runner_projects(config), drivers=_fallback_drivers(config),
+                                              max_concurrent=config.runner.max_concurrent or _FALLBACK_CEILING)
 
     @property
     def address(self) -> tuple[str, int] | None:

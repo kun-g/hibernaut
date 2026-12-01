@@ -59,7 +59,7 @@ def test_check_changes_nothing(migrate: ModuleType, config: Path, capsys: pytest
     assert migrate.main(["check", str(config)]) == 0
     assert config.read_text() == PRODUCTION_LIKE
     assert "would move max_concurrency = 2" in capsys.readouterr().out
-    assert not (config.parent / "hibernaut.toml.before-local-slots").exists()
+    assert not (config.parent / "hibernaut.toml.bak-local-slots").exists()
 
 
 def test_apply_moves_the_number_and_keeps_everything_else(migrate: ModuleType, config: Path) -> None:
@@ -77,19 +77,19 @@ def test_apply_moves_the_number_and_keeps_everything_else(migrate: ModuleType, c
     # Applying again finds nothing to do and keeps the first copy.
     assert migrate.main(["check", str(config)]) == 0
     assert migrate.main(["apply", str(config)]) == 0
-    assert (config.parent / "hibernaut.toml.before-local-slots").read_text() == PRODUCTION_LIKE
+    assert (config.parent / "hibernaut.toml.bak-local-slots").read_text() == PRODUCTION_LIKE
 
 
 def test_rollback_restores_the_copy(migrate: ModuleType, config: Path) -> None:
     assert migrate.main(["apply", str(config)]) == 0
     assert migrate.main(["rollback", str(config)]) == 0
     assert config.read_text() == PRODUCTION_LIKE
-    assert not (config.parent / "hibernaut.toml.before-local-slots").exists()
+    assert not (config.parent / "hibernaut.toml.bak-local-slots").exists()
     assert migrate.main(["rollback", str(config)]) == 1
 
 
 def test_apply_refuses_over_an_earlier_copy(migrate: ModuleType, config: Path) -> None:
-    (config.parent / "hibernaut.toml.before-local-slots").write_text("older")
+    (config.parent / "hibernaut.toml.bak-local-slots").write_text("older")
     assert migrate.main(["apply", str(config)]) == 1
     assert config.read_text() == PRODUCTION_LIKE
 
@@ -102,3 +102,14 @@ def test_both_names_set_is_left_to_a_person(migrate: ModuleType, config: Path) -
 
 def test_unknown_mode_shows_usage(migrate: ModuleType) -> None:
     assert migrate.main(["move"]) == 2
+
+
+def test_crlf_files_keep_their_line_ends_and_roll_back_byte_for_byte(migrate: ModuleType, config: Path) -> None:
+    original = PRODUCTION_LIKE.replace("\n", "\r\n").encode()
+    config.write_bytes(original)
+    assert migrate.main(["apply", str(config)]) == 0
+    migrated = config.read_bytes()
+    assert b"\r\n[runner.local]\r\nmax_concurrent = 2\r\n" in migrated
+    assert migrated.count(b"\n") == migrated.count(b"\r\n")
+    assert migrate.main(["rollback", str(config)]) == 0
+    assert config.read_bytes() == original

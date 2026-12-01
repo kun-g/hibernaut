@@ -56,8 +56,9 @@ def test_fallen_back_runs_share_this_hosts_slots(tmp_path: Path) -> None:
             await asyncio.sleep(0.02)
         assert limiter.local_active == 1
         # Local work cannot start either while the fallen-back Run holds the only slot.
-        assert not limiter.available("proj:hibernaut:sde", project_key=None, executor_key="sde",
-                                     since=limiter.next_seq())
+        limiter.enqueue("proj:hibernaut:sde")
+        assert not limiter.try_acquire("proj:hibernaut:sde", project_key=None, executor_key="sde")
+        limiter.dequeue("proj:hibernaut:sde")
         second = asyncio.create_task(_ask(bridge, "k2", READ))
         await asyncio.sleep(1.0)
         assert not second.done() and len(here.entries("start")) == 1

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
 import itertools
 import logging
 import os
@@ -216,12 +217,10 @@ class AsyncWorkerPool:
         # Inboxes waiting to run, oldest first; one whose quota is full stays in place while later ones pass it.
         self._queue: deque[str] = deque()
         self._queued: set[str] = set()
-        # Limit keys a queued inbox was last refused with, dropped by its next wake, so a rescan that refuses it again
-        # costs no database reads.
-        self._queued_keys: dict[str, LimitKeys] = {}
-        # When each queued inbox started waiting, on the limiter's clock shared with Runs falling back to this host.
-        self._queued_seq: dict[str, int] = {}
+        # Each queued inbox's place in line and the keys it was last refused with are kept by the limiter.
         self._tasks: dict[asyncio.Task[None], int] = {}
+        # Worker tasks that have not taken their first step: cancelled then, they never release their slot themselves.
+        self._unstarted: set[asyncio.Task[None]] = set()
         self._failure: BaseException | None = None
         # Set on every change that can make a queued inbox runnable or end a worker loop.
         self._changed = asyncio.Event()
@@ -263,14 +262,13 @@ class AsyncWorkerPool:
             active_worker.notify_new_event(inbox_id)
             self._requeue.add(inbox_id)
             return
-        self._queued_keys.pop(inbox_id, None)
+        self._limiter.enqueue(inbox_id)
         self._changed.set()
         if inbox_id in self._queued:
             return
         self._queued.add(inbox_id)
         self._idle_event.clear()
         self._queue.append(inbox_id)
-        self._queued_seq[inbox_id] = self._limiter.next_seq()
 
     def defer(self, inbox_id: str) -> None:
         # The inbox's worker left events behind for want of an executor slot: queue it again once this dispatch ends.
@@ -281,33 +279,19 @@ class AsyncWorkerPool:
         # The first queued inbox with quota in every dimension. Never waits, so a full quota holds up only its own
         # inboxes and occupies no worker.
         for inbox_id in () if self._limiter.saturated() else tuple(self._queue):
-            cached = self._queued_keys.get(inbox_id)
-            if cached is not None and not self._limiter.available(
-                    inbox_id, project_key=cached.project, executor_key=cached.executor, agent_key=cached.agent):
+            if self._limiter.still_refused(inbox_id):
                 continue
-            # Cached keys only rule an inbox out; it is admitted on fresh ones. Another thread may have stored a
+            # Refused keys only rule an inbox out; it is admitted on fresh ones. Another thread may have stored a
             # change (an event replayed for another executor) whose wake has not reached the loop yet.
             keys = self._limit_keys(inbox_id) if self._limit_keys is not None else LimitKeys()
-            self._queued_keys[inbox_id] = keys
             if self._limiter.try_acquire(inbox_id, project_key=keys.project, executor_key=keys.executor,
-                                         agent_key=keys.agent, since=self._queued_seq[inbox_id]):
+                                         agent_key=keys.agent, remote=keys.remote):
                 self._queue.remove(inbox_id)
                 self._queued.discard(inbox_id)
-                del self._queued_keys[inbox_id]
-                del self._queued_seq[inbox_id]
                 return inbox_id
         # Every queued inbox now has its keys: a free local slot nobody here can take goes to a fallen-back Run.
         self._limiter.settle()
         return None
-
-    def _queue_head(self) -> int | None:
-        # The oldest queued inbox that only lacks a slot of this host; one not considered yet may be such an inbox.
-        waiting = [
-            self._queued_seq[inbox_id] for inbox_id in self._queue
-            if (keys := self._queued_keys.get(inbox_id)) is None or self._limiter.waits_for_local_slot_only(
-                inbox_id, project_key=keys.project, executor_key=keys.executor, agent_key=keys.agent)
-        ]
-        return min(waiting, default=None)
 
     def retire(self, handoff: Callable[[str], None], *, interruptible: bool = True) -> None:
         # Called on the event loop when a config reload replaces this pool. Runs in progress finish with this
@@ -321,8 +305,6 @@ class AsyncWorkerPool:
         waiting = tuple(self._queue)
         self._queue.clear()
         self._queued.clear()
-        self._queued_keys.clear()
-        self._queued_seq.clear()
         for inbox_id in waiting:
             handoff(inbox_id)
         self._changed.set()
@@ -333,7 +315,8 @@ class AsyncWorkerPool:
         # Called on the event loop when the process stops: Runs in progress finish and write their results, nothing
         # new is claimed, and wakes are dropped; their events stay pending for the next process's startup scan.
         # Resumable Runs waiting on an Orca terminal are detached instead: the next process resumes them.
-        self.retire(lambda _inbox_id: None, interruptible=False)
+        # Their place in line goes too: no later pool takes them over.
+        self.retire(self._limiter.dequeue, interruptible=False)
         for worker in self._active.values():
             worker.detach()
 
@@ -370,8 +353,11 @@ class AsyncWorkerPool:
             if isinstance(worker, AgentWorker):
                 self._active[inbox_id] = worker
             task = asyncio.create_task(self._run_inbox(inbox_id, worker))
+            self._unstarted.add(task)
             self._tasks[task] = worker_idx
-            task.add_done_callback(self._worker_done)
+            task.add_done_callback(functools.partial(self._worker_done, inbox_id))
+            # Let the worker start before the next admission, so a failure there finds no Run that never began.
+            await asyncio.sleep(0)
         # Retired or stopped: Runs in progress finish with this generation's executors.
         while self._tasks:
             if self._failure is not None:
@@ -380,13 +366,19 @@ class AsyncWorkerPool:
         if self._failure is not None:
             raise self._failure
 
-    def _worker_done(self, task: asyncio.Task[None]) -> None:
+    def _worker_done(self, inbox_id: str, task: asyncio.Task[None]) -> None:
         self._tasks.pop(task, None)
+        if task in self._unstarted:
+            # Cancelled before its first step: its finally never ran.
+            self._unstarted.discard(task)
+            self._finish(inbox_id, settled=False)
         if not task.cancelled() and task.exception() is not None and self._failure is None:
             self._failure = task.exception()
         self._changed.set()
 
     async def _run_inbox(self, inbox_id: str, worker: AgentWorker | InboxRefused | ExecutorFailed) -> None:
+        if (current := asyncio.current_task()) is not None:
+            self._unstarted.discard(current)
         settled = False
         try:
             if not isinstance(worker, AgentWorker):
@@ -453,12 +445,10 @@ class AsyncWorkerPool:
                 self._wake_on_loop(inbox_id)
         stop_watch = asyncio.create_task(self._notice_stop(stop_event))
         unsubscribe = self._limiter.subscribe(self._changed.set)
-        detach = self._limiter.attach_queue(self._queue_head)
         try:
             await self._dispatch(stop_event)
         finally:
             unsubscribe()
-            detach()
             stop_watch.cancel()
             # Cancelled (a forced stop) or failed: the Runs still going are cancelled and their cleanup, which returns
             # their events to pending, finishes before this returns.
@@ -779,15 +769,23 @@ def _report_failed_events(inbox: SQLiteInboxAdapter, writer: DriveResultWriter, 
 
 
 def concurrency_limits(config: HibernautConfig) -> ConcurrencyLimits:
-    executors = {**config.executors, **config.roles}
+    templates = {**config.executors, **config.roles}
+    executors = {
+        **config.driver_limits,
+        **{n: e.max_concurrency for n, e in templates.items() if e.max_concurrency is not None},
+    }
+    agents = {n: a.max_concurrency for n, a in config.agents.items() if a.max_concurrency is not None}
+    remote = frozenset(remote_executors(config.runner))
+    for name in remote:
+        # With every node offline each remote Run falls back here: beyond this host's slots they would only wait, a
+        # worker and a fallback ticket each, so without a limit of their own the rest wait in the pool's queue.
+        if name not in agents and config.agents[name].executor not in executors:
+            agents[name] = config.runtime.max_concurrency
     return ConcurrencyLimits(
         projects={n: p.max_concurrency for n, p in config.projects.items() if p.max_concurrency is not None},
-        executors={
-            **config.driver_limits,
-            **{n: e.max_concurrency for n, e in executors.items() if e.max_concurrency is not None},
-        },
-        agents={n: a.max_concurrency for n, a in config.agents.items() if a.max_concurrency is not None},
-        remote_executors=frozenset(remote_executors(config.runner)),
+        executors=executors,
+        agents=agents,
+        remote_executors=remote,
     )
 
 
@@ -1696,8 +1694,9 @@ def build_daemon_from_config(
                 if bound is None:
                     return LimitRoute(hold=unmatched_hold)
                 return LimitRoute(binding=bound.binding, hold=workdir_holds[bound.rule.pattern])
+            # Only project registries bridge the [runner] executors, so only there do they run on relay nodes.
             return LimitRoute(project=project.name, default_executor=project.default_agent,
-                              binding=project.route(inbox_id).binding)
+                              binding=project.route(inbox_id).binding, remote=limits.remote_executors)
 
         origin = event_origin_for(entrances)
         limit_keys = LimitKeyResolver(

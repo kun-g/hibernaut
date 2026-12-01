@@ -4,9 +4,10 @@
     python3 deploy/linux/migrate_local_slots.py check|apply|rollback [CONFIG]
 
 CONFIG defaults to ./hibernaut.toml. check says what apply would do and changes nothing. apply keeps a copy as
-CONFIG.before-local-slots, drops the old line, appends a [runner.local] table with the same number and replaces the file
-in one rename; it refuses when the copy already exists or the result does not read back the same. rollback puts the copy
-back. Every comment and every other setting stays. The running hb reloads the file on its own: the number does not change,
+CONFIG.bak-local-slots (the checkout's .gitignore covers hibernaut.toml.bak-*, so the auto-updater still sees a clean
+checkout), drops the old line, appends a [runner.local] table with the same number and replaces the file in one rename;
+it refuses when the copy already exists or the result does not read back the same. rollback puts the copy back byte for
+byte. Every comment, every other setting and the file's line ends stay. The running hb reloads the file on its own: the number does not change,
 so nothing restarts. Hibernaut releases before [runner.local] refuse the new table: roll the config back before the code.
 """
 from __future__ import annotations
@@ -20,7 +21,7 @@ from pathlib import Path
 
 _SECTION = re.compile(r"^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$")
 _OLD = re.compile(r"^\s*max_concurrency\s*=")
-BACKUP_SUFFIX = ".before-local-slots"
+BACKUP_SUFFIX = ".bak-local-slots"
 
 
 def _table(raw: str) -> str:
@@ -45,11 +46,12 @@ def plan(text: str) -> tuple[str, int] | str:
         if section == "runtime" and _OLD.match(line):
             continue
         out.append(line)
+    nl = "\r\n" if "\r\n" in text else "\n"
     body = "".join(out)
     if not body.endswith("\n"):
-        body += "\n"
-    body += (f"\n# This host's slots as a Runner (was [runtime] max_concurrency); relay nodes set their own.\n"
-             f"[runner.local]\nmax_concurrent = {slots}\n")
+        body += nl
+    body += nl.join(("", "# This host's slots as a Runner (was [runtime] max_concurrency); relay nodes set their own.",
+                     "[runner.local]", f"max_concurrent = {slots}", ""))
     expected = tomllib.loads(text)
     del expected["runtime"]["max_concurrency"]
     expected.setdefault("runner", {})["local"] = {"max_concurrent": slots}
@@ -58,11 +60,11 @@ def plan(text: str) -> tuple[str, int] | str:
     return body, slots
 
 
-def _replace(path: Path, text: str) -> None:
+def _replace(path: Path, data: bytes) -> None:
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(text)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
         os.chmod(tmp, path.stat().st_mode & 0o7777)
         os.replace(tmp, path)
     except BaseException:
@@ -82,11 +84,12 @@ def main(argv: list[str] | None = None) -> int:
         if not backup.exists():
             print(f"no {backup.name}: nothing to roll back", file=sys.stderr)
             return 1
-        _replace(path, backup.read_text(encoding="utf-8"))
+        _replace(path, backup.read_bytes())
         backup.unlink()
         print(f"restored {path} from {backup.name}")
         return 0
-    result = plan(path.read_text(encoding="utf-8"))
+    original = path.read_bytes()
+    result = plan(original.decode("utf-8"))
     if isinstance(result, str):
         print(f"{path}: {result}")
         return 0 if result == "already migrated" else 1
@@ -97,9 +100,9 @@ def main(argv: list[str] | None = None) -> int:
     if backup.exists():
         print(f"{backup.name} exists: an earlier apply was not rolled back; nothing written", file=sys.stderr)
         return 1
-    backup.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+    backup.write_bytes(original)
     os.chmod(backup, path.stat().st_mode & 0o7777)
-    _replace(path, text)
+    _replace(path, text.encode("utf-8"))
     print(f"{path}: [runner.local] max_concurrent = {slots}; copy in {backup.name}")
     return 0
 

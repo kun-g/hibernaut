@@ -309,7 +309,7 @@ class PoolCase(unittest.IsolatedAsyncioTestCase):
     async def waiting_for_quota(self, daemon, *inboxes):
         # Keys are retained after the pool considered an inbox and could not admit it.
         expected = set(inboxes)
-        await self.until(lambda: expected <= daemon.pool._queued_keys.keys())
+        await self.until(lambda: all(daemon.pool.limiter.refused(i) is not None for i in expected))
 
     async def idle(self, daemon):
         await daemon.pool.wait_until_idle(timeout_seconds=5)
@@ -609,7 +609,7 @@ class TestReplay(PoolCase):
         await self.until(lambda: self.probe.active_texts() == ["block-claude", "block-sde"])
         self.post(daemon, "proj:a:x", "second", executor="claude")
         await self.waiting_for_quota(daemon, "proj:a:x")
-        self.assertEqual(daemon.pool._queued_keys["proj:a:x"].executor, "claude")
+        self.assertEqual(daemon.pool.limiter.refused("proj:a:x").executor, "claude")
         return first
 
     async def test_a_replay_re_keys_an_inbox_that_is_already_queued(self):
@@ -629,7 +629,7 @@ class TestReplay(PoolCase):
                     await self.until(lambda: "block-claude" in self.probe.finished)
                     await self.until(lambda: "proj:a:c" not in daemon.pool._active)
                     await self.waiting_for_quota(daemon, "proj:a:x")
-                    self.assertEqual(daemon.pool._queued_keys["proj:a:x"].executor, "sde")
+                    self.assertEqual(daemon.pool.limiter.refused("proj:a:x").executor, "sde")
                     self.assertEqual(self.probe.active_texts(), ["block-sde"])
                     self.assertEqual(daemon.pool.limiter.active, 1)
                     self.probe.release("block-sde")
