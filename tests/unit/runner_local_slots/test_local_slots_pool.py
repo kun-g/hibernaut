@@ -36,17 +36,16 @@ def test_only_relay_executors_are_remote(tmp_path):
 
 
 
-def test_remote_agents_without_a_limit_get_this_hosts_slots(tmp_path):
-    # When every node is offline each remote Run falls back here: more of them than this host's slots would only wait
-    # as fallback tickets, one worker each, so the rest wait in the pool's queue instead.
+def test_only_remote_agents_without_an_explicit_limit_are_bounded_by_capacity(tmp_path):
+    # The default bound is not a policy limit: it counts only the agent's Runs sent to the nodes.
     raw = {"runtime": {"db_path": str(tmp_path / "hb.db"), "memory_root": str(tmp_path / "m")},
            "executors": {"claude": {"command": "claude"}, REMOTE: {"command": "/usr/bin/false"}},
            "runner": {**_relay(), "local": {"max_concurrent": 3}}}
-    assert concurrency_limits(parse_config(raw, base_dir=tmp_path)).agents == {REMOTE: 3}
+    limits = concurrency_limits(parse_config(raw, base_dir=tmp_path))
+    assert limits.agents == {} and limits.remote_unbounded == frozenset({REMOTE})
     raw["executors"][REMOTE]["max_concurrency"] = 2
     limits = concurrency_limits(parse_config(raw, base_dir=tmp_path))
-    assert limits.executors == {REMOTE: 2} and limits.agents == {}
-
+    assert limits.executors == {REMOTE: 2} and limits.remote_unbounded == frozenset()
 
 class _ProbeRunner(RunnerHandle):
     # The relay hub replaced by the probe: each bridged executor runs in-process and is counted like the others.
@@ -54,8 +53,22 @@ class _ProbeRunner(RunnerHandle):
         super().__init__(link, port=None)  # type: ignore[arg-type]
         self._probe = probe
 
+        self.nodes = 0
+        self.listener = None
+
     def bridge(self, executor_id, project, *, host_slots=None):
         return self._probe.executor(executor_id)
+
+    def node_capacity(self):
+        return self.nodes
+
+    def watch_nodes(self, listener):
+        self.listener = listener
+
+    def set_nodes(self, slots):
+        self.nodes = slots
+        if self.listener is not None:
+            self.listener()
 
 
 class RemoteCase(PoolCase):
@@ -73,8 +86,9 @@ class RemoteCase(PoolCase):
         return raw
 
     def build(self, config):
-        return build_daemon_from_config(config, database=SQLiteDatabase(),
-                                        runner=_ProbeRunner(config.runner, self.probe))
+        if not hasattr(self, "runner"):
+            self.runner = _ProbeRunner(config.runner, self.probe)
+        return build_daemon_from_config(config, database=SQLiteDatabase(), runner=self.runner)
 
     @contextlib.asynccontextmanager
     async def daemon(self, **limits):
@@ -300,6 +314,26 @@ class TestReloadLocalSlots(RemoteCase):
             self.assertIsNotNone(release)
             release()
 
+    async def test_a_reload_that_moves_queued_work_to_another_driver_keeps_its_turn(self):
+        # writer runs on claude, which block-local fills; the reload adds a slot, caps claude at 1 and moves writer to
+        # sde. The keys writer was refused with are stale: the new slot must not go to the later fallback for them.
+        agents = {"writer": {"executor": "claude"}}
+        async with self.serving(agents=agents) as daemon:
+            self.post(daemon, "proj:a:sde", "block-local")
+            await self.until(lambda: self.probe.active_texts() == ["block-local"])
+            self.post(daemon, "proj:a:w", "block-write", agent_id="writer")
+            await self.waiting_for_quota(daemon, "proj:a:w")
+            ticket = asyncio.create_task(daemon.pool.limiter.host_slot(asyncio.Event()))
+            await asyncio.sleep(0.01)
+            self.write(max_concurrency=2, executors={"claude": {"max_concurrency": 1}},
+                       agents={"writer": {"executor": "sde"}})
+            await self.until(lambda: "block-write" in self.probe.started)
+            self.assertFalse(ticket.done())
+            self.probe.release("block-local")
+            release = await asyncio.wait_for(ticket, 5)
+            self.assertIsNotNone(release)
+            release()
+
 
 class TestFallbackOrder(RemoteCase):
     # A fallen-back Run waiting for this host is a ticket from limiter.host_slot(), as RunnerExecutorBridge takes it.
@@ -375,6 +409,34 @@ class TestWhereARunExecutes(RemoteCase):
 
 
 class TestRemoteBacklog(RemoteCase):
+    async def test_online_node_slots_are_used_whatever_runs_here_under_the_same_agent(self):
+        # One local slot, a node with 3 online: a local Run of the same agent outside a project does not hold the node back.
+        workdir = self.root / "ro-workdir"
+        workdir.mkdir()
+        bindings = [{"pattern": "sys:ro", "workdir": str(workdir), "checkout_access": "readonly",
+                     "default_agent": REMOTE, "agents": [REMOTE]}]
+        async with self.daemon(bindings=bindings) as daemon:
+            self.runner.set_nodes(3)
+            self.post(daemon, "sys:ro", "block-here", agent_id=REMOTE)
+            await self.until(lambda: self.probe.active_texts() == ["block-here"])
+            for n in range(3):
+                self.remote(daemon, f"proj:a:ro-{n}", f"block-ro-{n}")
+            await self.until(lambda: len(self.probe.active) == 4)
+            self.probe.release("block-here", *(f"block-ro-{n}" for n in range(3)))
+            await self.idle(daemon)
+
+    async def test_a_node_coming_online_admits_waiting_remote_work(self):
+        async with self.daemon() as daemon:
+            for n in range(4):
+                self.remote(daemon, f"proj:a:ro-{n}", f"block-ro-{n}")
+            await self.until(lambda: len(self.probe.active) == 1)
+            await self.observe_for(0.05)
+            self.assertEqual(len(self.probe.active), 1)
+            self.runner.set_nodes(2)
+            await self.until(lambda: len(self.probe.active) == 3)
+            self.probe.release(*(f"block-ro-{n}" for n in range(4)))
+            await self.idle(daemon)
+
     async def test_without_a_limit_remote_work_is_capped_at_this_hosts_slots(self):
         # All nodes offline: every remote Run would fall back here, so more of them than this host's slots only wait.
         async with self.daemon(max_concurrency=2) as daemon:

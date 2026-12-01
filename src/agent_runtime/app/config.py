@@ -1917,9 +1917,10 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     # Runs of agents sent to relay nodes take no slot of this host, so this host's slots do not cap their limits, nor
     # those of a project whose Runs may go there. An alias of a remote driver not listed for relay runs here.
     remote = set(remote_executors(runner))
+    remote_drivers = remote | {agents[n].executor for n in remote}
     for where, limit in (
-        *((f"executors.{n}", e.max_concurrency) for n, e in {**executors, **roles}.items() if n not in remote),
-        *((f"executors.{n}", value) for n, value in base_limits.items() if n not in remote),
+        *((f"executors.{n}", e.max_concurrency) for n, e in {**executors, **roles}.items() if n not in remote_drivers),
+        *((f"executors.{n}", value) for n, value in base_limits.items() if n not in remote_drivers),
         *((f"agents.{n}", a.max_concurrency) for n, a in agents.items() if n not in remote),
         *((f"projects.{n}", p.max_concurrency) for n, p in projects.items() if not remote),
     ):

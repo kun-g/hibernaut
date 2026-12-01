@@ -7,7 +7,7 @@ import os
 import socket
 import ssl
 import sys
-from collections.abc import MutableMapping
+from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -194,6 +194,13 @@ class RunnerHandle:
     def apply(self, config: HibernautConfig) -> None:
         pass
 
+    def node_capacity(self) -> int:
+        # Slots of the relay nodes online now; none without relay.
+        return 0
+
+    def watch_nodes(self, listener: Callable[[], None]) -> None:
+        pass
+
     async def start(self) -> None:
         if not self.started:
             await self._open()
@@ -284,6 +291,13 @@ class RelayRunnerHandle(RunnerHandle):
             else None
         )
         super().__init__(link, self._hub, fallback, nodes=True)
+
+    def node_capacity(self) -> int:
+        return self._hub.registry.online_capacity()
+
+    def watch_nodes(self, listener: Callable[[], None]) -> None:
+        # One listener: the limiter shared by every config generation.
+        self._hub.registry.on_change = listener
 
     def apply(self, config: HibernautConfig) -> None:
         if self._fallback_daemon is not None:

@@ -2,6 +2,7 @@
 # one: the copy migrate_local_slots.py leaves there must be ignored by the repository's own rules.
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -21,6 +22,6 @@ def test_apply_leaves_the_checkout_clean(tmp_path: Path) -> None:
     _git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "init")
     (tmp_path / "hibernaut.toml").write_text('[runtime]\nmax_concurrency = 2\n', encoding="utf-8")
     assert _git(tmp_path, "status", "--porcelain") == ""
-    subprocess.run(["python3", str(SCRIPT), "apply", "hibernaut.toml"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run([sys.executable, str(SCRIPT), "apply", "hibernaut.toml"], cwd=tmp_path, check=True, capture_output=True)
     assert len(list(tmp_path.glob("hibernaut.toml?*"))) == 1
     assert _git(tmp_path, "status", "--porcelain", "--ignored=no") == ""

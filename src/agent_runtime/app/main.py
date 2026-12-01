@@ -315,8 +315,10 @@ class AsyncWorkerPool:
         # Called on the event loop when the process stops: Runs in progress finish and write their results, nothing
         # new is claimed, and wakes are dropped; their events stay pending for the next process's startup scan.
         # Resumable Runs waiting on an Orca terminal are detached instead: the next process resumes them.
-        # Their place in line goes too: no later pool takes them over.
-        self.retire(self._limiter.dequeue, interruptible=False)
+        waiting = tuple(self._queue)
+        self.retire(lambda _inbox_id: None, interruptible=False)
+        # Their place in line goes too, in one go: no later pool takes them over.
+        self._limiter.dequeue(*waiting)
         for worker in self._active.values():
             worker.detach()
 
@@ -776,16 +778,12 @@ def concurrency_limits(config: HibernautConfig) -> ConcurrencyLimits:
     }
     agents = {n: a.max_concurrency for n, a in config.agents.items() if a.max_concurrency is not None}
     remote = frozenset(remote_executors(config.runner))
-    for name in remote:
-        # With every node offline each remote Run falls back here: beyond this host's slots they would only wait, a
-        # worker and a fallback ticket each, so without a limit of their own the rest wait in the pool's queue.
-        if name not in agents and config.agents[name].executor not in executors:
-            agents[name] = config.runtime.max_concurrency
     return ConcurrencyLimits(
         projects={n: p.max_concurrency for n, p in config.projects.items() if p.max_concurrency is not None},
         executors=executors,
         agents=agents,
         remote_executors=remote,
+        remote_unbounded=frozenset(n for n in remote if n not in agents and config.agents[n].executor not in executors),
     )
 
 
@@ -1310,6 +1308,8 @@ def build_daemon_from_config(
     if config.runner.enabled and not demo:
         # A reload passes the running one, whose settings cannot change without a restart.
         daemon.runner = runner if runner is not None else open_runner(config)
+        if daemon.runner is not None:
+            daemon.runner.watch_nodes(limiter.attach_nodes(daemon.runner.node_capacity))
 
     if has_configured_executor and not demo:
         # Instantiate all configured [executors.<id>] per project so AgentWorker can sticky-route.

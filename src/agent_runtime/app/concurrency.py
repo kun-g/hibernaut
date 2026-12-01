@@ -22,6 +22,10 @@ class ConcurrencyLimits:
     agents: Mapping[str, int] = field(default_factory=dict[str, int])
     # Agents whose Runs in a project go to relay nodes: they take a slot of this host only when they fall back to it.
     remote_executors: frozenset[str] = frozenset()
+    # Those of them with no agent or driver limit: their Runs sent to the nodes may number the nodes' online slots plus
+    # this host's, the most that can execute at once when the rest fall back here. Not a policy: Runs of the agent on
+    # this host do not count.
+    remote_unbounded: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +49,9 @@ class ConcurrencyLimiter:
         self._held: dict[str, LimitKeys] = {}
         # Held inboxes admitted for a remote executor; they hold no local slot.
         self._remote: set[str] = set()
+        # Those admitted for an agent of limits.remote_unbounded.
+        self._remote_unbounded: set[str] = set()
+        self._node_capacity: Callable[[], int] = lambda: 0
         # Local slots taken by Runs that fell back from the relay nodes.
         self._fallen_back = 0
         # Every driver and agent counted for an inbox until its dispatch ends: the keys it was admitted with and those
@@ -74,14 +81,20 @@ class ConcurrencyLimiter:
 
         return _unsubscribe
 
+    def attach_nodes(self, capacity: Callable[[], int]) -> Callable[[], None]:
+        # capacity: the relay nodes' online slots. Returns what to call when they change.
+        self._node_capacity = capacity
+        return self._notify
+
     def enqueue(self, inbox_id: str) -> None:
         # A wake: the inbox keeps its place if it already waits, and is checked again on fresh keys.
         self._waiting.setdefault(inbox_id, next(self._seq))
         self._refused.pop(inbox_id, None)
 
-    def dequeue(self, inbox_id: str) -> None:
-        self._waiting.pop(inbox_id, None)
-        self._refused.pop(inbox_id, None)
+    def dequeue(self, *inbox_ids: str) -> None:
+        for inbox_id in inbox_ids:
+            self._waiting.pop(inbox_id, None)
+            self._refused.pop(inbox_id, None)
         self.settle()
 
     def refused(self, inbox_id: str) -> LimitKeys | None:
@@ -103,6 +116,9 @@ class ConcurrencyLimiter:
             raise ValueError("[runner.local] max_concurrent must be >= 1")
         self._local_slots = local_slots
         self._limits = limits or ConcurrencyLimits()
+        # Refused keys follow the old drivers and limits: until the pool resolves them again, every queued inbox may
+        # lack only a local slot, so no ticket overtakes it to a slot this adds.
+        self._refused.clear()
         self.settle()
         self._notify()
 
@@ -160,6 +176,9 @@ class ConcurrencyLimiter:
         # A fallen-back Run waiting from earlier than the inbox goes first.
         if not keys.remote and (self._local_full() or self._ticket_ahead(inbox_id)):
             return False
+        if (keys.remote and keys.agent in self._limits.remote_unbounded
+                and len(self._remote_unbounded) >= self._node_capacity() + self._local_slots):
+            return False
         return self._policy_allows(keys.project, keys.executor, keys.agent)
 
     def _waits_for_local_slot_only(self, inbox_id: str, keys: LimitKeys | None) -> bool:
@@ -187,6 +206,8 @@ class ConcurrencyLimiter:
         self._held[inbox_id] = keys
         if remote:
             self._remote.add(inbox_id)
+            if agent_key in self._limits.remote_unbounded:
+                self._remote_unbounded.add(inbox_id)
         self._counted[inbox_id] = (set(), set())
         if project_key is not None:
             self._projects[project_key] += 1
@@ -211,6 +232,7 @@ class ConcurrencyLimiter:
         if keys is None:
             return
         self._remote.discard(inbox_id)
+        self._remote_unbounded.discard(inbox_id)
         if keys.project is not None:
             self._projects[keys.project] -= 1
             if self._projects[keys.project] <= 0:
