@@ -7,6 +7,7 @@ import fcntl
 import json
 import logging
 import os
+import ssl
 import signal
 import sys
 import tomllib
@@ -34,7 +35,7 @@ _TABLES: Final[Mapping[str, frozenset[str]]] = {
     ),
     "namespaces": frozenset({"hb"}),
     "projects": frozenset(),
-    "relay": frozenset({"url", "token_file"}),
+    "relay": frozenset({"url", "token_file", "ca_file"}),
 }
 
 
@@ -52,9 +53,16 @@ class RunnerServiceConfig:
     token_file: Path
     drivers: Mapping[str, CLIDriver] = field(default_factory=service_drivers)
     tool_guard: ToolGuard | None = None
+    # wss only: the one CA the hub's certificate must chain to.
+    ca_file: Path | None = None
 
     def open_daemon(self) -> RunnerDaemon:
         return RunnerDaemon(self.runner, drivers=self.drivers, tool_guard=self.tool_guard)
+
+    def ssl_context(self) -> ssl.SSLContext | None:
+        if self.ca_file is None:
+            return None
+        return ssl.create_default_context(cafile=str(self.ca_file))
 
 
 def parse_service_config(raw: Mapping[str, Any], *, base_dir: Path) -> RunnerServiceConfig:
@@ -84,16 +92,36 @@ def parse_service_config(raw: Mapping[str, Any], *, base_dir: Path) -> RunnerSer
             raise ValueError(message)
     relay = cast(Mapping[str, Any], raw["relay"])
     url = str(relay.get("url", ""))
-    parsed = urlsplit(url)
-    if (parsed.scheme, parsed.netloc, parsed.path) != ("ws", f"{_LOOPBACK}:{parsed.port}", RELAY_PATH) or parsed.query:
-        raise ValueError(f"relay.url must be ws://{_LOOPBACK}:<port>{RELAY_PATH}")
+    ca_raw = str(relay.get("ca_file", "")).strip()
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        parsed, port = None, None
+    # Plain ws only to this machine (the end of an encrypted tunnel); across a network, wss to a hub whose certificate
+    # chains to ca_file and nothing else.
+    loopback = parsed is not None and (parsed.scheme, parsed.netloc) == ("ws", f"{_LOOPBACK}:{port}")
+    direct = parsed is not None and parsed.scheme == "wss" and bool(parsed.hostname) and port is not None and not (
+        parsed.username or parsed.password
+    )
+    if parsed is None or not (loopback or direct) or parsed.path != RELAY_PATH or parsed.query or parsed.fragment:
+        raise ValueError(f"relay.url must be ws://{_LOOPBACK}:<port>{RELAY_PATH} or wss://<host>:<port>{RELAY_PATH}")
+    if direct and not ca_raw:
+        raise ValueError("relay.ca_file is required with wss: the hub's certificate must chain to it")
+    if loopback and ca_raw:
+        raise ValueError("relay.ca_file is for wss only")
     token_raw = str(relay.get("token_file", "")).strip()
     if not token_raw:
         raise ValueError("relay.token_file is required")
-    token_file = Path(token_raw).expanduser()
     return RunnerServiceConfig(
-        runner=config, relay_url=url, token_file=token_file if token_file.is_absolute() else base_dir / token_file
+        runner=config, relay_url=url, token_file=_under(base_dir, token_raw),
+        ca_file=_under(base_dir, ca_raw) if ca_raw else None,
     )
+
+
+def _under(base_dir: Path, raw: str) -> Path:
+    path = Path(raw).expanduser()
+    return path if path.is_absolute() else base_dir / path
 
 
 def load_service_config(path: Path) -> RunnerServiceConfig:
@@ -110,6 +138,8 @@ def _check_paths(config: RunnerServiceConfig) -> None:
             Path(driver.command).is_file() and os.access(driver.command, os.X_OK)
         ):
             raise ValueError(f"executors.{driver.executor_id}.command {driver.command} is not an executable file")
+    # A missing or unreadable CA file fails here, before the service dials out with it.
+    config.ssl_context()
 
 
 def _lock_state_dir(state_dir: Path) -> int:
@@ -126,7 +156,7 @@ def _lock_state_dir(state_dir: Path) -> int:
 
 async def serve(config: RunnerServiceConfig, token: str, stop: asyncio.Event) -> int:
     daemon = config.open_daemon()
-    agent = RunnerRelayAgent(daemon=daemon, hub_url=config.relay_url, token=token)
+    agent = RunnerRelayAgent(daemon=daemon, hub_url=config.relay_url, token=token, ssl_context=config.ssl_context())
     stopping = asyncio.ensure_future(stop.wait())
     try:
         await agent.start()

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from agent_runtime.core.models import Event
+from agent_runtime.engine.base_ref import BASE_REF_KEY, base_ref_problem
 
 # Short general rules and the entry point; always included when present.
 ENTRY_FILE = "AGENTS.md"
@@ -150,12 +151,21 @@ def pin_head(workdir: str | Path, origin: str) -> GuidancePin:
     return GuidancePin(workdir=str(root), commit=commit, origin=origin)
 
 
+class InvalidBaseRef(ValueError):
+    # The task's own base_ref is the problem: retrying the same task cannot get past it.
+    pass
+
+
 def merge_base(workdir: str | Path, base_ref: str) -> tuple[str, str]:
+    # Any revision git resolves works here (a review may name HEAD~1); only one that names no commit is invalid.
     candidates = (base_ref,) if base_ref else ("origin/HEAD", "main")
     for ref in candidates:
         proc = _git(workdir, "merge-base", ref, "HEAD")
         if proc.returncode == 0 and _out(proc):
             return _out(proc), ref
+    if base_ref and resolve_commit(workdir, base_ref) is None:
+        raise InvalidBaseRef(base_ref_problem(base_ref)
+                             or f"{BASE_REF_KEY} 无效：{base_ref}（在 {workdir} 里解析不到提交）")
     raise ValueError(f"cannot find a merge base with {' or '.join(candidates)} in {workdir}; pass 'base_ref'")
 
 

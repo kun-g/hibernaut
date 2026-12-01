@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import ipaddress
 import logging
+import ssl
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from typing import Any, cast
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 
 from runner.protocol import (
     InterruptRequest,
@@ -17,6 +19,7 @@ from runner.protocol import (
     RunRequest,
     RunResult,
     RunnerCapabilities,
+    SESSION_RUNNER_KEY,
     ToolAuthorizer,
     ToolCall,
     ToolDecision,
@@ -76,11 +79,18 @@ class _DispatchGate:
     users: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class RelayNode:
+    # One node's own token, and the addresses it may connect from (empty: any address the hub admits).
+    token: str
+    peers: frozenset[str] = frozenset()
+
+
 class RunnerRelayHub:
     def __init__(
         self,
         *,
-        shared_token: str,
+        shared_token: str = "",
         affinity: WorkspaceAffinityStore,
         registry: NodeRegistry | None = None,
         path: str = "/ws/runner",
@@ -88,9 +98,24 @@ class RunnerRelayHub:
         heartbeat_seconds: float = 20.0,
         ack_timeout_seconds: float = 10.0,
         admit: Callable[[RunnerCapabilities], str | None] | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+        allowed_peers: Collection[str] | None = None,
+        nodes: Mapping[str, RelayNode] | None = None,
     ) -> None:
-        if not shared_token:
-            raise ValueError("shared_token must be non-empty")
+        if bool(shared_token) == bool(nodes):
+            raise ValueError("give either shared_token or nodes")
+        if nodes and (any(not n.token for n in nodes.values()) or len({n.token for n in nodes.values()}) < len(nodes)):
+            raise ValueError("every node needs a token of its own")
+        # A node's token admits that runner_id only, so one node cannot take over another's connection.
+        self._nodes = {
+            runner_id: (node.token, frozenset(ipaddress.ip_address(p) for p in node.peers))
+            for runner_id, node in (nodes or {}).items()
+        }
+        # A hub listening beyond loopback: TLS after the peer check, so an address not listed gets no handshake at all.
+        self._ssl = ssl_context
+        self._allowed_peers = (
+            frozenset(ipaddress.ip_address(p) for p in allowed_peers) if allowed_peers is not None else None
+        )
         # Says why an authenticated node may not serve here, or None; asked for the hello and every heartbeat report.
         self._admit = admit
         self._token = shared_token
@@ -282,7 +307,7 @@ class RunnerRelayHub:
                         "type": "run.submit",
                         "conn_epoch": conn.conn_epoch,
                         "caller_id": caller_id,
-                        "request": req.to_dict(),
+                        "request": _for_node(req, runner_id).to_dict(),
                         "ts": utc_now_iso(),
                     },
                 )
@@ -374,7 +399,8 @@ class RunnerRelayHub:
             return None
         resp = await self._rpc(conn, "run.query", {"caller_id": caller_id, "run_id": run_id})
         res_raw = resp.get("result")
-        return RunResult.from_dict(cast(Mapping[str, Any], res_raw)) if isinstance(res_raw, Mapping) else None
+        return _attributed(RunResult.from_dict(cast(Mapping[str, Any], res_raw)), runner_id) if isinstance(
+            res_raw, Mapping) else None
 
     async def interrupt(self, req: InterruptRequest, *, caller_id: str = "hibernaut") -> InterruptResult:
         # Only the caller that submitted a run may stop it; the node checks the same against its own record.
@@ -450,6 +476,13 @@ class RunnerRelayHub:
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         conn: _RunnerConn | None = None
         try:
+            peer = _peer_address(writer)
+            if self._allowed_peers is not None:
+                if peer is None or peer not in self._allowed_peers:
+                    _log.warning("relay refused a connection from %s: not an allowed peer", peer)
+                    return
+            if self._ssl is not None:
+                await writer.start_tls(self._ssl, ssl_handshake_timeout=self._auth_timeout)
             await asyncio.wait_for(server_handshake(reader, writer, expected_path=self._path), timeout=self._auth_timeout)
             hello = await asyncio.wait_for(
                 recv_json(reader, writer, expect_masked=True, send_masked=False),
@@ -459,13 +492,13 @@ class RunnerRelayHub:
                 await send_close(writer, CLOSE_AUTH_FAILED, "expected hello", mask=False)
                 return
             token = str(hello.get("token", ""))
-            # As bytes: compare_digest raises on a str that is not ASCII.
-            if not hmac.compare_digest(token.encode("utf-8", "surrogatepass"), self._token.encode("utf-8")):
-                _log.warning("relay refused a connection: invalid token")
-                await send_close(writer, CLOSE_AUTH_FAILED, "invalid token", mask=False)
-                return
             caps = RunnerCapabilities.from_dict(cast(Mapping[str, Any], hello["capabilities"]))
             runner_id = caps.runner_id
+            failure = self._authenticate(token, runner_id, peer)
+            if failure is not None:
+                _log.warning("relay refused a connection: %s", failure)
+                await send_close(writer, CLOSE_AUTH_FAILED, "invalid token", mask=False)
+                return
             if self._stopping:
                 await send_close(writer, CLOSE_NORMAL, "hub shutdown", mask=False)
                 return
@@ -525,6 +558,20 @@ class RunnerRelayHub:
                 except OSError:
                     pass
 
+    def _authenticate(
+        self, token: str, runner_id: str, peer: ipaddress.IPv4Address | ipaddress.IPv6Address | None,
+    ) -> str | None:
+        # As bytes: compare_digest raises on a str that is not ASCII.
+        given = token.encode("utf-8", "surrogatepass")
+        if not self._nodes:
+            return None if hmac.compare_digest(given, self._token.encode("utf-8")) else "invalid token"
+        known = self._nodes.get(runner_id)
+        if known is None or not hmac.compare_digest(given, known[0].encode("utf-8")):
+            return f"invalid token for runner {runner_id!r}"
+        if known[1] and peer not in known[1]:
+            return f"runner {runner_id!r} may not connect from {peer}"
+        return None
+
     def _dispatch_inbound(self, runner_id: str, epoch: int, frame: dict[str, Any]) -> None:
         ftype = frame.get("type")
         if ftype == "pong":
@@ -549,6 +596,7 @@ class RunnerRelayHub:
             res = RunResult.from_dict(cast(Mapping[str, Any], frame["result"]))
             if not self._sent_on(res.run_id, runner_id, epoch):
                 return
+            res = _attributed(res, runner_id)
             fut = self._pending_result.get(res.run_id)
             if fut is not None and not fut.done():
                 fut.set_result(res)
@@ -612,3 +660,38 @@ class RunnerRelayHub:
                     )
                 except OSError:
                     pass
+
+
+def _peer_address(writer: asyncio.StreamWriter) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    peer: object = writer.get_extra_info("peername")
+    if not isinstance(peer, tuple) or not peer:
+        return None
+    try:
+        address = ipaddress.ip_address(str(cast(tuple[object, ...], peer)[0]))
+    except ValueError:
+        return None
+    # A dual-stack socket reports an IPv4 peer as ::ffff:a.b.c.d.
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped
+    return address
+
+
+
+def _for_node(req: RunRequest, runner_id: str) -> RunRequest:
+    owner = req.metadata.get(SESSION_RUNNER_KEY)
+    if req.executor_session_id is not None and isinstance(owner, str) and owner != runner_id:
+        return replace(req, executor_session_id=None)
+    return req
+
+
+def _attributed(res: RunResult, runner_id: str) -> RunResult:
+    # The connection's authenticated runner_id decides who ran it; a node naming another one is not believed.
+    if res.runner_id == runner_id and (res.log_ref is None or res.log_ref.runner_id == runner_id):
+        return res
+    claimed = res.log_ref.runner_id if res.runner_id == runner_id and res.log_ref is not None else res.runner_id
+    _log.warning("runner %r reported run %s as %r; result discarded", runner_id, res.run_id, claimed)
+    return replace(
+        res, runner_id=runner_id, status="failed", error_kind="permission_denied", exit_code=None,
+        error_summary=f"runner {runner_id!r} reported this run as {claimed!r}; result discarded",
+        stdout_excerpt="", final_text=None, structured_output=None, log_ref=None, executor_session_id=None,
+    )
