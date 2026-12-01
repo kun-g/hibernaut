@@ -26,9 +26,15 @@ def test_scrub_text_leaves_ordinary_text(text: str) -> None:
 
 def test_scrub_text_keeps_neighbouring_query_parameters() -> None:
     assert scrub_text("https://x/?token=examplevalue&page=2") == f"https://x/?token={REDACTED}&page=2"
+    assert scrub_text("https://x/?token=examplevalue&flag") == f"https://x/?token={REDACTED}&flag"
 
 
-@pytest.mark.parametrize("unit", ["a-", "a_", "a://b:", "token=", '"'])
+def test_scrub_text_keeps_json_fields_after_a_quoted_authorization() -> None:
+    text = '{"Authorization": "Digest username=\\"u\\"", "status": 401}'
+    assert scrub_text(text) == f'{{"Authorization": "{REDACTED}", "status": 401}}'
+
+
+@pytest.mark.parametrize("unit", ["a-", "a_", "a://b:", "+a", "token=", "?token=", '"', "authorization: "])
 def test_scrub_text_stays_linear_on_long_input(unit: str) -> None:
     # A quadratic pattern takes seconds here; a linear one takes milliseconds.
     text = unit * 100_000

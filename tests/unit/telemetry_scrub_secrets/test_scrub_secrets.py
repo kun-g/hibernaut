@@ -5,7 +5,8 @@ from telemetry import REDACTED, scrub_text
 
 def test_scrub_text_redacts_tokens_secrets_and_url_passwords() -> None:
     raw = (
-        "Authorization: Bearer super_secret_token_12345 "
+        # An unquoted Authorization value runs to the end of its line, so it sits on its own line.
+        "Authorization: Bearer super_secret_token_12345\n"
         "ghp_abcdefghijklmnopqrstuvwxyz012345 "
         "sk-proj-1234567890abcdef123456 "
         "token=my_inline_secret_value "
@@ -29,6 +30,13 @@ def test_scrub_text_redacts_tokens_secrets_and_url_passwords() -> None:
         ("Authorization: ApiKey abc123xyz", "abc123xyz"),
         ('Authorization: Digest username="u", response="6629fae49393a053"', "6629fae49393a053"),
         ("proxy-authorization: Basic Zm9vOmJhcg==", "Zm9vOmJhcg=="),
+        ('Authorization: OAuth oauth_token="abc", oauth_signature="sig9"', "sig9"),
+        ('Authorization: Signature keyId="k",signature="zzz9"', "zzz9"),
+        ('{"Authorization": "Digest username=\\"u\\", response=\\"r1r1\\"", "x": 1}', "r1r1"),
+        ("password=first&name=second", "second"),
+        ('password="first\\\nsecondline"', "secondline"),
+        ("+postgres://u:pw1secret@db/app", "pw1secret"),
+        ("-redis://:pw2secret@h", "pw2secret"),
         ('"Authorization": "Bearer abcdefgh123"', "abcdefgh123"),
         ("postgresql://app:dbpass@db/app", "dbpass"),
         ("redis://:hunter22@cache:6379/0", "hunter22"),

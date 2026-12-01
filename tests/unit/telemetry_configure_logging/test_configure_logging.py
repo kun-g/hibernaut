@@ -18,9 +18,13 @@ def test_configure_logging_rejects_bad_level_before_replacing_handlers() -> None
     assert root.level == logging.DEBUG
 
 
-def test_configure_logging_accepts_registered_custom_level_name() -> None:
+def test_configure_logging_accepts_registered_custom_level_name(monkeypatch: pytest.MonkeyPatch) -> None:
     logging.addLevelName(25, "TelemetryNotice")
     configure_logging("hb", level="TelemetryNotice", stream=io.StringIO())
+    assert logging.getLogger().level == 25
+    logging.getLogger().setLevel(logging.WARNING)
+    monkeypatch.setenv("HB_LOG_LEVEL", "TelemetryNotice")
+    configure_logging("hb", stream=io.StringIO())
     assert logging.getLogger().level == 25
 
 

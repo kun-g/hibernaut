@@ -13,25 +13,43 @@ _SECRET_NAMES = (
 # Authorization is handled in free text by its own header pattern below.
 _SENSITIVE_KEY_RE = re.compile(rf"(?i)(?:.*[_-])?(?:{_SECRET_NAMES}|authorization)")
 
-# The name must start at a non-alphanumeric boundary (`notasecret=` stays; `GITHUB_TOKEN=` still matches
-# at `TOKEN`) and be followed directly by `:` or `=` (`token count: 3` stays). No prefix is consumed, so
-# each position costs constant work and long identifiers stay linear. Quoted values are replaced up to
-# the closing quote, or to the end when an upstream cut dropped it. Bare values stop at whitespace,
-# quotes and `,;}`, and at `&` only when it starts another `name=` (a neighbouring query parameter).
+# `name=value` inside a URL query string: the value ends at the next `&`, `#` or whitespace.
+_QUERY_PARAM_RE = re.compile(rf"(?i)(?<=[?&])((?:{_SECRET_NAMES})=)[^&#\s\"'<>]+")
+
+# Everywhere else the name must start at a non-alphanumeric boundary (`notasecret=` stays; `GITHUB_TOKEN=`
+# still matches at `TOKEN`) that is not `?`/`&` (query parameters are handled above), and be followed
+# directly by `:` or `=` (`token count: 3` stays). No prefix is consumed, so each position costs constant
+# work and long identifiers stay linear. Quoted values run to the closing quote (escapes, including an
+# escaped newline, are skipped), or to the end when an upstream cut dropped it; bare values run to
+# whitespace, quotes or `,;}`.
 _KEY_VALUE_RE = re.compile(
     rf"""(?ix)
-    (?<![A-Za-z0-9])
+    (?<![A-Za-z0-9?&])
     (?P<key>(?:{_SECRET_NAMES})["']?\s*[:=]\s*)
     (?:
-        "(?P<dq>(?:[^"\\]|\\.)*)(?P<dq_end>"?)
-      | '(?P<sq>(?:[^'\\]|\\.)*)(?P<sq_end>'?)
-      | (?P<bare>(?:[^\s"',;}}&]|&(?![A-Za-z0-9_.-]*=))+)
+        "(?P<dq>(?:[^"\\]|\\[\s\S])*)(?P<dq_end>"?)
+      | '(?P<sq>(?:[^'\\]|\\[\s\S])*)(?P<sq_end>'?)
+      | (?P<bare>[^\s"',;}}]+)
+    )
+    """
+)
+
+# Authorization headers: the whole value whatever the scheme (Bearer, Basic, Digest, OAuth, Signature...).
+# Quoted values run to the closing quote; an unquoted header value runs to the end of the line.
+_AUTHORIZATION_RE = re.compile(
+    r"""(?ix)
+    (?<![A-Za-z0-9])
+    (?P<key>(?:proxy-)?authorization["']?\s*[:=]\s*)
+    (?:
+        "(?P<dq>(?:[^"\\]|\\[\s\S])*)(?P<dq_end>"?)
+      | '(?P<sq>(?:[^'\\]|\\[\s\S])*)(?P<sq_end>'?)
+      | (?P<bare>[^\r\n]+)
     )
     """
 )
 
 
-def _replace_key_value(match: re.Match[str]) -> str:
+def _replace_quoted_or_bare(match: re.Match[str]) -> str:
     key = match.group("key")
     for quote, value, end in (('"', "dq", "dq_end"), ("'", "sq", "sq_end")):
         if match.group(value) is not None:
@@ -42,25 +60,21 @@ def _replace_key_value(match: re.Match[str]) -> str:
 
 
 _PATTERNS: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], ...] = (
-    # Authorization headers. Digest / AWS SigV4 carry comma-separated parameters, so their whole value is
-    # replaced up to the line end or closing quote; other schemes (or none) carry a single credential.
-    (
-        re.compile(
-            r"(?i)(?<![A-Za-z0-9])((?:proxy-)?authorization[\"']?\s*[:=]\s*[\"']?)"
-            r"(?:(digest|aws4-hmac-sha256)\s+[^\r\n]+"
-            r"|((?:bearer|basic|token|apikey|api-key|key|hmac|negotiate|ntlm)\s+)?[^\s\"',;]+)"
-        ),
-        lambda m: f"{m.group(1)}{m.group(2) or m.group(3) or ''}{' ' if m.group(2) else ''}{REDACTED}",
-    ),
+    (_AUTHORIZATION_RE, _replace_quoted_or_bare),
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), rf"\1{REDACTED}"),
     # Common API / VCS token prefixes (GitHub, OpenAI/Anthropic, Slack, etc.).
     (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{16,}\b"), REDACTED),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), REDACTED),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), REDACTED),
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{12,}\b"), REDACTED),
-    # Credentials embedded in URLs of any scheme: https://user:pass@host, postgresql://u:p@db, redis://:p@h.
-    # The scheme starts where no scheme character precedes it, so a long hyphenated run is scanned once.
-    (re.compile(r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*://[^/\s:@]*:)([^/\s@]+)(@)"), rf"\1{REDACTED}\3"),
+    # Credentials embedded in URLs of any scheme: https://user:pass@host, postgresql://u:p@db, redis://:p@h,
+    # also right after a diff `+`/`-`. Schemes are capped at 32 characters so every start costs bounded work.
+    (
+        re.compile(r"(?i)(?<![a-z0-9])([a-z][a-z0-9+.-]{0,31}://[^/\s:@]*:)([^/\s@]+)(@)"),
+        rf"\1{REDACTED}\3",
+    ),
+    (_QUERY_PARAM_RE, rf"\1{REDACTED}"),
+    (_KEY_VALUE_RE, _replace_quoted_or_bare),
 )
 
 
@@ -86,7 +100,7 @@ def scrub_text(text: str, *, secrets: Iterable[str] = ()) -> str:
         result = result.replace(secret, REDACTED)
     for pattern, replacement in _PATTERNS:
         result = pattern.sub(replacement, result)
-    return _KEY_VALUE_RE.sub(_replace_key_value, result)
+    return result
 
 
 def clip_message(text: str, *, limit: int = 500) -> str:

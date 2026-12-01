@@ -67,11 +67,27 @@ def _record_event(record: logging.LogRecord) -> str:
     return f"{record.name}.{record.levelname.lower()}"
 
 
+# Python refuses int<->str conversion beyond 4300 digits (sys.set_int_max_str_digits); 4096 bits is ~1233.
+_MAX_INT_BITS = 4096
+
+
 def _is_json_number(value: object) -> TypeGuard[int | float]:
-    # ints are exact in JSON at any size; math.isfinite would overflow on them.
+    # math.isfinite would overflow on big ints, and json.dumps raises on ints past the digit limit.
     if isinstance(value, bool):
         return False
-    return isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
+    if isinstance(value, int):
+        return value.bit_length() <= _MAX_INT_BITS
+    return isinstance(value, float) and math.isfinite(value)
+
+
+def _safe_str(value: object) -> str:
+    # A formatter that raises makes logging print the raw, unscrubbed record to stderr.
+    if isinstance(value, int) and value.bit_length() > _MAX_INT_BITS:
+        return f"<int of {value.bit_length()} bits>"
+    try:
+        return str(value)
+    except Exception:
+        return f"<unprintable {type(value).__name__}>"
 
 
 def _clean_fields(
@@ -85,8 +101,8 @@ def _clean_fields(
         return clip_message(scrub_text(text, secrets=secrets), limit=max_message_chars)
 
     def safe_id(text: str) -> str:
-        # Identifiers are queried by exact value, so they are scrubbed but never clipped.
-        return scrub_text(text, secrets=secrets)
+        # Identifiers are queried by exact value: scrubbed and kept on one line, never clipped.
+        return clip_message(scrub_text(text, secrets=secrets), limit=0)
 
     raw_msg = record.getMessage()
     if record.exc_info and record.exc_info[1] is not None:
@@ -131,7 +147,7 @@ def _clean_fields(
                 entry[k] = raw_v
             else:
                 # Strings, objects and inf/nan (json.dumps would emit non-standard Infinity/NaN).
-                entry[k] = safe(str(raw_v))
+                entry[k] = safe(_safe_str(raw_v))
     return entry
 
 
@@ -205,7 +221,7 @@ def configure_logging(
         raise ValueError(f"unsupported log format {fmt_name!r}; expected 'json' or 'text'")
 
     resolved_level: str | int = (
-        level if level is not None else os.environ.get("HB_LOG_LEVEL", "INFO").strip().upper()
+        level if level is not None else os.environ.get("HB_LOG_LEVEL", "INFO")
     )
     # Validate before touching the root logger so a bad level leaves existing handlers in place.
     if isinstance(resolved_level, str):

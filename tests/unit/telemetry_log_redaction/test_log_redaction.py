@@ -34,16 +34,18 @@ def test_json_log_keeps_identifiers_whole_and_huge_ints_exact() -> None:
     buf = io.StringIO()
     configure_logging("hb", level="INFO", log_format="json", stream=buf, max_message_chars=15)
     run_id = "run_0f8fad5b-d9cb-469f-a165-70867728950e"
-    with log_context(run_id=run_id):
+    with log_context(run_id=run_id, session_id="sess\nsplit"):
         emit_event(
             logging.getLogger("telemetry.test.ids"),
             logging.INFO,
             "delivery.pull_request.opened",
             "a message longer than fifteen characters",
-            fields={"big": 10**309},
+            fields={"big": 10**309, "huge": 10**5000},
         )
     payload = json.loads(buf.getvalue())
     assert payload["run_id"] == run_id
+    assert payload["session_id"] == "sess split"
     assert payload["event"] == "delivery.pull_request.opened"
     assert payload["big"] == 10**309
+    assert payload["huge"].startswith("<int of ")
     assert len(payload["msg"]) == 15
