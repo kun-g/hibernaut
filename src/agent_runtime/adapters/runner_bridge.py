@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from collections.abc import Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
@@ -136,8 +137,12 @@ class RunnerExecutorBridge:
         authorize_tools: bool = False,
         node_wait_seconds: float = 0.0,
         readonly: bool = False,
+        fallback: RunnerPort | None = None,
     ) -> None:
         self._runner = runner
+        # Takes a Run no node took within node_wait_seconds (none online, or no free slot). Only for read-only Runs:
+        # a writable one would leave its work where the next Run of the same work_key cannot find it.
+        self._fallback = fallback
         # Every Run is read-only, whatever its events ask for.
         self._readonly = readonly
         # None means unknown. An executor that may call tools runs only with authorize_tools, which puts each call to
@@ -288,22 +293,44 @@ class RunnerExecutorBridge:
                     result = await self._runner.run(req, authorizer=authorizer)
                 remaining = deadline - loop.time()
                 # slots_full, workspace_busy: nothing ran, and the same request may run once the cause is gone.
-                if result.status != "refused" or result.error_kind != "rate_limit" or remaining <= 0:
+                if result.status != "refused" or result.error_kind != "rate_limit":
                     return result
-            except (NoEligibleRunnerError, NodeAffinityOfflineError):
+                if remaining <= 0:
+                    if self._fallback is None:
+                        return result
+                    return await self._run_fallback(req, authorizer, result.error_summary or "no free slot")
+            except (NoEligibleRunnerError, NodeAffinityOfflineError) as exc:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
-                    raise
+                    if self._fallback is None:
+                        raise
+                    return await self._run_fallback(req, authorizer, str(exc))
             if await _set_within(stop, min(_NODE_POLL_SECONDS, remaining)):
                 raise RunCancelled("interrupted while waiting for a runner node")
 
+    async def _run_fallback(self, req: RunRequest, authorizer: ToolAuthorizer | None, why: str) -> RunResult:
+        assert self._fallback is not None
+        if not req.readonly:
+            raise RuntimeError(f"run {req.run_id} is writable; only read-only runs fall back to this host")
+        print(f"[hibernaut] [runner] run {req.run_id} ({req.executor_id}) runs on this host: {why}",
+              file=sys.stderr, flush=True)
+        if authorizer is None:
+            return await self._fallback.run(req)
+        return await self._fallback.run(req, authorizer=authorizer)
+
     async def _try_interrupt(self, run_id: str, reason: InterruptReason) -> bool:
-        try:
-            res = await self._runner.interrupt(InterruptRequest(run_id=run_id, reason=reason))
-        except Exception:
-            return False
+        # The Run is on one of them, and only that one knows its run_id.
+        for port in (self._runner, self._fallback):
+            if port is None:
+                continue
+            try:
+                res = await port.interrupt(InterruptRequest(run_id=run_id, reason=reason))
+            except Exception:
+                continue
+            if res.accepted or res.state == "already_finished":
+                return True
         # not_found: the runner has not registered the run yet, so ask again on the next poll.
-        return res.accepted or res.state == "already_finished"
+        return False
 
     async def _stop_run(self, run_task: asyncio.Task[RunResult], run_id: str) -> None:
         accepted = False

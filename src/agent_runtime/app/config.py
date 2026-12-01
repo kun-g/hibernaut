@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import ipaddress
 import json
 import logging
 import math
@@ -467,6 +468,14 @@ _TOOL_HOOK_STYLES: tuple[ToolHookStyle, ...] = ("claude", "grok", "cursor-agent"
 
 
 @dataclass(frozen=True, slots=True)
+class RunnerNodeConfig:
+    # relay: a node with a token file of its own, and the address it connects from ("" = any address admitted).
+    runner_id: str
+    token_file: str
+    address: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class RunnerLinkConfig:
     enabled: bool = False
     mode: RunnerMode = "in_process"
@@ -493,9 +502,23 @@ class RunnerLinkConfig:
     token_env: str = "HIBERNAUT_RUNNER_TOKEN"
     token_file: str = ""
     affinity_db_path: str = ""
+    # relay beyond loopback: the hub speaks TLS with this certificate and answers only these node addresses.
+    tls_cert_file: str = ""
+    tls_key_file: str = ""
+    allowed_peers: tuple[str, ...] = ()
+    # relay: one token per node instead of the shared token_env / token_file.
+    nodes: tuple[RunnerNodeConfig, ...] = ()
+    # relay, read-only only: a Run no node takes within node_wait_seconds runs here, with the node's fixed read-only
+    # CLI (runner.agent_service) at this absolute path. runner_id then names this host in the ledger.
+    fallback_command: str = ""
+    fallback_model: str = ""
 
 
 _RUNNER_KEYS = frozenset(f.name for f in dataclasses.fields(RunnerLinkConfig))
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_RUNNER_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+# A model id as the CLI takes it after --model (sonnet, claude-sonnet-5-5, vendor/model).
+_FALLBACK_MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:\[\]-]{0,127}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1018,8 +1041,9 @@ def _validate_runner_pilot(config: HibernautConfig) -> None:
         raise ValueError("runner_pilot.port is channels.port")
     if config.runner.enabled and config.runner.mode == "relay" and pilot.port == config.runner.listen_port:
         raise ValueError("runner_pilot.port is runner.listen_port; each relay needs its own port")
-    if config.runner.enabled and config.runner.mode == "relay" and pilot.token_file == config.runner.token_file:
-        raise ValueError("runner_pilot.token_file is runner.token_file; each relay needs its own token")
+    runner_tokens = {config.runner.token_file, *(n.token_file for n in config.runner.nodes)}
+    if config.runner.enabled and config.runner.mode == "relay" and pilot.token_file in runner_tokens:
+        raise ValueError("runner_pilot.token_file is a [runner] token file; each relay needs its own token")
     if config.memory_hub.http.enabled and pilot.port == config.memory_hub.http.listen_port:
         raise ValueError("runner_pilot.port is memory_hub.http.listen_port")
 
@@ -1103,6 +1127,45 @@ def parse_runner_link(
     if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= 65535:
         raise ValueError("runner.listen_port must be a port number (0 picks a free one)")
 
+    listen_host = text("listen_host", defaults.listen_host)
+    tls_cert_file, tls_key_file = path("tls_cert_file"), path("tls_key_file")
+    if bool(tls_cert_file) != bool(tls_key_file):
+        raise ValueError("runner.tls_cert_file and runner.tls_key_file go together")
+    allowed_peers = names("allowed_peers")
+    for peer in allowed_peers:
+        _ip_address(peer, "runner.allowed_peers")
+    nodes = _runner_nodes(item.get("nodes"), base_dir)
+    if nodes and ("token_env" in item or "token_file" in item):
+        raise ValueError("runner.nodes gives each node its own token; drop runner.token_env and runner.token_file")
+    if nodes and not allowed_peers:
+        allowed_peers = tuple(dict.fromkeys(n.address for n in nodes if n.address))
+        if any(not n.address for n in nodes) and listen_host not in _LOOPBACK_HOSTS:
+            raise ValueError("runner.nodes: beyond loopback every node needs an address")
+    if mode == "relay" and listen_host not in _LOOPBACK_HOSTS and not (tls_cert_file and allowed_peers):
+        raise ValueError(
+            "runner.listen_host beyond loopback needs tls_cert_file, tls_key_file and allowed_peers (or runner.nodes with "
+            "an address each): the token would "
+            "cross the network in the clear, and any address could try it"
+        )
+    fallback_command = text("fallback_command", "") if "fallback_command" in item else ""
+    fallback_model = text("fallback_model", "") if "fallback_model" in item else ""
+    if fallback_model and not fallback_command:
+        raise ValueError("runner.fallback_model needs runner.fallback_command")
+    if fallback_command:
+        if mode != "relay":
+            raise ValueError('runner.fallback_command is for mode = "relay" only')
+        if not readonly_only:
+            raise ValueError("runner.fallback_command needs readonly_only = true: only read-only Runs fall back")
+        if not Path(fallback_command).is_absolute():
+            raise ValueError("runner.fallback_command must be an absolute path")
+        if item.get("runner_id", defaults.runner_id) == defaults.runner_id:
+            raise ValueError(
+                'runner.fallback_command needs a runner_id other than "local": it names this host in the ledger, '
+                'where "local" means no node answered'
+            )
+        if fallback_model and not _FALLBACK_MODEL_RE.fullmatch(fallback_model):
+            raise ValueError("runner.fallback_model must be a model name")
+
     gateable = [n for n, t in templates.items() if n in agents and tool_hook_style(agents[n], t) is not None]
     executors = names("executors") if "executors" in item else tuple(gateable)
     if enabled:
@@ -1130,12 +1193,56 @@ def parse_runner_link(
         worktree_backend=backend,
         state_dir=path("state_dir"),
         logs_dir=path("logs_dir"),
-        listen_host=text("listen_host", defaults.listen_host),
+        listen_host=listen_host,
         listen_port=port,
         token_env=text("token_env", defaults.token_env),
         token_file=path("token_file"),
         affinity_db_path=path("affinity_db_path"),
+        tls_cert_file=tls_cert_file,
+        tls_key_file=tls_key_file,
+        allowed_peers=allowed_peers,
+        nodes=nodes,
+        fallback_command=fallback_command,
+        fallback_model=fallback_model,
     )
+
+
+def _ip_address(value: str, where: str) -> str:
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        raise ValueError(f"{where}: {value!r} is not an IP address") from None
+    return value
+
+
+def _runner_nodes(raw: Any, base_dir: Path | None) -> tuple[RunnerNodeConfig, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, dict):
+        raise ValueError("[runner.nodes] must be a table of [runner.nodes.<runner_id>]")
+    nodes: list[RunnerNodeConfig] = []
+    for runner_id, table in cast(dict[str, Any], raw).items():
+        where = f"runner.nodes.{runner_id}"
+        if not _RUNNER_ID_RE.fullmatch(runner_id):
+            raise ValueError(f"{where}: the runner_id cannot be used")
+        if not isinstance(table, dict):
+            raise ValueError(f"[{where}] must be a table")
+        node = cast(dict[str, Any], table)
+        if extra := sorted(set(node) - {"token_file", "address"}):
+            raise ValueError(f"[{where}] has unknown keys: {', '.join(extra)}")
+        token_file = node.get("token_file")
+        if not isinstance(token_file, str) or not token_file.strip():
+            raise ValueError(f"{where}.token_file is required")
+        address = node.get("address", "")
+        if not isinstance(address, str):
+            raise ValueError(f"{where}.address must be an IP address")
+        nodes.append(RunnerNodeConfig(
+            runner_id=runner_id, token_file=_resolve_path(token_file.strip(), base_dir),
+            address=_ip_address(address.strip(), f"{where}.address") if address.strip() else "",
+        ))
+    if len({n.token_file for n in nodes}) < len(nodes):
+        raise ValueError("runner.nodes: each node needs a token file of its own")
+    return tuple(nodes)
 
 
 def _warn_obsolete(section: dict[str, Any], scope: str, service: str, *keys: str) -> None:

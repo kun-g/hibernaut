@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import errno
 import os
+import socket
+import ssl
 import sys
 from collections.abc import MutableMapping
 from dataclasses import dataclass
@@ -51,6 +56,7 @@ from agent_runtime.engine import (
 from collaboration import CloseoutCoordinator, CloseoutStore, CollaborationHubServer, ExpertPoolRegistry
 from collaboration.suggestions import SuggestionStore
 from memory_hub import AuthPrincipal, MemoryHubConfig, StaticTokenAuth
+from runner.agent_service import agent_driver
 from runner.cli_drivers import CLIDriver
 from runner.config import NamespacePolicy, ProjectCheckout, RunnerConfig
 from runner.daemon import RunnerDaemon
@@ -58,11 +64,13 @@ from runner.protocol import RunnerPort
 from runner.registry import WorkspaceAffinityStore
 from runner.transport.auth import read_relay_token
 from runner.transport.in_process import InProcessRunnerClient
-from runner.transport.relay_hub import RunnerRelayHub
+from runner.transport.relay_hub import RelayNode, RunnerRelayHub
+from runner.workspace_guard import workspace_read_refusal
 
 RUNNER_CALLER_ID = "hibernaut"
 RUNNER_NAMESPACE = "hb"
 _LOOPBACK_ADDRESSES = frozenset({"127.0.0.1", "::1"})
+_BIND_RETRY_SECONDS = 15.0
 
 
 @dataclass
@@ -149,9 +157,10 @@ def build_runtime(
 class RunnerHandle:
     # One per process and shared by every config generation: a reload hands it on, so the Runs of a retired pool and of
     # the next one go through the same daemon or hub.
-    def __init__(self, link: RunnerLinkConfig, port: RunnerPort) -> None:
+    def __init__(self, link: RunnerLinkConfig, port: RunnerPort, fallback: RunnerPort | None = None) -> None:
         self._link = link
         self._port = port
+        self._fallback = fallback
         self._closed = False
         self.started = False
 
@@ -170,6 +179,7 @@ class RunnerHandle:
             authorize_tools=True,
             node_wait_seconds=self._link.node_wait_seconds,
             readonly=self._link.readonly_only,
+            fallback=self._fallback,
         )
 
     def apply(self, config: HibernautConfig) -> None:
@@ -232,25 +242,65 @@ class RelayRunnerHandle(RunnerHandle):
         link = config.runner
         # Executor subprocesses inherit os.environ; moving the token out keeps it away from agents.
         token = environ.pop(link.token_env, "")
-        if link.token_file:
+        nodes = {
+            n.runner_id: RelayNode(token=read_relay_token(Path(n.token_file)),
+                                   peers=frozenset({n.address}) if n.address else frozenset())
+            for n in link.nodes
+        }
+        if nodes:
+            token = ""
+            if len({n.token for n in nodes.values()}) < len(nodes):
+                raise ValueError("runner.nodes: two nodes hold the same token")
+        elif link.token_file:
             token = read_relay_token(Path(link.token_file))
-        if not token:
+        if not token and not nodes:
             raise ValueError(f'runner.mode = "relay" needs {link.token_env} in the environment')
         affinity_db = Path(link.affinity_db_path) if link.affinity_db_path else _runner_dir(config, "") / "affinity.db"
         self._affinity = WorkspaceAffinityStore(affinity_db)
-        self._hub = RunnerRelayHub(shared_token=token, affinity=self._affinity)
+        tls: ssl.SSLContext | None = None
+        if link.tls_cert_file:
+            tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+            tls.load_cert_chain(link.tls_cert_file, link.tls_key_file)
+        self._hub = RunnerRelayHub(
+            shared_token=token, nodes=nodes or None, affinity=self._affinity, ssl_context=tls,
+            allowed_peers=link.allowed_peers or None,
+        )
         self._address: tuple[str, int] | None = None
-        super().__init__(link, self._hub)
+        self._bind_retry: asyncio.Task[None] | None = None
+        self._fallback_daemon = _fallback_daemon(config) if link.fallback_command else None
+        fallback = (
+            InProcessRunnerClient(self._fallback_daemon, caller_id=RUNNER_CALLER_ID, bound_namespace=RUNNER_NAMESPACE)
+            if self._fallback_daemon is not None
+            else None
+        )
+        super().__init__(link, self._hub, fallback)
+
+    def apply(self, config: HibernautConfig) -> None:
+        if self._fallback_daemon is not None:
+            self._fallback_daemon.reconfigure(projects=_runner_projects(config), drivers=_fallback_drivers(config))
 
     @property
     def address(self) -> tuple[str, int] | None:
         return self._address
 
     async def _open(self) -> None:
+        try:
+            await self._listen()
+        except OSError:
+            if not _address_missing(self._link.listen_host):
+                raise
+            # The private network's address is not up yet (boot, a restarting VPN client). Everything else starts now;
+            # until the hub listens no node is online, so Runs wait node_wait_seconds and fall back or fail.
+            print(f"[hibernaut] [runner] relay hub cannot listen on {self._link.listen_host} yet (address not on this "
+                  f"host); retrying every {_BIND_RETRY_SECONDS:g}s", file=sys.stderr, flush=True)
+            self._bind_retry = asyncio.create_task(self._listen_later())
+
+    async def _listen(self) -> None:
         self._address = await self._hub.start(self._link.listen_host, self._link.listen_port)
         host, port = self._address
-        print(f"[hibernaut] [runner] relay hub listening on ws://{host}:{port}/ws/runner", file=sys.stderr, flush=True)
-        if host not in _LOOPBACK_ADDRESSES:
+        scheme = "wss" if self._link.tls_cert_file else "ws"
+        print(f"[hibernaut] [runner] relay hub listening on {scheme}://{host}:{port}/ws/runner", file=sys.stderr, flush=True)
+        if host not in _LOOPBACK_ADDRESSES and not self._link.tls_cert_file:
             print(
                 "[hibernaut] [runner] WARNING: the relay hub speaks plain ws; put TLS in front of it before nodes "
                 "connect over a network.",
@@ -258,10 +308,27 @@ class RelayRunnerHandle(RunnerHandle):
                 flush=True,
             )
 
+    async def _listen_later(self) -> None:
+        while True:
+            await asyncio.sleep(_BIND_RETRY_SECONDS)
+            try:
+                await self._listen()
+                return
+            except OSError as exc:
+                if not _address_missing(self._link.listen_host):
+                    print(f"[hibernaut] [runner] relay hub cannot listen: {exc}", file=sys.stderr, flush=True)
+
     async def _close(self) -> None:
+        if self._bind_retry is not None:
+            self._bind_retry.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._bind_retry
+            self._bind_retry = None
         self._address = None
         await self._hub.stop()
         self._affinity.close()
+        if self._fallback_daemon is not None:
+            self._fallback_daemon.close()
 
 
 def open_runner(
@@ -393,6 +460,55 @@ def _runner_projects(config: HibernautConfig) -> dict[str, ProjectCheckout]:
         )
         for project in config.projects.values()
     }
+
+
+def _address_missing(host: str) -> bool:
+    # asyncio reports a bind to an address this host lacks without its errno; a plain socket keeps it.
+    try:
+        infos = socket.getaddrinfo(host, 0, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    for family, kind, proto, _, address in infos:
+        with socket.socket(family, kind, proto) as probe:
+            try:
+                probe.bind(address)
+            except OSError as exc:
+                if exc.errno == errno.EADDRNOTAVAIL:
+                    continue
+            return False
+    return bool(infos)
+
+
+def _fallback_daemon(config: HibernautConfig) -> RunnerDaemon:
+    # The node's shape on this host: one slot unless told otherwise, read-only, Read / Grep / Glob confined to the Run's
+    # detached worktree of the project checkout, each call still put to the worker's PermissionPort.
+    link = config.runner
+    state_dir = _runner_dir(config, link.state_dir) / "fallback"
+    return RunnerDaemon(
+        RunnerConfig(
+            runner_id=link.runner_id,
+            max_concurrent=link.max_concurrent or 1,
+            worktree_backend="git",
+            interactive_surface="none",
+            namespaces={
+                RUNNER_NAMESPACE: NamespacePolicy(
+                    namespace=RUNNER_NAMESPACE, prefix=RUNNER_NAMESPACE, allowed_callers=(RUNNER_CALLER_ID,)
+                )
+            },
+            projects=_runner_projects(config),
+            state_dir=state_dir,
+            logs_dir=Path(link.logs_dir) if link.logs_dir else state_dir / "logs",
+            readonly_only=True,
+        ),
+        drivers=_fallback_drivers(config),
+        tool_guard=workspace_read_refusal,
+    )
+
+
+def _fallback_drivers(config: HibernautConfig) -> dict[str, CLIDriver]:
+    link = config.runner
+    model = link.fallback_model or None
+    return {name: agent_driver(name, link.fallback_command, model=model) for name in link.executors}
 
 
 def _runner_drivers(config: HibernautConfig) -> dict[str, CLIDriver]:
