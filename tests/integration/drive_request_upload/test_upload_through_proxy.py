@@ -88,8 +88,15 @@ def test_the_account_credential_writes_a_request_folder_into_requests(setup):
     assert files["0005-admin-users-cross-tenant.patch"].content == "diff --git a/x b/x\n+test\n"
     assert got["folder"] == {"id": folder[0].file_id, "name": REQUEST["name"]}
 
+    # A client retrying after a timeout: the second proxy finds the finished folder and writes nothing.
     status, again = _post(start(user_drive), REQUEST)
-    assert status == 409, again
+    assert status == 200, again
+    assert again["existing"] is True and again["folder"] == got["folder"]
+    assert len([it for it in google.children("requests") if it.name == REQUEST["name"]]) == 1
+
+    other = {"name": REQUEST["name"], "files": [{"name": "README.md", "text": "另一件事\n"}]}
+    status, refused = _post(start(user_drive), other)
+    assert status == 409, refused
 
 
 def test_the_service_account_alone_is_refused_for_lack_of_storage(setup):

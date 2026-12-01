@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import hmac
 import importlib
 import ipaddress
@@ -67,6 +68,8 @@ _REQUEST_FILE_TYPES = {
 _MAX_REQUEST_FILES = 20
 # Clients fall back to their old way of writing a request on exactly this answer, so it is part of the contract.
 REQUESTS_NOT_CONFIGURED = "request uploads are not configured on this proxy"
+_DIGEST_PROPERTY = "hbRequestDigest"
+_COMPLETE_PROPERTY = "hbRequestComplete"
 
 HttpRequestFn = Callable[[str, str, Mapping[str, str], bytes | None], bytes]
 
@@ -231,11 +234,22 @@ class TokenProvider(Protocol):
     def get_token(self) -> str: ...
 
 
+@dataclass(frozen=True, slots=True)
+class RequestFolder:
+    folder_id: str
+    # The idempotency key: sha256 of the request's name and files, set when the folder is created.
+    digest: str = ""
+    # Set once every file is written; a folder without it is still being written, or was abandoned.
+    complete: bool = False
+
+
 class RequestDriveProtocol(Protocol):
-    # IDs of every folder directly in parent_id with this name: Drive allows several with one name.
-    def folders_named(self, parent_id: str, name: str) -> list[str]: ...
-    def create_folder(self, name: str, parent_id: str) -> str: ...
+    # Every folder directly in parent_id with this name: Drive allows several with one name.
+    def request_folders(self, parent_id: str, name: str) -> list[RequestFolder]: ...
+    def create_folder(self, name: str, parent_id: str, properties: Mapping[str, str]) -> str: ...
+    def set_properties(self, file_id: str, properties: Mapping[str, str]) -> None: ...
     def upload_text(self, name: str, parent_id: str, text: str, mime_type: str) -> str: ...
+    def list_files(self, folder_id: str) -> list[DriveFileMeta]: ...
     def trash(self, file_id: str) -> None: ...
     # The folder and whether this credential may add files to it.
     def folder_meta(self, folder_id: str) -> tuple[DriveFileMeta, bool]: ...
@@ -353,19 +367,25 @@ class GoogleDriveHTTPClient:
         self._http("PATCH", url, self._auth_headers({"Content-Type": "application/json"}), b"{}")
 
     # Request uploads: supportsAllDrives lets the same calls reach a folder on a shared drive.
-    def folders_named(self, parent_id: str, name: str) -> list[str]:
+    def request_folders(self, parent_id: str, name: str) -> list[RequestFolder]:
         if not _DRIVE_ID.fullmatch(parent_id):
             raise ValueError("parent_id must be a Drive ID")
         escaped = name.replace("\\", "\\\\").replace("'", "\\'")
         query = (f"'{parent_id}' in parents and name = '{escaped}' and mimeType = '{_GOOGLE_FOLDER_MIME}' "
                  "and trashed = false")
-        items = self._list_all({"q": query, "fields": "nextPageToken,files(id)", "supportsAllDrives": "true",
-                                "includeItemsFromAllDrives": "true"})
-        return [str(item["id"]) for item in items]
+        items = self._list_all({"q": query, "fields": "nextPageToken,files(id,appProperties)",
+                                "supportsAllDrives": "true", "includeItemsFromAllDrives": "true"})
+        folders: list[RequestFolder] = []
+        for item in items:
+            props: dict[str, Any] = item.get("appProperties") or {}
+            folders.append(RequestFolder(str(item["id"]), str(props.get(_DIGEST_PROPERTY, "")),
+                                         props.get(_COMPLETE_PROPERTY) == "1"))
+        return folders
 
-    def create_folder(self, name: str, parent_id: str) -> str:
+    def create_folder(self, name: str, parent_id: str, properties: Mapping[str, str]) -> str:
         url = f"{self._files_url}?{urllib.parse.urlencode({'supportsAllDrives': 'true', 'fields': 'id'})}"
-        body = json.dumps({"name": name, "mimeType": _GOOGLE_FOLDER_MIME, "parents": [parent_id]}).encode("utf-8")
+        body = json.dumps({"name": name, "mimeType": _GOOGLE_FOLDER_MIME, "parents": [parent_id],
+                           "appProperties": dict(properties)}).encode("utf-8")
         reply = self._http("POST", url, self._auth_headers({"Content-Type": "application/json"}), body)
         return str(json.loads(reply.decode("utf-8"))["id"])
 
@@ -383,9 +403,15 @@ class GoogleDriveHTTPClient:
         reply = self._http("POST", f"{self._upload_url}?{query}", headers, body)
         return str(json.loads(reply.decode("utf-8"))["id"])
 
-    def trash(self, file_id: str) -> None:
+    def _patch_meta(self, file_id: str, change: Mapping[str, Any]) -> None:
         url = f"{self._files_url}/{urllib.parse.quote(file_id)}?{urllib.parse.urlencode({'supportsAllDrives': 'true'})}"
-        self._http("PATCH", url, self._auth_headers({"Content-Type": "application/json"}), b'{"trashed": true}')
+        self._http("PATCH", url, self._auth_headers({"Content-Type": "application/json"}), json.dumps(change).encode())
+
+    def set_properties(self, file_id: str, properties: Mapping[str, str]) -> None:
+        self._patch_meta(file_id, {"appProperties": dict(properties)})
+
+    def trash(self, file_id: str) -> None:
+        self._patch_meta(file_id, {"trashed": True})
 
     def folder_meta(self, folder_id: str) -> tuple[DriveFileMeta, bool]:
         params = urllib.parse.urlencode(
@@ -612,18 +638,31 @@ class DriveQueueGuard:
         files = _request_files(args.get("files"))
         drive = self._requests_drive
         assert drive is not None
-        exists = ProxyRefused(409, f"requests/ already has a folder named '{name}'")
+        digest = hashlib.sha256(json.dumps([name, files], ensure_ascii=False).encode("utf-8")).hexdigest()
+        exists = ProxyRefused(409, f"requests/ already has a different folder named '{name}'")
         with self._requests_lock:
-            if drive.folders_named(self._requests, name):
+            found = drive.request_folders(self._requests, name)
+            for folder in found:
+                if folder.digest == digest and folder.complete:
+                    # The same request again (a client retrying after a timeout): already delivered.
+                    return self._delivered(drive, folder.folder_id, name)
+            if any(folder.digest == digest for folder in found):
+                raise ProxyRefused(409, f"'{name}' is still being written by another call; ask again later")
+            if found:
                 raise exists
-            folder_id = drive.create_folder(name, self._requests)
+            folder_id = drive.create_folder(name, self._requests, {_DIGEST_PROPERTY: digest})
             # Two proxies (Mac and Linux) can still race past the check; every racer keeps only the folder with
             # the smallest ID, so exactly one survives and the others answer 409.
-            named = drive.folders_named(self._requests, name)
+            named = [folder.folder_id for folder in drive.request_folders(self._requests, name)]
             if folder_id in named and min(named) != folder_id:
                 self._trash_quietly(drive, folder_id)
-                raise exists
+                raise ProxyRefused(409, f"'{name}' is being written by another proxy; ask again later")
             return self._fill_request(drive, folder_id, name, files)
+
+    @staticmethod
+    def _delivered(drive: RequestDriveProtocol, folder_id: str, name: str) -> dict[str, Any]:
+        files = [{"id": meta.file_id, "name": meta.name} for meta in drive.list_files(folder_id)]
+        return {"folder": {"id": folder_id, "name": name}, "files": files, "existing": True}
 
     def _fill_request(
         self, drive: RequestDriveProtocol, folder_id: str, name: str, files: list[tuple[str, str]]
@@ -633,6 +672,7 @@ class DriveQueueGuard:
             for file_name, text in files:
                 mime = _REQUEST_FILE_TYPES[Path(file_name).suffix.lower()]
                 written.append({"id": drive.upload_text(file_name, folder_id, text, mime), "name": file_name})
+            drive.set_properties(folder_id, {_COMPLETE_PROPERTY: "1"})
         except Exception:
             # Upstream reads every folder in requests/ as a request; a half-written one must not stay there.
             self._trash_quietly(drive, folder_id)

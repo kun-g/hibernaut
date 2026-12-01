@@ -1,10 +1,11 @@
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 import pytest
 
-from agent_runtime.adapters.credential_proxy.gdrive_queue import DriveQueueGuard, ProxyRefused
+from agent_runtime.adapters.credential_proxy.gdrive_queue import DriveQueueGuard, ProxyRefused, RequestFolder
 from agent_runtime.adapters.gdrive_contract import DriveFileMeta
 from tests.support.new_project import FOLDER, MemoryDrive
 
@@ -23,10 +24,16 @@ class UploadDrive(MemoryDrive):
         self._next += 1
         return f"new-{self._next}"
 
-    def create_folder(self, name: str, parent_id: str) -> str:
+    properties: dict[str, dict[str, str]] = field(default_factory=dict[str, dict[str, str]])
+
+    def create_folder(self, name: str, parent_id: str, properties: Mapping[str, str]) -> str:
         folder_id = self._id()
         self.folder(folder_id, name, parent=parent_id)
+        self.properties[folder_id] = dict(properties)
         return folder_id
+
+    def set_properties(self, file_id: str, properties: Mapping[str, str]) -> None:
+        self.properties.setdefault(file_id, {}).update(properties)
 
     def upload_text(self, name: str, parent_id: str, text: str, mime_type: str) -> str:
         if name == self.fail_on:
@@ -43,6 +50,12 @@ class UploadDrive(MemoryDrive):
     def folders_named(self, parent_id: str, name: str) -> list[str]:
         return [i for i, e in self.entries.items()
                 if e.meta.mime_type == FOLDER and e.meta.name == name and parent_id in e.meta.parents]
+
+    def request_folders(self, parent_id: str, name: str) -> list[RequestFolder]:
+        props = self.properties
+        return [RequestFolder(i, props.get(i, {}).get("hbRequestDigest", ""),
+                              props.get(i, {}).get("hbRequestComplete") == "1")
+                for i in self.folders_named(parent_id, name)]
 
     def folder_meta(self, folder_id: str) -> tuple[DriveFileMeta, bool]:
         return self.get_file_meta(folder_id), True
@@ -156,9 +169,9 @@ def test_check_fails_when_the_requests_credential_cannot_add_files():
 
 class SlowDrive(UploadDrive):
     # Holds every folder creation long enough for a second request to arrive in between.
-    def create_folder(self, name: str, parent_id: str) -> str:
+    def create_folder(self, name: str, parent_id: str, properties: Mapping[str, str]) -> str:
         time.sleep(0.05)
-        return super().create_folder(name, parent_id)
+        return super().create_folder(name, parent_id, properties)
 
 
 def test_concurrent_requests_with_one_name_create_one_folder():
@@ -167,13 +180,14 @@ def test_concurrent_requests_with_one_name_create_one_folder():
     guard = DriveQueueGuard(drive, root_folder_id="queue", requests_folder_id=REQUESTS, requests_drive=drive)
     outcomes: list[object] = []
 
-    def send() -> None:
+    def send(n: int) -> None:
+        body = {"name": "2026-12-01-x", "files": [{"name": "README.md", "text": f"version {n}\n"}]}
         try:
-            outcomes.append(guard.handle("request_create", {"name": "2026-12-01-x", "files": _files("README.md")}))
+            outcomes.append(guard.handle("request_create", body))
         except ProxyRefused as exc:
             outcomes.append(exc.status)
 
-    threads = [threading.Thread(target=send) for _ in range(4)]
+    threads = [threading.Thread(target=send, args=(n,)) for n in range(4)]
     for t in threads:
         t.start()
     for t in threads:
@@ -187,9 +201,9 @@ def test_a_race_with_another_proxy_leaves_exactly_one_folder(other, ours_kept):
     drive, guard = _setup()
     real_create = drive.create_folder
 
-    def create_while_another_proxy_does(name: str, parent_id: str) -> str:
+    def create_while_another_proxy_does(name: str, parent_id: str, properties: Mapping[str, str]) -> str:
         drive.folder(other, name, parent=parent_id)  # the other proxy got past the same check
-        return real_create(name, parent_id)
+        return real_create(name, parent_id, properties)
 
     drive.create_folder = create_while_another_proxy_does  # type: ignore[method-assign]
     body = {"name": "2026-12-01-x", "files": _files("README.md")}
@@ -202,3 +216,34 @@ def test_a_race_with_another_proxy_leaves_exactly_one_folder(other, ours_kept):
         assert exc.value.status == 409
         assert drive.trashed == ["new-1"]
         assert drive.folders_named(REQUESTS, "2026-12-01-x") == [other]
+
+
+def test_the_same_request_again_is_answered_as_delivered_without_writing():
+    drive, guard = _setup()
+    body = {"name": "2026-12-01-x", "files": _files("README.md", "0005-fix.patch")}
+    first = guard.handle("request_create", body)
+    entries = dict(drive.entries)
+
+    again = guard.handle("request_create", body)
+
+    assert drive.entries == entries
+    assert again["existing"] is True
+    assert again["folder"] == first["folder"]
+    assert sorted(f["name"] for f in again["files"]) == ["0005-fix.patch", "README.md"]
+    assert "existing" not in first
+
+
+def test_same_name_with_other_content_or_unfinished_is_refused():
+    drive, guard = _setup()
+    guard.handle("request_create", {"name": "2026-12-01-x", "files": _files("README.md")})
+    with pytest.raises(ProxyRefused, match="different folder") as exc:
+        guard.handle("request_create", {"name": "2026-12-01-x", "files": _files("README.md", "0005-fix.patch")})
+    assert exc.value.status == 409
+
+    body = {"name": "2026-12-01-y", "files": _files("README.md")}
+    guard.handle("request_create", body)
+    folder = drive.folders_named(REQUESTS, "2026-12-01-y")[0]
+    del drive.properties[folder]["hbRequestComplete"]  # as if another proxy were still writing it
+    with pytest.raises(ProxyRefused, match="still being written") as exc:
+        guard.handle("request_create", body)
+    assert exc.value.status == 409

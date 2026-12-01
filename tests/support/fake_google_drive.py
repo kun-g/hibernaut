@@ -75,6 +75,7 @@ class _Item:
     # What a Google Doc exports as text/markdown; None exports `content`.
     markdown: str | None = None
     trashed: bool = False
+    app_properties: dict[str, str] = field(default_factory=dict[str, str])
 
 
 @dataclass
@@ -188,6 +189,7 @@ class FakeGoogleDrive:
                 with drive._lock:
                     item = drive._new_item(meta["name"], meta.get("mimeType", "application/octet-stream"),
                                            meta["parents"][0], content)
+                    item.app_properties.update(meta.get("appProperties", {}))
                 self._json(200, {"id": item.file_id})
 
             def _meta(self, item: _Item) -> dict[str, Any]:
@@ -198,6 +200,8 @@ class FakeGoogleDrive:
                     "modifiedTime": item.modified_time,
                     "parents": list(item.parents),
                 }
+                if item.app_properties:
+                    meta["appProperties"] = dict(item.app_properties)
                 # Like Drive: Google Docs and folders carry no size.
                 if item.mime_type not in (DOC_MIME, FOLDER_MIME):
                     meta["size"] = str(len(item.blob if item.blob is not None else item.content.encode("utf-8")))
@@ -308,6 +312,8 @@ class FakeGoogleDrive:
                         item.content = body.decode("utf-8")
                     elif json.loads(body or b"{}").get("trashed"):
                         item.trashed = True
+                    elif "appProperties" in json.loads(body or b"{}"):
+                        item.app_properties.update(json.loads(body)["appProperties"])
                     else:
                         remove = query.get("removeParents", [""])[0]
                         add = query.get("addParents", [""])[0]
