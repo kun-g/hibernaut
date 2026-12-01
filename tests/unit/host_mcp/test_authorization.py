@@ -47,7 +47,7 @@ def test_host_checks_every_call(host, action):
 def test_rate_limit_survives_restart(host, monkeypatch):
     broker, upstream = host
     now = 1000
-    monkeypatch.setattr("agent_runtime.adapters.host_mcp.time.time", lambda: now)
+    monkeypatch.setattr("connectors.host.time.time", lambda: now)
     upstream.call.return_value = {"isError": True, "content": [{"type": "text", "text": json.dumps({
         "code": "MCP_RATE_LIMITED", "retryAfterSeconds": 17, "debug": "private"})}]}
     assert json.loads(call(broker)["content"][0]["text"]) == {"code": "MCP_RATE_LIMITED", "retryAfterSeconds": 17}

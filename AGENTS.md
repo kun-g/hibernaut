@@ -15,6 +15,7 @@
 - **`src/runner/`**：独立包，只依赖标准库与自身；禁止导入 `agent_runtime`、`taskboard`、`switchboard`、`workshop`、`memory_hub`、`ledger`（`.importlinter` 契约 `runner-zero-business-deps`）。控制面经 `agent_runtime/adapters/runner_bridge.py` 单向依赖它。
 - **`src/memory_hub/`**：独立包，只依赖标准库与自身；禁止导入 `agent_runtime`、`switchboard`、`taskboard`、`runner`、`ledger`（`.importlinter` 契约 `memory-hub-zero-business-deps`），`switchboard`、`runner`、`taskboard` 也禁止导入它（`business-packages-no-memory-hub`）。控制面经 `agent_runtime/adapters/memory_fs/` 与 `memory_bridge.py` 单向依赖它。
 - **`src/collaboration/`**：独立包，只依赖标准库与自身；禁止导入 `agent_runtime`、`switchboard`、`taskboard`、`runner`、`ledger`、`ccpeer`、`dashboard`、`memory_hub`（`.importlinter` 契约 `collaboration-zero-business-deps`），这些业务包也禁止导入它（`business-packages-no-collaboration`）。控制面经 `agent_runtime/adapters/collaboration_bridge.py` 与 `memory_fs/expert_mount.py` 单向依赖它。
+- **`src/connectors/`**：独立包，只依赖标准库与自身；禁止导入 `agent_runtime`、`switchboard`、`taskboard`、`runner`、`ledger`、`ccpeer`、`dashboard`、`memory_hub`、`collaboration`（`.importlinter` 契约 `connectors-zero-business-deps`），这些业务包也禁止导入它（`business-packages-no-connectors`）；`agent_runtime` 里只有 `adapters/` 接线层可直接导入（`runtime-connectors-via-adapters`）。新接外部系统一律放这里，见 [`docs/adr/0002-connector-layer.md`](docs/adr/0002-connector-layer.md)。
 
 ## 2. 核心词汇表与并发红线
 

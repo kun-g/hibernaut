@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from agent_runtime.adapters.credential_proxy import codex_mcp
+from connectors import scys
 
 
 def owner(monkeypatch, tmp_path, settings):
@@ -38,7 +39,7 @@ def owner(monkeypatch, tmp_path, settings):
         assert path == tmp_path / "app-server-control/app-server-control.sock"
         yield rpc
 
-    monkeypatch.setattr(codex_mcp, "control_connection", control)
+    monkeypatch.setattr(scys, "control_connection", control)
     return codex_mcp.CodexCredentialProxyClient(tmp_path, tmp_path, "https://mcp.scys.com"), rpc
 
 
