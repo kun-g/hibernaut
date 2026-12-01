@@ -1,6 +1,6 @@
 # Hibernaut 在 Linux 上常驻（方案 B）
 
-让 Hibernaut（hb）脱离 Mac，在一台 Linux 主机上全天运行。目标主机是 `codex-lab-sg-1`（AWS 新加坡，t4g.xlarge，4 核 16 GB，arm64，Ubuntu 24.04）。本目录只有部署文件和验收脚本，Mac 上的 hb 不读其中任何一个：新行为都由平台或这些文件打开，macOS 的默认值不变。
+让 Hibernaut（hb）脱离 Mac，在一台 Linux 主机上全天运行。目标主机是 `codex-lab-sg-1`（AWS 新加坡，t4g.xlarge，4 核、16 GB 内存，arm64，Ubuntu 24.04）。本目录只有部署文件和验收脚本，Mac 上的 hb 不读其中任何一个：新行为都由平台或这些文件打开，macOS 的默认值不变。
 
 ## 主机上的布局
 
