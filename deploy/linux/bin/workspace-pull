@@ -3,9 +3,17 @@
 # merge, commit or push. Jobs that write the workspace commit and push their own files.
 # Anything that stops the fast-forward exits 1 with the reason, so the unit fails and shows in
 # `systemctl --user --failed` and the journal instead of the checkout quietly falling behind.
+# With HIBERNAUT_WORKSPACE_PULL_STATUS set, each run also replaces that file with one line, "ok <sha>" or
+# "fail <reason>", for the dashboard's /healthz; its mtime is when the run finished.
 set -eu
 ws="${HIBERNAUT_WORKSPACE:-$HOME/workspace}"
-fail() { echo "workspace-pull: $*" >&2; exit 1; }
+status_file="${HIBERNAUT_WORKSPACE_PULL_STATUS:-}"
+record() {
+  [ -n "$status_file" ] || return 0
+  { mkdir -p "$(dirname "$status_file")" && printf '%s\n' "$1" >"$status_file.tmp.$$" &&
+    mv -f "$status_file.tmp.$$" "$status_file"; } || echo "workspace-pull: cannot write $status_file" >&2
+}
+fail() { echo "workspace-pull: $*" >&2; record "fail $*"; exit 1; }
 cd "$ws" || fail "no workspace checkout at $ws"
 branch=$(git symbolic-ref --quiet --short HEAD || echo detached)
 [ "$branch" = main ] || fail "on $branch, not main; not updated"
@@ -14,4 +22,6 @@ if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
 fi
 GIT_TERMINAL_PROMPT=0 git fetch --quiet --no-tags origin main || fail "git fetch origin main failed"
 GIT_TERMINAL_PROMPT=0 git merge --ff-only --quiet FETCH_HEAD || fail "origin/main is not a fast-forward of the local main; not updated"
-echo "workspace-pull: at $(git rev-parse --short HEAD)"
+head=$(git rev-parse --short HEAD)
+record "ok $head"
+echo "workspace-pull: at $head"

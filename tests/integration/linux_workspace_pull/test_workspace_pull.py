@@ -70,3 +70,19 @@ def test_a_diverged_main_fails(repos) -> None:
 def test_a_missing_checkout_fails(tmp_path) -> None:
     done = pull(tmp_path / "absent")
     assert done.returncode == 1 and "no workspace checkout" in done.stderr
+
+
+def test_status_file_records_each_outcome_for_the_dashboard(repos, tmp_path) -> None:
+    upstream, ws = repos
+    status = tmp_path / "state" / "workspace-pull.status"
+    env = {**os.environ, "HIBERNAUT_WORKSPACE": str(ws), "HIBERNAUT_WORKSPACE_PULL_STATUS": str(status)}
+
+    done = subprocess.run([str(SCRIPT)], env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert status.read_text().split() == ["ok", git(upstream, "rev-parse", "--short", "HEAD")]
+
+    (ws / "a.txt").write_text("local\n")
+    done = subprocess.run([str(SCRIPT)], env=env, capture_output=True, text=True)
+    assert done.returncode == 1
+    assert status.read_text().startswith("fail tracked files changed locally")
+    assert not list(status.parent.glob("*.tmp*"))
