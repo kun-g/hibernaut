@@ -8,6 +8,7 @@ from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from datetime import UTC, datetime
+from types import MappingProxyType
 from typing import IO, Any, cast
 
 from telemetry.scrub import clip_message, scrub_text
@@ -21,7 +22,10 @@ CONTEXT_FIELDS: tuple[str, ...] = (
     "project_key",
 )
 
-_CONTEXT: ContextVar[dict[str, str]] = ContextVar("hibernaut_log_context", default={})
+# Read-only default: every writer copies into a fresh dict before set(), so contexts never share state.
+_CONTEXT: ContextVar[Mapping[str, str]] = ContextVar(
+    "hibernaut_log_context", default=MappingProxyType({})
+)
 
 
 def current_log_context() -> dict[str, str]:
@@ -43,7 +47,7 @@ def log_context(**fields: str | None) -> Generator[None, None, None]:
             merged.pop(key, None)
         else:
             merged[key] = str(value)
-    token: Token[dict[str, str]] = _CONTEXT.set(merged)
+    token: Token[Mapping[str, str]] = _CONTEXT.set(merged)
     try:
         yield
     finally:
