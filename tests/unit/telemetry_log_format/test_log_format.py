@@ -1,7 +1,6 @@
 import io
 import json
 import logging
-from collections.abc import Iterator
 
 import pytest
 
@@ -10,41 +9,10 @@ from telemetry import (
     TextLogFormatter,
     clear_log_context,
     configure_logging,
-    current_log_context,
     emit_event,
     log_context,
 )
-
-
-@pytest.fixture(autouse=True)
-def restore_root_logger() -> Iterator[None]:
-    # configure_logging replaces the root handlers; keep that from leaking into other tests on this worker.
-    root = logging.getLogger()
-    handlers, level = root.handlers[:], root.level
-    yield
-    root.handlers[:] = handlers
-    root.setLevel(level)
-
-
-def test_log_context_nests_and_restores_cleanly() -> None:
-    clear_log_context()
-    assert current_log_context() == {}
-    with log_context(inbox_id="proj:hibernaut", run_id="run_1"):
-        assert current_log_context() == {"inbox_id": "proj:hibernaut", "run_id": "run_1"}
-        with log_context(run_id="run_2", session_id="sess_9"):
-            assert current_log_context() == {
-                "inbox_id": "proj:hibernaut",
-                "run_id": "run_2",
-                "session_id": "sess_9",
-            }
-        assert current_log_context() == {"inbox_id": "proj:hibernaut", "run_id": "run_1"}
-    assert current_log_context() == {}
-
-
-def test_log_context_rejects_unknown_fields() -> None:
-    with pytest.raises(ValueError, match="unsupported log context fields"):
-        with log_context(unknown_key="x"):
-            pass
+from tests.support.telemetry_logging import restore_root_logger  # noqa: F401 -- autouse pytest fixture
 
 
 def test_json_log_formatter_and_configure_logging(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -113,37 +81,3 @@ def test_formatter_instances_direct() -> None:
     assert json.loads(json_line)["event"] == "demo.error"
     text_line = TextLogFormatter(service="taskboard").format(record)
     assert "[taskboard]" in text_line
-
-
-def test_json_log_redacts_sensitive_fields_and_explicit_secrets_everywhere() -> None:
-    clear_log_context()
-    buf = io.StringIO()
-    configure_logging("hb", level="INFO", log_format="json", secrets=("S3CR3T_VALUE",), stream=buf)
-    logger = logging.getLogger("telemetry.test.fields")
-    with log_context(run_id="run_S3CR3T_VALUE"):
-        emit_event(
-            logger,
-            logging.INFO,
-            "run.finished",
-            "done",
-            err_kind="auth S3CR3T_VALUE",
-            fields={"token": "demoOpaqueValue", "password": 123456, "ratio": float("inf"), "attempt": 2},
-        )
-    line = buf.getvalue().strip()
-    payload = json.loads(line)
-    assert "S3CR3T_VALUE" not in line
-    assert "demoOpaqueValue" not in line
-    assert payload["password"] == "[REDACTED]"
-    assert payload["ratio"] == "inf"
-    assert payload["attempt"] == 2
-
-
-def test_configure_logging_rejects_bad_level_before_replacing_handlers() -> None:
-    root = logging.getLogger()
-    sentinel = logging.NullHandler()
-    root.handlers[:] = [sentinel]
-    with pytest.raises(ValueError, match="unsupported log level"):
-        configure_logging("hb", level="LOUD", stream=io.StringIO())
-    assert root.handlers == [sentinel]
-    configure_logging("hb", level="debug", stream=io.StringIO())
-    assert root.level == logging.DEBUG

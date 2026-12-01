@@ -10,9 +10,9 @@ from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from datetime import UTC, datetime
 from types import MappingProxyType
-from typing import IO, Any, cast
+from typing import IO, Any, TypeGuard, cast
 
-from telemetry.scrub import REDACTED, clip_message, is_sensitive_key, scrub_text
+from telemetry.scrub import REDACTED, check_secrets, clip_message, is_sensitive_key, scrub_text
 
 DEFAULT_MAX_MESSAGE_CHARS = 500
 CONTEXT_FIELDS: tuple[str, ...] = (
@@ -67,6 +67,13 @@ def _record_event(record: logging.LogRecord) -> str:
     return f"{record.name}.{record.levelname.lower()}"
 
 
+def _is_json_number(value: object) -> TypeGuard[int | float]:
+    # ints are exact in JSON at any size; math.isfinite would overflow on them.
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
+
+
 def _clean_fields(
     record: logging.LogRecord,
     *,
@@ -76,6 +83,10 @@ def _clean_fields(
 ) -> dict[str, Any]:
     def safe(text: str) -> str:
         return clip_message(scrub_text(text, secrets=secrets), limit=max_message_chars)
+
+    def safe_id(text: str) -> str:
+        # Identifiers are queried by exact value, so they are scrubbed but never clipped.
+        return scrub_text(text, secrets=secrets)
 
     raw_msg = record.getMessage()
     if record.exc_info and record.exc_info[1] is not None:
@@ -87,7 +98,7 @@ def _clean_fields(
         "ts": _utc_iso_ms(record.created),
         "level": record.levelname,
         "service": service,
-        "event": safe(_record_event(record)),
+        "event": safe_id(_record_event(record)),
         "msg": safe(raw_msg),
     }
 
@@ -97,15 +108,15 @@ def _clean_fields(
         if not isinstance(val, str) or not val:
             val = ctx.get(key)
         if isinstance(val, str) and val:
-            entry[key] = safe(val)
+            entry[key] = safe_id(val)
 
     duration_ms = getattr(record, "hb_duration_ms", None)
-    if isinstance(duration_ms, (int, float)) and not isinstance(duration_ms, bool) and math.isfinite(duration_ms):
-        entry["duration_ms"] = round(float(duration_ms), 2)
+    if _is_json_number(duration_ms):
+        entry["duration_ms"] = round(duration_ms, 2)
 
     err_kind = getattr(record, "hb_err_kind", None)
     if isinstance(err_kind, str) and err_kind.strip():
-        entry["err_kind"] = safe(err_kind.strip())
+        entry["err_kind"] = safe_id(err_kind.strip())
 
     extra_fields = getattr(record, "hb_fields", None)
     if isinstance(extra_fields, Mapping):
@@ -116,7 +127,7 @@ def _clean_fields(
                 continue
             if is_sensitive_key(k):
                 entry[k] = REDACTED
-            elif isinstance(raw_v, bool) or (isinstance(raw_v, (int, float)) and math.isfinite(raw_v)):
+            elif isinstance(raw_v, bool) or _is_json_number(raw_v):
                 entry[k] = raw_v
             else:
                 # Strings, objects and inf/nan (json.dumps would emit non-standard Infinity/NaN).
@@ -134,7 +145,7 @@ class JsonLogFormatter(logging.Formatter):
     ) -> None:
         super().__init__()
         self._service = service
-        self._secrets = tuple(s for s in secrets if s)
+        self._secrets = check_secrets(secrets)
         self._max_message_chars = max_message_chars
 
     def format(self, record: logging.LogRecord) -> str:
@@ -157,7 +168,7 @@ class TextLogFormatter(logging.Formatter):
     ) -> None:
         super().__init__()
         self._service = service
-        self._secrets = tuple(s for s in secrets if s)
+        self._secrets = check_secrets(secrets)
         self._max_message_chars = max_message_chars
 
     def format(self, record: logging.LogRecord) -> str:
@@ -198,9 +209,13 @@ def configure_logging(
     )
     # Validate before touching the root logger so a bad level leaves existing handlers in place.
     if isinstance(resolved_level, str):
-        resolved_level = resolved_level.strip().upper()
-    if isinstance(resolved_level, str) and resolved_level not in logging.getLevelNamesMapping():
-        raise ValueError(f"unsupported log level {resolved_level!r}")
+        known = logging.getLevelNamesMapping()
+        name = resolved_level.strip()
+        if name not in known and name.upper() in known:
+            name = name.upper()
+        if name not in known:
+            raise ValueError(f"unsupported log level {resolved_level!r}")
+        resolved_level = name
     formatter: logging.Formatter = (
         JsonLogFormatter(service=service, secrets=secrets, max_message_chars=max_message_chars)
         if fmt_name == "json"
