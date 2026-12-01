@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import subprocess
 import tempfile
@@ -12,7 +13,7 @@ from typing import Any
 from agent_runtime.adapters.executor_cli.steward_git import ToolError
 from agent_runtime.adapters.executor_cli.steward_tools import HELD_RELEASE, PlannedCall, ReleaseApproval, StewardTools
 from agent_runtime.adapters.permissions import AutoModePermissionAdapter
-from agent_runtime.app.release_tools import PRODUCTION, STAGING, ReleaseConfig, ReleaseTagTools
+from agent_runtime.app.release_tools import PRODUCTION, STAGING, ReleaseConfig, ReleaseTagTools, parse_release
 from agent_runtime.core.models import Event
 from tests.support.new_project import done
 
@@ -158,6 +159,24 @@ class RunTests(Fixture):
         [event] = self.reported
         self.assertEqual(event.payload["release"]["pretest"], "")
         self.assertNotIn("pre-release test", event.payload["text"])
+
+    def test_a_legacy_pretest_bot_is_said_in_every_staging_report_not_dropped_silently(self) -> None:
+        # Live configs still name the Orca bot after an update: no test is asked for, and each release says so.
+        with self.assertLogs("agent_runtime.app.release_tools", "WARNING"):
+            legacy = parse_release("projects.auradesk.release", {
+                "staging_health_url": "https://pre.example/health",
+                "production_health_url": "https://pro.example/health", "pretest_bot": "bot:探索式测试"})
+        tools = self.make(dataclasses.replace(legacy, poll_seconds=1))
+        tools.run(tools.plan("c0.9.47-1"))
+        self.remote.runs = [{"databaseId": 7, "status": "completed", "conclusion": "success", "url": "u",
+                             "headSha": self.main}]
+        self.health["https://pre.example/health"] = 200
+        self.started[0]()
+        [event] = self.reported
+        self.assertTrue(event.payload["release"]["pretest"].startswith("not sent"))
+        self.assertIn("pretest_bot", event.payload["text"])
+        self.assertIn("pretest_inbox", event.payload["text"])
+        self.assertFalse([c for c in self.remote.calls if c[0] == "orca"])
 
     def test_a_request_that_cannot_be_queued_is_reported_not_raised(self) -> None:
         def refuse(event: Event) -> None:

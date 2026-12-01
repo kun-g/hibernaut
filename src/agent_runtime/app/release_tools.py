@@ -71,6 +71,8 @@ class ReleaseConfig:
     poll_seconds: float = 30.0
     # The inbox of the tester asked to test pre-release once it is healthy; empty: nobody is asked.
     pretest_inbox: str = ""
+    # The Orca bot an older config still names; it is asked nothing, and every staging report says so.
+    legacy_pretest_bot: str = ""
     # Feishu open ids whose own card click lets a production tag out; empty: no production tag goes out at all.
     production_approvers: tuple[str, ...] = ()
 
@@ -114,6 +116,7 @@ def parse_release(where: str, raw: object) -> ReleaseConfig:
     for key, url in urls.items():
         if not url.startswith("https://") or any(c.isspace() for c in url):
             raise ValueError(f"{where}: {key} must be an https:// URL")
+    legacy = str(item.get("pretest_bot", "")).strip()
     if "pretest_bot" in item:
         _log.warning("%s: pretest_bot is no longer used and nobody is asked through it; to have pre-release tested, "
                      "set pretest_inbox to the inbox of a tester bound in this file", where)
@@ -133,6 +136,7 @@ def parse_release(where: str, raw: object) -> ReleaseConfig:
         staging_health_url=urls["staging_health_url"], production_health_url=urls["production_health_url"],
         deploy_timeout_seconds=seconds("deploy_timeout_seconds", d.deploy_timeout_seconds),
         poll_seconds=seconds("poll_seconds", d.poll_seconds), pretest_inbox=tester,
+        legacy_pretest_bot=legacy,
     )
 
 
@@ -323,15 +327,21 @@ class ReleaseTagTools:
         health_url = self._health_url(environment)
         health = self._fetch_status(health_url) if deploy == "success" else 0
         pretest = ""
-        if environment == "staging" and deploy == "success" and health == 200 and self._config.pretest_inbox:
-            pretest = self._ask_for_test(tag, commit, health_url)
+        if environment == "staging" and deploy == "success" and health == 200:
+            if self._config.pretest_inbox:
+                pretest = self._ask_for_test(tag, commit, health_url)
+            elif self._config.legacy_pretest_bot:
+                pretest = (f"not sent (pretest_bot = {self._config.legacy_pretest_bot} is no longer used; set "
+                           "pretest_inbox in this project's [release] to have pre-release tested)")
         ok = deploy == "success" and health == 200
         lines = [f"{tag} → {environment}: {'healthy' if ok else 'NOT healthy'}",
                  f"- deploy run ({self._config.workflow}): {deploy} {url}".rstrip(),
                  f"- {health_url}: {health or 'not checked'}"]
-        if pretest:
+        if pretest and self._config.pretest_inbox:
             lines.append(f"- pre-release test asked of {self._config.pretest_inbox}: {pretest}; its report comes to "
                          f"{self._pretest_inbox(tag)}")
+        elif pretest:
+            lines.append(f"- pre-release test: {pretest}")
         self._report(Event(
             inbox_id=self._inbox, source="release", external_id=f"{tag}@{commit}", correlation_key=f"release:{tag}",
             payload={"title": f"{tag} {environment} {'healthy' if ok else 'failed'}", "text": "\n".join(lines),

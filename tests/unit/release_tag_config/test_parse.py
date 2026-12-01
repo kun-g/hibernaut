@@ -34,8 +34,11 @@ class ConfigTests(unittest.TestCase):
         for bot in ("bot:探索式测试", "someone"):
             with self.subTest(bot=bot), self.assertLogs("agent_runtime.app.release_tools", "WARNING") as logs:
                 cfg = parse_release("projects.a.release", {**urls, "pretest_bot": bot})
-            self.assertEqual(cfg.pretest_inbox, "")
+            self.assertEqual((cfg.pretest_inbox, cfg.legacy_pretest_bot), ("", bot))
             self.assertIn("pretest_inbox", "\n".join(logs.output))
+        with self.assertLogs("agent_runtime.app.release_tools", "WARNING"):
+            both = parse_release("projects.a.release", {**urls, "pretest_bot": "bot:x", "pretest_inbox": "sys:t"})
+        self.assertEqual(both.pretest_inbox, "sys:t")
 
     def test_overlapping_prefixes_are_refused_however_the_config_is_built(self) -> None:
         urls = {"staging_health_url": "https://pre.example/health", "production_health_url": "https://pro.example/health"}
