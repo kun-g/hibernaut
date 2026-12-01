@@ -103,7 +103,7 @@ python3 scripts/prepare_taskboard_deploy.py render \
        labels: ["taskboard.config-sha=${TASKBOARD_CONFIG_SHA}"]
        environment:
          # Taskboard 连 Switchboard 默认用 Switchboard 的两个共享令牌；给 Taskboard 签了自己的令牌（[auth.relay]/[auth.mcp] 的 taskboard）后，
-         # 这两行改成引用存那两枚令牌的变量
+         # 把令牌存进 Environment 的新变量，这两行改成 ${TASKBOARD_SWITCHBOARD_RELAY_TOKEN}、${TASKBOARD_SWITCHBOARD_MCP_TOKEN}
          SWITCHBOARD_RELAY_TOKEN: ${SWITCHBOARD_RELAY_WEBHOOK_SECRET}
          SWITCHBOARD_MCP_TOKEN: ${SWITCHBOARD_MCP_WEBHOOK_SECRET}
          TASKBOARD_MCP_TOKEN: ${TASKBOARD_MCP_TOKEN}
