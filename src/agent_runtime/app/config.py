@@ -56,6 +56,7 @@ from agent_runtime.app.projects import (
     validate_project_rules,
     validate_workdir_bindings,
 )
+from agent_runtime.app.release_tools import ReleaseConfig, parse_release
 from agent_runtime.app.reload import ReloadStatus
 from agent_runtime.core.models import (
     LOOK_AROUND, ConfiguredTimer, InboxRoute, NewEventPolicy, resolve_agent_id, to_utc_iso,
@@ -152,6 +153,8 @@ class ProjectConfig:
     default_agent: str | None = None
     # Hibernaut's PR delivery step for finished SDE tasks; None ends a task with local commits.
     delivery: DeliveryConfig | None = None
+    # The project Steward's release_tag; None: the project is not released by Hibernaut.
+    release: ReleaseConfig | None = None
     # Every rule routing an inbox to this project; empty means just the primary inbox_id.
     rules: tuple[InboxRule, ...] = ()
     # Which agents each inbox of the project may run; the first binding matching an inbox applies.
@@ -1667,7 +1670,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     project_keys = frozenset({
         "repo", "checkout", "inbox_id", "inbox_bindings", "default_agent", "executor", "description", "max_concurrency",
         "worktree_backend", "terminal_backend", "orca_create_terminal", "handoff", "delivery", "experts",
-        "expert_readonly_projects", "github_poll", "poll_labels", "feishu_chat_id",
+        "expert_readonly_projects", "github_poll", "poll_labels", "feishu_chat_id", "release",
     })
     for name, table_entry in root.table("projects").tables(project_keys).items():
         item = table_entry.raw
@@ -1692,6 +1695,10 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
         delivery = (
             parse_delivery(f"projects.{name}.delivery", item["delivery"], repo=repo) if "delivery" in item else None
         )
+        release = parse_release(f"projects.{name}.release", item["release"]) if "release" in item else None
+        if release is not None and delivery is None:
+            raise ValueError(f"projects.{name}.release needs [projects.{name}.delivery]: its git_command and "
+                             "gh_command push the tag")
         rules = parse_inbox_rules(str(name), item.get("inbox_id"))
         primary = next(r.literal for r in rules if r.literal is not None)
         projects[str(name)] = ProjectConfig(
@@ -1706,6 +1713,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
             handoff=handoff,
             default_agent=default_agent,
             delivery=delivery,
+            release=release,
             inbox_bindings=parse_inbox_bindings(str(name), item.get("inbox_bindings"), inbox_rules=rules,
                                                 declared=agents.keys()),
             agents=tuple(agents.values()),

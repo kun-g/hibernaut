@@ -153,6 +153,7 @@ from agent_runtime.app.projects import (
 )
 from agent_runtime.app.reload import ReloadStatus
 from agent_runtime.app.ops_tools import DokployProxyClient, DokployTools
+from agent_runtime.app.release_tools import ReleaseTagTools
 from agent_runtime.app.repo_tools import DriveSources, RepoCreator
 from agent_runtime.app.system_tools import RuntimeStatus, SystemToolbox
 from agent_runtime.core.models import Event, InboxBinding, InboxRoute, NewEventPolicy
@@ -1300,6 +1301,21 @@ def build_daemon_from_config(
                 workdir=role.workdir,
                 branch=role.branch,
                 group=_project_group,
+                release=_release_tools(project),
+            )
+
+        def _release_tools(project: ProjectConfig | None) -> ReleaseTagTools | None:
+            if project is None or project.release is None or project.delivery is None:
+                return None
+            delivery = project.delivery
+            return ReleaseTagTools(
+                project=project.name, repo=project.repo, checkout=str(Path(project.checkout).expanduser()),
+                inbox_id=project.inbox_id, config=project.release,
+                events_url=f"http://{config.channels.host}:{config.channels.port}/events",
+                # Queued when the deployment has come to something; the handler exists by then.
+                report=lambda event: daemon.handler.queue(event),
+                base_branch=delivery.base_branch, remote=delivery.remote,
+                git_command=delivery.git_command, gh_command=delivery.gh_command,
             )
 
         def _project_group(inbox_id: str) -> GroupRoster | None:
