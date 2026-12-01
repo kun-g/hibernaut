@@ -21,6 +21,8 @@ class ReservedSource(ValueError):
 
 # Set on what another host put in, whatever it sent itself.
 REMOTE_KEY = "_remote"
+# Who clicked an approval card, set only from Switchboard's verified Feishu event; dropped from what a caller sends.
+DECIDED_BY_KEY = "_decided_by"
 
 
 class RemoteRefused(ValueError):
@@ -79,11 +81,16 @@ class EventHandler:
             deciders = self._deciders(inbox_id)
             if deciders is not None and (remote or decided_by is None or decided_by not in deciders):
                 raise ApprovalRefused(f"approvals in inbox {inbox_id!r} count only from its approvers' own clicks")
+        stored = {k: v for k, v in payload.items() if k != DECIDED_BY_KEY}
+        if decided_by is not None:
+            stored[DECIDED_BY_KEY] = decided_by
+        if remote:
+            stored[REMOTE_KEY] = True
         return self.queue(Event(
             inbox_id=inbox_id,
             source=source,
             external_id=external_id,
-            payload={**payload, REMOTE_KEY: True} if remote else dict(payload),
+            payload=stored,
             session_id=session_id,
             correlation_key=correlation_key,
         ))

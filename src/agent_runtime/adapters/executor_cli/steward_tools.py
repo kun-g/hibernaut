@@ -83,7 +83,26 @@ class OpsTools(Protocol):
     def run(self, call: PlannedCall) -> str: ...
 
 
+@dataclass(frozen=True, slots=True)
+class ReleaseApproval:
+    # A person's yes to one release: who clicked (verified by Hibernaut, empty when unknown), for this tag on this commit.
+    decided_by: str
+    tag: str
+    commit: str
+
+
+class ReleaseTools(Protocol):
+    # A project Steward's release_tag: plan() reads which commit the tag goes on and which gate it passes (blocking);
+    # run() pushes it, a production tag only with an approval of that tag and commit by a listed person.
+    def plan(self, tag: str) -> PlannedCall: ...
+
+    def run(self, call: PlannedCall, approval: ReleaseApproval | None = None) -> str: ...
+
+
 HELD_DOKPLOY = "dokploy"
+HELD_RELEASE = "release_tag"
+# Calls of an operations or release tool a person decides on; any other held entry is a forward.
+HELD_CALLS = (HELD_DOKPLOY, HELD_RELEASE)
 _STATUS_HOURS, _MAX_STATUS_HOURS = 24, 24 * 30
 _TIMER_RUNS, _MAX_TIMER_RUNS = 5, 20
 _MATCH = re.compile(rb"([^\0]+)\0(\d+)[\0:]([^\n]*)\n")
@@ -265,6 +284,18 @@ def _ops_definition() -> dict[str, Any]:
     }
 
 
+def _release_definition() -> dict[str, Any]:
+    return {
+        "name": "release_tag",
+        "description": "Release the project by pushing a tag, which its deploy workflow deploys: a staging tag such as "
+                       "c0.9.47-1 goes on the remote main branch and deploys pre-release; a production tag such as "
+                       "v0.9.47-1 goes on the commit of the staging tag with the same version and number, and is held "
+                       "for a person's approval. The deployment's outcome (workflow run, health check, the pre-release "
+                       "test asked for) arrives later as a new event in the project's main inbox.",
+        "inputSchema": _schema(("tag",), tag={**_TEXT, "description": "e.g. c0.9.47-1 or v0.9.47-1"}),
+    }
+
+
 def _status_definition() -> dict[str, Any]:
     return {
         "name": "runtime_status",
@@ -305,6 +336,8 @@ class StewardTools:
     repo: RepoTools | None = None
     # Set for the Steward of an operations inbox (ops_tools); like a system inbox it passes no work on.
     ops: OpsTools | None = None
+    # Set for the Steward of a project with [projects.<name>.release].
+    release: ReleaseTools | None = None
     advisory: bool = False
     look_around: bool = False
     calls: int = 0
@@ -316,7 +349,7 @@ class StewardTools:
 
     @staticmethod
     def definitions(*, projectless: bool = False, system: bool = False, status: bool = False, repo: bool = False,
-                    ops: bool = False) -> list[dict[str, Any]]:
+                    ops: bool = False, release: bool = False) -> list[dict[str, Any]]:
         where = "your own inbox or a project in the routing manifest" if projectless else "this project"
         memory = "your inbox's memory" if projectless else "the project memory"
         whose = "your inbox's" if projectless else "the project's"
@@ -389,14 +422,16 @@ class StewardTools:
         if ops:
             # Nor does an operations inbox.
             return [_ops_definition(), *(tool for tool in tools if tool["name"] != "forward_to_inbox")]
-        return [*tools, *([_status_definition()] if status else []), *([_repo_definition()] if repo else [])]
+        return [*tools, *([_status_definition()] if status else []), *([_repo_definition()] if repo else []),
+                *([_release_definition()] if release else [])]
 
     def reads_status(self) -> bool:
         return self.system is not None or self.status is not None
 
     def offered(self) -> list[dict[str, Any]]:
         tools = self.definitions(projectless=self.projectless, system=self.system is not None,
-                                status=self.status is not None, repo=self.repo is not None, ops=self.ops is not None)
+                                status=self.status is not None, repo=self.repo is not None, ops=self.ops is not None,
+                                release=self.release is not None and self.system is None and self.ops is None)
 
         return [tool for tool in tools if self._permits(tool["name"])]
 
@@ -433,6 +468,8 @@ class StewardTools:
             handlers["runtime_status"] = self._runtime_status
         if self.repo is not None and self.system is None and self.ops is None:
             handlers["create_repo"] = self._create_repo
+        if self.release is not None and self.system is None and self.ops is None:
+            handlers["release_tag"] = self._release_tag
         handler = handlers.get(name) if isinstance(name, str) else None
         if handler is None or not self._permits(name):
             return f"unknown tool {name}", True
@@ -504,11 +541,33 @@ class StewardTools:
                     "turn ends, makes the call once it is approved and tells you the result; do not make it again.")
         return await asyncio.to_thread(ops.run, call)
 
-    def run_held(self, held: dict[str, Any], approved: bool) -> str:
+    async def _release_tag(self, arguments: dict[str, Any]) -> str:
+        unknown = sorted(set(arguments) - {"tag"})
+        if unknown:
+            raise ToolError(f"release_tag takes tag, not {', '.join(unknown)}")
+        tag = _required(arguments, "tag")
+        release = self.release
+        assert release is not None
+        self._allow("release_tag", {"tag": tag})
+        call = await asyncio.to_thread(release.plan, tag)
+        decision = self.caps.permissions.check(call.tool, call.args)
+        if decision.action == "block":
+            raise ToolError(f"{call.summary} is not permitted (block): {decision.reason}")
+        if decision.action == "defer":
+            self.deferred.append({"kind": HELD_RELEASE, "tag": tag, "commit": call.args["commit"],
+                                  "summary": call.summary})
+            return (f"Held for a person's approval: {call.summary} ({decision.reason}). Hibernaut asks for it when this "
+                    "turn ends, pushes the tag once it is approved and tells you; do not push it again.")
+        self.calls += 1
+        return await asyncio.to_thread(release.run, call)
+
+    def run_held(self, held: dict[str, Any], approved: bool, decided_by: str | None = None) -> str:
         # An operation a person decided on: planned again, so it is made as it is now, and only a block stops it then.
         summary = str(held.get("summary", ""))
         if not approved:
             return f"declined: {summary}"
+        if held.get("kind") == HELD_RELEASE:
+            return self._run_held_release(held, summary, decided_by or "")
         ops = self.ops
         if ops is None:
             return f"refused (this inbox has no operations tools any more): {summary}"
@@ -521,6 +580,26 @@ class StewardTools:
                 return f"refused ({decision.reason}): {call.summary}"
             self.calls += 1
             return f"approved and made: {call.summary}\n{clip(ops.run(call))}"
+        except (ToolError, OSError, ValueError) as exc:
+            return f"approved, but it failed ({exc}): {summary}"
+
+    def _run_held_release(self, held: dict[str, Any], summary: str, decided_by: str) -> str:
+        release = self.release
+        if release is None:
+            return f"refused (this project has no release tools any more): {summary}"
+        tag, commit = str(held.get("tag", "")), str(held.get("commit", ""))
+        try:
+            call = release.plan(tag)
+            if call.args.get("commit") != commit:
+                # The approval was for that commit; what the tag would go on now has not been approved.
+                return f"refused (it would now go on {str(call.args.get('commit'))[:12]}, not the approved " \
+                       f"{commit[:12]}; ask again): {summary}"
+            decision = self.caps.permissions.check(call.tool, call.args)
+            if decision.action == "block":
+                return f"refused ({decision.reason}): {call.summary}"
+            self.calls += 1
+            made = release.run(call, ReleaseApproval(decided_by=decided_by, tag=tag, commit=commit))
+            return f"approved and made: {call.summary}\n{clip(made)}"
         except (ToolError, OSError, ValueError) as exc:
             return f"approved, but it failed ({exc}): {summary}"
 
