@@ -365,15 +365,6 @@ class OrcaWorktreeManager:
             self._alert(notify_outbox, inbox_id, msg)
             return ReclaimResult(reclaimed=False, reason=msg, workdir=record.workdir)
         primary = Path(record.repo_checkout)
-        kept_ref = ""
-        if abandoned_head:
-            # Kept before anything is removed: the unpushed commits gate 4 let through stay reachable.
-            kept_ref, why = self._keep_abandoned(primary, record.branch, abandoned_head)
-            if not kept_ref:
-                self._store.release_reclaim(key, claim=claim, status=record.status)
-                msg = f"Skipped reclaim for '{workdir}': {why}"
-                self._alert(notify_outbox, inbox_id, msg)
-                return ReclaimResult(reclaimed=False, reason=msg, workdir=record.workdir)
         heartbeat = _ClaimHeartbeat(
             self._store,
             key,
@@ -401,13 +392,19 @@ class OrcaWorktreeManager:
             msg = f"Reclaim of '{workdir}' lost its claim; record left to its new owner"
             self._alert(notify_outbox, inbox_id, msg)
             return ReclaimResult(reclaimed=False, reason=msg, workdir=record.workdir)
-        branch = ""
-        if merged_head or abandoned_head:
-            deleted, branch = self._delete_local_branch(
-                primary, record.branch, merged_head or abandoned_head or "", kept_ref=kept_ref,
-            )
-            if not deleted:
-                self._alert(notify_outbox, inbox_id, f"Reclaimed '{workdir}'; {branch}")
+        branch, kept_ref, deleted = "", "", True
+        if merged_head:
+            deleted, branch = self._delete_local_branch(primary, record.branch, merged_head)
+        elif abandoned_head:
+            # Removing the worktree leaves the branch, which still holds the unpushed commits. The ref is written only
+            # now that this reclaim went through, and the branch goes only once the ref keeps them instead.
+            kept_ref, why = self._keep_abandoned(primary, record.branch, abandoned_head)
+            if kept_ref:
+                deleted, branch = self._delete_local_branch(primary, record.branch, abandoned_head, kept_ref=kept_ref)
+            else:
+                deleted, branch = False, f"local branch {record.branch} kept: {why}"
+        if not deleted:
+            self._alert(notify_outbox, inbox_id, f"Reclaimed '{workdir}'; {branch}")
         return ReclaimResult(reclaimed=True, reason="reclaimed", workdir=record.workdir, branch=branch,
                              kept_ref=kept_ref)
 
@@ -549,9 +546,10 @@ class OrcaWorktreeManager:
         return True, f"deleted local branch {branch} ({done})"
 
     def _keep_abandoned(self, primary: Path, branch: str, head: str) -> tuple[str, str]:
-        # (ref, "") once head is in refs/hb-abandoned/<branch>, or in a -<head> sibling when that ref already keeps
-        # another commit; never moved from what it keeps. ("", why) when neither could be written.
-        for ref in (f"refs/hb-abandoned/{branch}", f"refs/hb-abandoned/{branch}-{head[:12]}"):
+        # (ref, "") once head is in refs/hb-abandoned/<branch>, or in refs/hb-abandoned/<branch>-<full head> when that
+        # ref already keeps another commit (the full name: an abbreviation can be shared by two abandoned commits);
+        # an existing ref is never moved. ("", why) when neither keeps head nor could be written.
+        for ref in (f"refs/hb-abandoned/{branch}", f"refs/hb-abandoned/{branch}-{head}"):
             current = self._runner(["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], primary)
             kept = current.stdout.strip() if current.returncode == 0 else ""
             if kept == head:
