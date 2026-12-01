@@ -33,8 +33,8 @@ services:
     restart: unless-stopped
     labels: ["taskboard.config-sha=${TASKBOARD_CONFIG_SHA:?run scripts/prepare_taskboard_deploy.py render}"]
     environment:
-      SWITCHBOARD_RELAY_TOKEN: ${SWITCHBOARD_RELAY_TOKEN:?equal to Switchboard's SWITCHBOARD_RELAY_WEBHOOK_SECRET}
-      SWITCHBOARD_MCP_TOKEN: ${SWITCHBOARD_MCP_TOKEN:?equal to Switchboard's SWITCHBOARD_MCP_WEBHOOK_SECRET}
+      SWITCHBOARD_RELAY_TOKEN: ${SWITCHBOARD_RELAY_TOKEN:?Taskboard's own relay token (auth.relay) or Switchboard's SWITCHBOARD_RELAY_WEBHOOK_SECRET}
+      SWITCHBOARD_MCP_TOKEN: ${SWITCHBOARD_MCP_TOKEN:?Taskboard's own MCP token (auth.mcp) or Switchboard's SWITCHBOARD_MCP_WEBHOOK_SECRET}
       TASKBOARD_MCP_TOKEN: ${TASKBOARD_MCP_TOKEN:?unset would reject every /taskboard/mcp request}
     depends_on:
       switchboard:

@@ -106,6 +106,16 @@ class OutboundConfig:
     notify_target: str | None = None
 
 
+# consumer_id -> SHA-256 hex digests of the tokens it may present; an empty tuple revokes the consumer.
+ConsumerTokenDigests = Mapping[str, tuple[str, ...]]
+
+
+@dataclass(frozen=True, slots=True)
+class AuthConfig:
+    relay: ConsumerTokenDigests = field(default_factory=lambda: {})
+    mcp: ConsumerTokenDigests = field(default_factory=lambda: {})
+
+
 @dataclass(frozen=True, slots=True)
 class SwitchboardConfig:
     http: HttpConfig = field(default_factory=HttpConfig)
@@ -116,6 +126,7 @@ class SwitchboardConfig:
     delivery: DeliveryConfig = field(default_factory=DeliveryConfig)
     outbound: OutboundConfig = field(default_factory=OutboundConfig)
     relay: RelayConfig = field(default_factory=RelayConfig)
+    auth: AuthConfig = field(default_factory=AuthConfig)
     # Drain limit of a shutdown; what is still running then is cut off.
     shutdown_timeout_seconds: float = 10.0
 
@@ -127,8 +138,10 @@ _FEISHU = FeishuConfig()
 _DELIVERY = DeliveryConfig()
 _OUTBOUND = OutboundConfig()
 _RELAY = RelayConfig()
-_SECTIONS = ("http", "sqlite", "routing", "feishu", "github", "delivery", "outbound", "relay")
+_SECTIONS = ("http", "sqlite", "routing", "feishu", "github", "delivery", "outbound", "relay", "auth")
 _MAX_PORT = 65535
+_AUTH_CHANNELS = ("relay", "mcp")
+_TOKEN_DIGEST = re.compile(r"sha256:([0-9a-fA-F]{64})")
 
 
 class ConfigError(ValueError):
@@ -206,6 +219,7 @@ def parse_config(raw: Mapping[str, Any]) -> SwitchboardConfig:
             notify_target=_optional(outbound.get("notify_target")),
         ),
         relay=_relay(_section(raw, "relay")),
+        auth=_auth(_section(raw, "auth")),
         shutdown_timeout_seconds=_shutdown_timeout(raw.get("shutdown_timeout_seconds", 10.0)),
     )
 
@@ -293,6 +307,40 @@ def _relay(relay: Mapping[str, Any]) -> RelayConfig:
         listen_host=_optional(relay.get("listen_host")),
         listen_port=None if listen_port is None else _integer(relay, "relay", "listen_port", 0, 0, _MAX_PORT),
     )
+
+
+def _auth(auth: Mapping[str, Any]) -> AuthConfig:
+    unknown = sorted(set(auth) - set(_AUTH_CHANNELS))
+    if unknown:
+        raise ConfigError(f"auth.{unknown[0]}: only [auth.relay] and [auth.mcp] take consumer tokens")
+    return AuthConfig(**{channel: _consumer_digests(auth, channel) for channel in _AUTH_CHANNELS})
+
+
+def _consumer_digests(auth: Mapping[str, Any], channel: str) -> dict[str, tuple[str, ...]]:
+    table = auth.get(channel, {})
+    if not isinstance(table, Mapping):
+        raise ConfigError(f"[auth.{channel}] must be a table of consumer_id = \"sha256:<hex>\"")
+    digests: dict[str, tuple[str, ...]] = {}
+    owners: dict[str, str] = {}
+    for consumer, value in cast(Mapping[str, Any], table).items():
+        name = f"auth.{channel}.{consumer!r}"
+        if not consumer.strip():
+            raise ConfigError(f"auth.{channel}: a consumer_id must not be empty")
+        values = cast(list[Any], value) if isinstance(value, list) else [value]
+        found: list[str] = []
+        for item in values:
+            match = _TOKEN_DIGEST.fullmatch(item) if isinstance(item, str) else None
+            if match is None:
+                # The value is never echoed: it may be a token pasted in place of its hash.
+                raise ConfigError(f"{name} must be \"sha256:<64 hex digits>\" or a list of them")
+            found.append(match.group(1).lower())
+        for hexdigest in found:
+            # One token for two consumers would let either of them connect as the other.
+            other = owners.setdefault(hexdigest, consumer)
+            if other != consumer:
+                raise ConfigError(f"auth.{channel}: {other!r} and {consumer!r} have the same token hash")
+        digests[consumer] = tuple(dict.fromkeys(found))
+    return digests
 
 
 def _section(raw: Mapping[str, Any], name: str) -> Mapping[str, Any]:

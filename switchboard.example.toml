@@ -3,7 +3,8 @@
 # SWITCHBOARD_MCP_WEBHOOK_SECRET (bearer token), SWITCHBOARD_GITHUB_TOKEN and
 # SWITCHBOARD_FEISHU_TOKEN (a fixed tenant access token; prefer SWITCHBOARD_FEISHU_APP_ID and
 # SWITCHBOARD_FEISHU_APP_SECRET, which Switchboard exchanges and refreshes itself) from the environment, plus
-# SWITCHBOARD_RELAY_WEBHOOK_SECRET (the token relay agents must present) when [relay] is enabled.
+# SWITCHBOARD_RELAY_WEBHOOK_SECRET (the token relay agents must present) when [relay] is enabled. The relay and MCP
+# secrets are the shared tokens; consumers can instead get tokens of their own, see [auth.relay] / [auth.mcp] below.
 
 # Validate this file and the environment without side effects: python -m switchboard.app --config <file> --check
 
@@ -72,3 +73,17 @@ max_in_flight = 8
 transport = "in_process"  # or "relay" / "hybrid" (both need enabled = true)
 # listen_host = "0.0.0.0"  # set listen_port to serve the relay on its own port
 # listen_port = 8791
+
+# Per-consumer tokens: each consumer_id gets its own token, stored here only as its SHA-256, so one machine's token
+# can be revoked without touching the others. Generate on the consumer's machine and hash it there:
+#   token=$(openssl rand -hex 32); printf '%s' "$token" | sha256sum
+# The consumer keeps the token (SWITCHBOARD_RELAY_TOKEN / SWITCHBOARD_MCP_TOKEN); only "sha256:<hex>" comes here.
+# A listed consumer accepts only its own hashes (a list keeps the old and new token valid during a rotation; [] revokes
+# it). The shared SWITCHBOARD_*_WEBHOOK_SECRET then no longer works as that consumer, but still covers consumers not
+# listed and /mcp callers that send no X-Switchboard-Consumer header, until the variable is removed.
+# [auth.relay]
+# hibernaut = "sha256:<64 hex digits>"
+# taskboard = "sha256:<64 hex digits>"
+# [auth.mcp]
+# hibernaut = "sha256:<64 hex digits>"
+# taskboard = "sha256:<64 hex digits>"
