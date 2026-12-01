@@ -30,7 +30,7 @@ class SwitchboardRemoteBus:
         http_client: HttpClient | None = None,
     ) -> None:
         self.consumer_id = consumer_id
-        self.publisher = SwitchboardMCPPublisher(mcp_url, credentials, http_client=http_client)
+        self.publisher = SwitchboardMCPPublisher(mcp_url, credentials, http_client=http_client, consumer_id=consumer_id)
         self.agent = (
             RelayAgent(relay_url, consumer_id, self._deliver, credentials, ssl_context=ssl_context)
             if relay_url

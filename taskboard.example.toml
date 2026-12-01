@@ -1,8 +1,9 @@
 # Taskboard service config (python -m taskboard.app --config taskboard.toml).
 # Secrets never go here; they come from the environment:
-#   SWITCHBOARD_RELAY_TOKEN  relay token presented to Switchboard (its SWITCHBOARD_RELAY_WEBHOOK_SECRET)
+#   SWITCHBOARD_RELAY_TOKEN  relay token presented to Switchboard (its own, hashed in Switchboard's [auth.relay],
+#                            or the shared SWITCHBOARD_RELAY_WEBHOOK_SECRET)
 #   SWITCHBOARD_MCP_TOKEN    bearer for Switchboard /mcp, used to publish work.ready and notifications
-#                            (its SWITCHBOARD_MCP_WEBHOOK_SECRET)
+#                            (its own, hashed in [auth.mcp], or the shared SWITCHBOARD_MCP_WEBHOOK_SECRET)
 #   TASKBOARD_MCP_TOKEN      bearer clients must send to this service's HTTP /mcp; unset rejects every request
 # The service refuses to start without the first two; --mcp-stdio needs neither.
 

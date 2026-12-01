@@ -68,3 +68,12 @@ ack_timeout_sec = 15
 max_in_flight = 8
 transport = "hybrid"
 # Leave listen_host / listen_port unset: the relay shares port 8790, the only port Caddy forwards to.
+
+# Per-consumer tokens (SHA-256 only; the tokens stay on each consumer's machine). See README.md, "按 consumer 签令牌".
+# A listed consumer no longer accepts the shared SWITCHBOARD_*_WEBHOOK_SECRET; [] revokes it.
+# [auth.relay]
+# hibernaut = "sha256:<64 hex digits>"
+# taskboard = "sha256:<64 hex digits>"
+# [auth.mcp]
+# hibernaut = "sha256:<64 hex digits>"
+# taskboard = "sha256:<64 hex digits>"

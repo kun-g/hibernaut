@@ -11,7 +11,7 @@
 | :--- | :--- |
 | `/webhooks/github` | GitHub Webhook |
 | `/webhooks/feishu` | 飞书事件订阅 |
-| `/mcp` | MCP（`Authorization: Bearer <SWITCHBOARD_MCP_WEBHOOK_SECRET>`），Hibernaut 经它上报运行结果 |
+| `/mcp` | MCP（`Authorization: Bearer <令牌>`，按 consumer 签令牌时再带 `X-Switchboard-Consumer: <consumer_id>`），Hibernaut 经它上报运行结果 |
 | `/ws/relay` | Relay 长连接，本机 Hibernaut 主动外连，Switchboard 经它推送事件 |
 | `/healthz` | 健康检查 |
 
@@ -42,8 +42,8 @@ chmod 600 .env
 
    | 变量 | 内容 |
    | :--- | :--- |
-   | `SWITCHBOARD_RELAY_WEBHOOK_SECRET` | Relay 令牌；本机 Hibernaut 的 `SWITCHBOARD_RELAY_TOKEN` 填同一个值 |
-   | `SWITCHBOARD_MCP_WEBHOOK_SECRET` | `/mcp` 的 Bearer 令牌；本机 Hibernaut 的 `SWITCHBOARD_MCP_TOKEN` 填同一个值 |
+   | `SWITCHBOARD_RELAY_WEBHOOK_SECRET` | 共享 Relay 令牌；还没有自己令牌的 consumer（本机 Hibernaut、Taskboard）的 `SWITCHBOARD_RELAY_TOKEN` 填同一个值。所有 consumer 都在 `[auth.relay]` 里时留空，见下文「按 consumer 签令牌」 |
+   | `SWITCHBOARD_MCP_WEBHOOK_SECRET` | 共享 `/mcp` Bearer 令牌；同上，对应 `SWITCHBOARD_MCP_TOKEN` 与 `[auth.mcp]` |
    | `SWITCHBOARD_GITHUB_WEBHOOK_SECRET` | GitHub Webhook 的 Secret |
    | `SWITCHBOARD_GITHUB_TOKEN` | 发 GitHub 评论用的 Token |
    | `SWITCHBOARD_FEISHU_WEBHOOK_SECRET` | 飞书事件订阅的 Verification Token |
@@ -68,7 +68,7 @@ chmod 600 .env
 - 通过：stdout 输出监听地址、路由规则数、已启用渠道，退出码 0。渠道按环境变量里有没有凭据判断，只显示名字。
 - 失败：stderr 每行一个问题，含配置路径和字段名，退出码 1。
 - 启动时会静默忽略的半截配置只有 `--check` 会报：死信告警只填了渠道或目标、`notify_channel` 没有 `notify_target`、`[relay] listen_host` 没有 `listen_port`、App ID 与私钥（Secret）只填了一个。
-- 同样只有 `--check` 会报：启用了 Relay 但环境变量里没有 `SWITCHBOARD_RELAY_WEBHOOK_SECRET`；Relay 与 HTTP 同端口且地址重叠（`0.0.0.0` 与任何地址重叠；主机名不解析）；监听地址是 IPv6、写错的 IPv4 或不合法的主机名。因此要带着服务的环境变量执行。
+- 同样只有 `--check` 会报：启用了 Relay 但环境变量里没有 `SWITCHBOARD_RELAY_WEBHOOK_SECRET`、`[auth.relay]` 里也没有可用的哈希；`[auth.*]` 里某个 consumer 的哈希就是共享密钥的哈希；Relay 与 HTTP 同端口且地址重叠（`0.0.0.0` 与任何地址重叠；主机名不解析）；监听地址是 IPv6、写错的 IPv4 或不合法的主机名。因此要带着服务的环境变量执行。
 
 ### 停机
 
@@ -157,14 +157,51 @@ mcp_url = "https://sb.example.com/mcp"
 consumer_id = "hibernaut"
 ```
 
-Hibernaut 的运行环境里设置两个变量（缺任一个启动失败）：
+Hibernaut 的运行环境里设置两个变量（缺任一个启动失败）。用共享令牌时填 VPS `.env` 里的值；按 consumer 签令牌时填本机自己生成的令牌，VPS 只登记它的哈希（见下节）：
 
 ```bash
-export SWITCHBOARD_RELAY_TOKEN=<VPS .env 里的 SWITCHBOARD_RELAY_WEBHOOK_SECRET>
-export SWITCHBOARD_MCP_TOKEN=<VPS .env 里的 SWITCHBOARD_MCP_WEBHOOK_SECRET>
+export SWITCHBOARD_RELAY_TOKEN=<本机的 Relay 令牌，或 VPS .env 里的 SWITCHBOARD_RELAY_WEBHOOK_SECRET>
+export SWITCHBOARD_MCP_TOKEN=<本机的 MCP 令牌，或 VPS .env 里的 SWITCHBOARD_MCP_WEBHOOK_SECRET>
 ```
 
 `[switchboard]` 段改动需要重启 Hibernaut。`consumer_id` 必须与 VPS 上 `[routing]` 投递的消费方一致（默认 `hibernaut`），同一个 `consumer_id` 同时只能有一个连接，后连上的会顶掉前一个（Close 4009）。
+
+## 按 consumer 签令牌
+
+共享的 `SWITCHBOARD_RELAY_WEBHOOK_SECRET` / `SWITCHBOARD_MCP_WEBHOOK_SECRET` 由所有 consumer 共用，撤掉就全部断开。改为每个 `consumer_id` 一枚令牌后，可以单独撤某一台机器。
+
+- **签发**：在 consumer 所在的机器上生成令牌并算哈希，令牌只留在这台机器，哈希交给 Switchboard：
+
+  ```bash
+  token=$(openssl rand -hex 32); printf '%s' "$token" | sha256sum   # Relay、MCP 各做一次
+  ```
+
+  `switchboard.toml` 里登记（Relay 与 MCP 分开）：
+
+  ```toml
+  [auth.relay]
+  hibernaut = "sha256:<64 位十六进制>"
+  [auth.mcp]
+  hibernaut = "sha256:<64 位十六进制>"
+  ```
+
+  这台机器的 `SWITCHBOARD_RELAY_TOKEN`、`SWITCHBOARD_MCP_TOKEN` 填明文令牌，其余配置不变。Relay 用 `hello` 里的 `consumer_id` 认人；`/mcp` 用请求头 `X-Switchboard-Consumer`，Hibernaut 与 Taskboard 会用各自的 `consumer_id` 自动带上（需要升级到带这项改动的版本）。
+- **共存期间共享令牌的适用范围**：已在 `[auth.*]` 里列出的 consumer 只认自己的哈希，共享令牌对它失效；没列出的 consumer、以及不带 `X-Switchboard-Consumer` 的 `/mcp` 调用仍认共享令牌。所以列出某个 consumer 后，持有共享令牌的旧机器就不能再以它的身份连 Relay；但在共享变量删除前，它仍能不带请求头调用 `/mcp`。
+- **撤销**：把该 consumer 的值改成 `[]`（不要删掉这一行，删掉会让它退回共享令牌），重建 `switchboard` 容器。其他 consumer 不受影响。
+- **轮换不断连**：值写成列表 `["sha256:<旧>", "sha256:<新>"]`，consumer 换上新令牌并确认连上后，再删掉旧哈希。
+- 改完先跑 `--check`：摘要里有 `consumer tokens: relay …; mcp …; revoked: …`（只显示名字）。同一渠道里两个 consumer 的哈希相同会被拒绝。
+
+### 迁移顺序（以 Hibernaut 从 Mac 换到 Linux 主机为例）
+
+前提：VPS 上的 Switchboard、主机上的 Hibernaut、Taskboard 都已升级到带这项改动的版本，并且只配共享令牌时一切正常（行为与升级前相同）。
+
+1. 在 Linux 主机上为 `hibernaut` 生成 Relay、MCP 两枚令牌，写进主机的 `hb.env`，暂不重启。
+2. 把两枚令牌的哈希写进 VPS `switchboard.toml` 的 `[auth.relay]`、`[auth.mcp]`，`--check` 通过后重建 `switchboard`。此刻起共享令牌不能再当 `hibernaut` 连 Relay，Mac 上那枚对 Relay 已经失效。
+3. 重启主机上的 Hibernaut。`delivery_log` 里 `hibernaut` 的事件在断开期间保持 `pending`，连上后补投。确认日志出现 `relay consumer hibernaut connected`，并有一次运行结果经 `/mcp` 上报成功。
+4. 对 Taskboard 做同样的 1–3 步（`consumer_id` 默认 `taskboard`，令牌写进 `deploy/taskboard/.env`）。
+5. 所有 consumer 都在 `[auth.relay]`、`[auth.mcp]` 里之后，清空 `.env` 的 `SWITCHBOARD_RELAY_WEBHOOK_SECRET` 与 `SWITCHBOARD_MCP_WEBHOOK_SECRET`，重建 `switchboard`。这一步之后 Mac 上那对共享令牌彻底作废（包括不带请求头的 `/mcp` 调用）。
+
+回滚：第 2–4 步任一步出问题，从 `[auth.*]` 删掉该 consumer 的行并重建 `switchboard`，它就回到共享令牌。第 5 步之后要回滚，需先把共享变量放回 `.env`。
 
 ## 冒烟验收
 

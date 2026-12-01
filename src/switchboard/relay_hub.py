@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hmac
 import sys
 import threading
 import time
@@ -8,7 +7,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final
 
-from switchboard.config import RelayConfig
+from switchboard.config import ConsumerTokenDigests, RelayConfig
+from switchboard.consumer_auth import ConsumerTokens
 from switchboard.envelope import CanonicalEvent
 from switchboard.ports import (
     AuditSinkPort,
@@ -78,11 +78,11 @@ class RelayHub:
         *,
         audit: AuditSinkPort | None = None,
         credential_channel: str = RELAY_CREDENTIAL_CHANNEL,
+        consumer_tokens: ConsumerTokenDigests | None = None,
     ) -> None:
         self._config = config
-        self._credentials = credentials
         self._audit: AuditSinkPort = audit or NoopAuditSink()
-        self._channel = credential_channel
+        self._tokens = ConsumerTokens(credential_channel, credentials, consumer_tokens or {})
         # Guards routes, epochs and every connection's in-flight table.
         self._cond = threading.Condition()
         self._routes: dict[str, _RelayConnection] = {}
@@ -259,9 +259,7 @@ class RelayHub:
             self._reject(ws, peer, "auth_failed", "first frame must be hello", None)
             _drain(ws)
             return None
-        expected = self._credentials.get_webhook_secret(self._channel)
-        # Fail closed when no secret is configured; compare in constant time.
-        if not expected or not hmac.compare_digest(message.token.encode("utf-8"), expected.encode("utf-8")):
+        if not self._tokens.verify(message.consumer_id, message.token):
             self._reject(ws, peer, "auth_failed", "authentication failed", message.consumer_id)
             _drain(ws)
             return None

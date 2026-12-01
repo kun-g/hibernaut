@@ -102,7 +102,8 @@ python3 scripts/prepare_taskboard_deploy.py render \
        restart: unless-stopped
        labels: ["taskboard.config-sha=${TASKBOARD_CONFIG_SHA}"]
        environment:
-         # Taskboard 连 Switchboard 用的就是 Switchboard 自己的两个令牌
+         # Taskboard 连 Switchboard 默认用 Switchboard 的两个共享令牌；给 Taskboard 签了自己的令牌（[auth.relay]/[auth.mcp] 的 taskboard）后，
+         # 这两行改成引用存那两枚令牌的变量
          SWITCHBOARD_RELAY_TOKEN: ${SWITCHBOARD_RELAY_WEBHOOK_SECRET}
          SWITCHBOARD_MCP_TOKEN: ${SWITCHBOARD_MCP_WEBHOOK_SECRET}
          TASKBOARD_MCP_TOKEN: ${TASKBOARD_MCP_TOKEN}
@@ -156,7 +157,7 @@ cp Caddyfile.example Caddyfile        # 把 hub.example.com 换成你的域名
 cp .env.example .env && chmod 600 .env
 ```
 
-- `.env`：`SWITCHBOARD_RELAY_TOKEN` 与 `SWITCHBOARD_MCP_TOKEN` 分别填 `../switchboard/.env` 里的 `SWITCHBOARD_RELAY_WEBHOOK_SECRET` 与 `SWITCHBOARD_MCP_WEBHOOK_SECRET`；`TASKBOARD_MCP_TOKEN` 填令牌文件里的值；再取消注释并填上 `render` 打印的 `*_REF` 与 `*_CONFIG_SHA`。
+- `.env`：`SWITCHBOARD_RELAY_TOKEN` 与 `SWITCHBOARD_MCP_TOKEN` 分别填 `../switchboard/.env` 里的 `SWITCHBOARD_RELAY_WEBHOOK_SECRET` 与 `SWITCHBOARD_MCP_WEBHOOK_SECRET`；或者给 Taskboard 签自己的令牌，哈希登记在 `switchboard.toml` 的 `[auth.relay]`、`[auth.mcp]` 的 `taskboard` 下（见 [`deploy/switchboard/README.md`](../switchboard/README.md)「按 consumer 签令牌」）；`TASKBOARD_MCP_TOKEN` 填令牌文件里的值；再取消注释并填上 `render` 打印的 `*_REF` 与 `*_CONFIG_SHA`。
 - Switchboard 仍读 `../switchboard/.env` 与 `../switchboard/switchboard.toml`。
 - 两个服务都从 GitHub 上对应的 commit 构建（`HIBERNAUT_GIT_URL` 可改成别的仓库地址），不用本地检出里的代码。
 
