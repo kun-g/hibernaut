@@ -510,3 +510,8 @@ hb 也能在一台 Linux 主机上全天运行（方案 B，目标主机 `codex-
 - **配置**：`make_config.py` 把 Mac 的 `hibernaut.toml` 换成 Linux 路径、设 `max_concurrency`（默认 2）、关闭只支持 macOS 的 `[runner_pilot]`、让 `[ops_tools]` 经 Dokploy 凭据代理，留下 macOS 路径时拒绝写出。默认生成影子配置：`[switchboard]`、`[gdrive]` 与全部 `[[timers]]` 关闭（按表名匹配表头，生成后再解析一遍，仍有开启项时拒绝写出），影子 hb 不从生产队列接单；`--live` 在切换时保留 Mac 上的开关。生产 Switchboard 令牌只在切换时写进 `hb.env`：影子任务与 hb 同一用户，影子配置下 `hb.env` 设有 `SWITCHBOARD_*` 时 `make_config.py`、`install.sh`、`bin/run-hibernaut` 都拒绝（只报变量名）；`run-hibernaut` 删掉空的 `SWITCHBOARD_*`，`start_switchboard` 也在关闭分支里取走这些变量；开启时两枚令牌缺一即不启动。
 - **安装边界**：`install.sh` 只为运行它的 hb 用户安装（`--user` 为 `ledger`、`root` 时拒绝），路径取自 passwd，git 设置写进该用户的 `~/.gitconfig`；用户、`HOME`、检出位置不符，密钥文件不是 0400/0600，或 gh 低于 2.50.0 时停下。`workspace-pull` 快进不了时以退出码 1 失败。
 - **验收**：`deploy/linux/container/` 在 Ubuntu 24.04 容器里起真实 Orca server，跑 Linux 冒烟测试（`tests/integration/linux_orca_paths/`、`linux_orca_peer/`，只在 Linux 且 `HB_ORCA_SMOKE=1` 时运行）、Linux 版配置 `--check`，并用 workspace 的真克隆跑 `--check`（不用替身文件），以独立用户运行签发方，用假 Claude、假 GitHub API 与本地 HTTPS git 服务跑一张从派单到以 App 身份推送、开 PR、合并的完整任务，并验证另一个用户（`ledger`）拿不到令牌、读不到私钥、改不到 git 配置；Dokploy 一侧以 `hb-dokploy` 运行代理、前面是只认真令牌的假 Dokploy，用生成的配置给 `ops_tools` Inbox 建运维工具、跑 workspace 里真的 `dokploy-api.sh`：hb 用户读不到令牌，读一次部署状态成功，应用详情里的密码和环境变量不出代理，hb 的部署被拒、写账号的部署通过，`ledger` 拿着客户端令牌也被拒绝。步骤与上机清单见 [`deploy/linux/README.md`](../deploy/linux/README.md)。
+
+
+## 本机主机级 MCP
+
+本地 CLI 执行器按 `[runtime] host_mcp_profile` 注入服务入口。手动客户端登记相同的 stdio 入口。客户端通过私有 Unix socket 把工具调用交给 `HostBroker`，后者校验本地 grant、具体工具名和参数，并经 `PermissionPort.check()` 判定。SCYS 仅开放 `contentSearch`。Codex 凭据代理使用现有 app-server 的控制协议、自己的临时只读线程与原生 MCP 注册，OAuth 刷新留在原 daemon。Claude 打印模式可显式使用独立的原生审批工具，把单次搜索询问传到前台 broker 的控制终端。批准只回答原请求，搜索仍经过相同的授权门禁。试点默认关闭。登记、配置作用域、限流和撤销见[本机 SCYS MCP 试点](host-mcp.md)。

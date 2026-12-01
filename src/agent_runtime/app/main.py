@@ -1499,6 +1499,7 @@ def build_daemon_from_config(
             wt_mgr_by_project[proj.name] = wt_mgr
             executors_by_project[proj.name] = {
                 exec_name: LocalCLIExecutor(
+                    host_mcp_profile=config.runtime.host_mcp_profile,
                     worktree_manager=wt_mgr,
                     inbox_checkout_map=inbox_checkout_map,
                     templates=config.executors,
@@ -1526,6 +1527,7 @@ def build_daemon_from_config(
         )
         fallback_executors: dict[str, ExecutorPort] = {
             exec_name: LocalCLIExecutor(
+                host_mcp_profile=config.runtime.host_mcp_profile,
                 worktree_manager=default_mgr,
                 inbox_checkout_map=inbox_checkout_map,
                 templates=config.executors,
@@ -1538,6 +1540,7 @@ def build_daemon_from_config(
         bound_executors: dict[str, dict[str, ExecutorPort]] = {
             bound.rule.pattern: {
                 exec_name: LocalCLIExecutor(
+                    host_mcp_profile=config.runtime.host_mcp_profile,
                     worktree_manager=default_mgr,
                     inbox_checkout_map=inbox_checkout_map,
                     templates=config.executors,
@@ -2197,6 +2200,11 @@ async def _close_server(
 
 
 def main() -> None:
+    if sys.argv[1:2] == ["host-mcp"]:
+        from agent_runtime.app.host_mcp import main as host_mcp_main
+
+        host_mcp_main(sys.argv[2:])
+        return
     parser = argparse.ArgumentParser(description="Hibernaut multi-inbox Always-on Agent daemon")
     parser.add_argument("--config", default=None, help="Path to hibernaut.toml")
     parser.add_argument("--check", action="store_true", help="Validate --config and exit")

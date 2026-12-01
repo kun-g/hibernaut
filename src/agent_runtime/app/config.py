@@ -86,6 +86,7 @@ class RuntimeConfig:
     worktree_sweep_interval_seconds: float = DEFAULT_SWEEP_INTERVAL_SECONDS
     # Inboxes of no project, each with the directory its agents start in; the first that matches applies.
     inbox_bindings: tuple[WorkdirBinding, ...] = ()
+    host_mcp_profile: Path | None = None
 
     def workdir_binding(self, inbox_id: str) -> WorkdirBinding | None:
         return next((b for b in self.inbox_bindings if b.rule.matches(inbox_id)), None)
@@ -1505,7 +1506,11 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     _warn_obsolete(rt_raw, "runtime", "GitHub ingress", "poll_mode", "poll_interval_seconds")
 
     runtime_default = _default_agent("runtime", rt_raw, "default_executor") or "claude"
+    host_profile = rt.text("host_mcp_profile") if "host_mcp_profile" in rt_raw else ""
+    if host_profile and not Path(host_profile).is_absolute():
+        raise ValueError("runtime.host_mcp_profile must be an absolute path")
     runtime = RuntimeConfig(
+        host_mcp_profile=Path(host_profile) if host_profile else None,
         db_path=rt.string("db_path", "./hibernaut.db"),
         ledger_db_path=rt.string("ledger_db_path"),
         memory_root=rt.string("memory_root", "./agent_memory"),

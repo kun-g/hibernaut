@@ -1,0 +1,74 @@
+# 本机 SCYS 只读 MCP 试点
+
+手动运行的 Claude Code、Codex 和 Hibernaut 启动的本地原生 CLI 都可调用 `hb_scys.contentSearch`。传入 `{"keyword":"复盘"}`，返回一条精简搜索结果。试点按本机 OS 用户授权，具备该用户文件访问权限的进程可以使用已登记的 grant。环境中有互不信任的用户时，各自使用独立的 OS 用户和 profile。
+
+## 主机登记
+
+使用已安装 Hibernaut 的长期保留的 Python 环境。在**已有 SCYS 授权的 Codex 用户**下运行。该用户的现有 Codex daemon 须可用，原生注册 `scys-mcp` 指向 `https://mcp.scys.com`。先确认所用账号。试点没有 OAuth 登录步骤。
+
+```sh
+P="$HOME/.hb-scys"
+python -m agent_runtime.app.main host-mcp register "$P"
+python -m agent_runtime.app.main host-mcp serve "$P"
+```
+
+`register` 新建 0700 目录、服务清单和 0600 本地 grant。已有目录会被保留。默认取登记当时的 `CODEX_HOME`，未设置时取 `~/.codex`。其他已授权的 Codex profile 可显式指定 `--codex-home /absolute/path`。请在可信目录下登记。若客户端已有 `hb_scys`，登记时用 `--name hb_scys_pilot` 选择空闲名称。隔离测试可将预期源指定为 `--origin http://127.0.0.1:PORT`。
+
+`serve` 在前台持有本机 Unix socket。首次获准调用时，它连接该 Codex home 的标准控制 socket，在其 daemon 内创建一个专用、临时、只读的线程。HB 在这个线程上直接调用 MCP。上游请求和 OAuth 刷新都由现有 Codex 执行。服务端成功回执只在 stderr 记录工具名和返回内容的 SHA-256。HB 重新核对生效的注册、源站和工具策略，专用线程关闭其他已配置的 MCP 和插件。上游要求确认、拒绝访问或不可达时，本次调用失败。遇到限流，返回并保存上游的 `retryAfterSeconds` 截止时间。连接中断时，HB 放弃该次调用，下次请求重新建立连接。正常退出会取消对专用线程的订阅，重启后建立新线程。
+
+## 手动客户端
+
+在希望提供此工具的项目目录中登记 Claude 的本地项目入口；Codex 的原生命令会在**选定的客户端 profile**内登记。下例使用预先创建的隔离客户端目录。保留相同的工作目录和 profile 启动客户端。
+
+```sh
+CLAUDE_CONFIG_DIR=/absolute/isolated/claude python -m agent_runtime.app.main host-mcp install "$P" claude
+CODEX_HOME=/absolute/isolated/codex python -m agent_runtime.app.main host-mcp install "$P" codex
+```
+
+入口记录 Python 解释器、HB 模块、已登记的 profile 路径和服务 ID。安装命令遇到已有同名项会退出。Claude 的原生 `mcp get` 可能对已批准的同名项做连接健康检查。客户端继续按其本身的规则展示工具、检查权限和请求批准。
+
+## HB 托管客户端
+
+在隔离的 `hibernaut.toml` 的现有 `[runtime]` 内添加一行。使用已有的本地 `[executors.*]` CLI 模板。下面给出一个最小配置片段。
+
+```toml
+[runtime]
+host_mcp_profile = "/absolute/path/to/.hb-scys"
+
+[executors.claude]
+command = "claude"
+args = ["-p", "{prompt}"]
+
+[executors.codex]
+command = "codex"
+args = ["exec", "{prompt}"]
+```
+
+本机 `LocalCLIExecutor` 在启动或续接时给 Claude 合并 `--mcp-config`，给 Codex 追加单个服务器的 `-c` 配置。磁盘上的客户端配置继续由客户端管理；同名原有项优先。该试点针对本机原生 CLI 子进程。Runner、Orca 自管启动和角色专用执行器沿用各自的工具策略。
+
+## Claude 本人逐次审批
+
+交互式 Claude 在自己的界面显示权限提示。对于手动或 HB 模板启动的 `claude -p`，可以让同一台主机上的使用者在专用终端逐次决定 SCYS 搜索。先在该客户端项目目录、同一隔离 `CLAUDE_CONFIG_DIR` 下登记独立的原生审批工具；若已有审批处理器，继续使用原处理器。
+
+```sh
+python -m agent_runtime.app.main host-mcp install "$P" claude --approval-prompt
+python -m agent_runtime.app.main host-mcp serve "$P" --claude-approvals
+```
+
+Claude 每个打印模式进程只使用一个审批处理器。请将这个处理器限定在试点专用会话或执行器模板；它拒绝其他工具的询问。先在该隔离项目核对搜索入口指向本次 HB profile。
+
+在另一终端的 Claude 命令，或该项目 HB 的 `[executors.claude].args` 中显式添加 `--permission-prompt-tool mcp__hb_scys_approval__confirm`。自定义登记名时把 `hb_scys` 换成实际名称。审批工具必须登记在 Claude 启动时的项目目录和 profile。同名登记会报错。普通 `serve` 和其他执行器继续沿用自己的审批设置。
+
+Claude 只有在原生策略要求询问时才调用处理器。审批终端显示搜索词和本次确认码。输入确认码并回车仅批准这一次，直接回车拒绝；40 秒未答、关闭终端、撤权或其他工具的请求均拒绝。收到明确拒绝后结束该次请求。实际搜索仍须通过 HB 授权和 Codex 原生授权。关于原生交互见 [Claude 审批文档](https://code.claude.com/docs/en/agent-sdk/user-input)。
+
+## 退出
+
+1. 执行 `python -m agent_runtime.app.main host-mcp revoke "$P"`。在途请求可能完成，后续请求被拒绝。停止前台 `serve` 进程。
+2. 从 HB 配置移除 `host_mcp_profile`，让后续启动退出试点。
+3. 在原 profile 和 Claude 的原项目目录执行 `claude mcp get hb_scys`、`codex mcp get hb_scys`。只移除仍指向本次 HB profile 的试点入口，命令分别是 `claude mcp remove hb_scys --scope local`、`codex mcp remove hb_scys`。使用自定义名称时换为登记名。如另登记了本人审批入口，再执行 `claude mcp remove hb_scys_approval --scope local`，并从模板移除对应的 `--permission-prompt-tool`。保留原生 `scys-mcp` 及其账号授权。
+
+## 验证
+
+`pytest tests/unit/host_mcp tests/integration/host_mcp`。原生往返测试使用本地无凭据 HTTP MCP、独立客户端目录、真实 Claude Code 和 Codex，以及同进程的 HB 本地执行器。两种二进制均可用时才运行此集成用例。本地验证使用 Claude Code 2.1.332、Codex 0.172.0。业务账号的真实查询须按试点授权单独验收。
+
+控制协议及单个凭据刷新事务的实现见 [Codex 0.172.0 app-server](https://github.com/openai/codex/tree/rust-v0.172.0/codex-rs/app-server) 和 [Codex OAuth 刷新锁](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/rmcp-client/src/oauth/refresh_lock.rs)。
