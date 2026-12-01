@@ -71,6 +71,11 @@ def test_second_call_is_refused_while_the_first_is_in_flight(profile, reply):
     assert all(o == {"isError": True, "content": [{"type": "text", "text": "Another host search is in progress"}]}
                for o in others)
     assert upstream.calls == 1 and upstream.peak == 1
+    if "isError" in reply:
+        assert json.loads(first["content"][0]["text"]) == {"code": "MCP_RATE_LIMITED", "retryAfterSeconds": 30}
+        assert float((profile / "retry-at").read_text()) > 0
+    else:
+        assert first == {"content": [{"type": "text", "text": "one result"}]}
     assert [r["reason"] for r in receipts[:3]] == ["busy", "busy", "busy"]
     assert receipts[3]["outcome"] == ("ok" if "isError" not in reply else "rate_limited")
 
