@@ -187,6 +187,18 @@ python3 deploy/linux/make_config.py ~/workspace/runtime/repos/hibernaut/hibernau
 
 `hibernaut-workspace-pull.timer` 快进 `~/workspace`。快进不了时（不在 main、有本地改动、和 origin/main 分叉、fetch 失败），服务以退出码 1 失败，原因写在 journal 里，在 `systemctl --user --failed` 里能看到；不会悄悄停在旧版本。
 
+## 每个纳管项目都要在 Orca 里登记
+
+Steward 在项目检出里开 Orca 终端，SDE 让 Orca 在它下面建 worktree；Orca 只认 `orca repo list` 里登记过的路径，没登记的目录（哪怕在已登记的目录下面）回 `selector_not_found`，Steward 报「Orca could not open a terminal」后整个 Run 挂起等审批。2026-12-01 切换后就是这样：验收只走了 kun-g/hibernaut，另外两个纳管项目一个检出没登记，一个连克隆都没有。
+
+所以克隆完各项目、每次加项目或改 `checkout` 之后，都以 hb 用户跑：
+
+```bash
+python3 deploy/linux/check_orca_repos.py --open-terminal
+```
+
+它读 `hibernaut.toml`（默认 `~/workspace/runtime/repos/hibernaut/hibernaut.toml`，`--config` 可改），逐个核对每个项目的 `checkout`，以及 Steward、SDE 绑定或 agent 的 `workdir`：目录在、项目检出在它的 `branch`（默认 main）上、Orca 里登记的正是这个路径；`--open-terminal` 再在每个目录里开一个终端并关掉。只读，缺登记时打印该跑的 `orca repo add --path <目录>`。退出码 0 全齐、1 有缺、2 Orca 没应答。
+
 ## 第 2 阶段：上机步骤
 
 本阶段（第 1 阶段）一步也没在主机上做。按下面的顺序做，标「Kun」的只能本人做：
@@ -211,6 +223,7 @@ python3 deploy/linux/make_config.py ~/workspace/runtime/repos/hibernaut/hibernau
    - 跑 `/opt/hibernaut-github-app/bin/gh api repos/kun-g/workspace --jq .full_name`，确认身份能用。
    - 克隆 `kun-g/workspace` 到 `~/workspace`，走的就是上一步的助手。
    - hb 检出克隆到 `~/workspace/runtime/repos/hibernaut`，再克隆各项目的检出。
+   - `hibernaut-orca` 起来后，把各项目的检出和 `~/workspace` 用 `orca repo add --path <目录>` 登记进 Orca，再跑 `check_orca_repos.py --open-terminal`，见上文「每个纳管项目都要在 Orca 里登记」。
 5. 用 `hibernaut` 用户跑 `~/workspace/runtime/repos/hibernaut/deploy/linux/install.sh`，先加 `--dry-run` 看一遍。它会：
    - 建 `~/.config/hibernaut/` 下的空文件和模板，不写任何密钥。
    - 生成本机令牌。
@@ -237,6 +250,7 @@ python3 deploy/linux/make_config.py ~/workspace/runtime/repos/hibernaut/hibernau
    - Kun 这时才为这台主机新签 Switchboard 的 relay 和 MCP 令牌，写进 `hb.env`（0400）。
    - 要经代理改 Dokploy 时，`ubuntu` 先建一个不是 `hibernaut` 的写账号，再跑 `sudo ~/hibernaut-admin/deploy/dokploy-proxy/install.sh --hb-user hibernaut --writer-user <写账号>`。不用给 `--token-file`：第 7 步的原文件已经销毁，安装脚本沿用代理里存的那份；客户端令牌也不变。hb 仍然只能读，见上文「未定」。
    - 重启 `hibernaut.service`。
+   - 用 `--live` 配置跑 `check_orca_repos.py --open-terminal`，全过再开始验收；验收要覆盖每个纳管项目，不只 kun-g/hibernaut。
 
 ## 验收容器
 
