@@ -197,9 +197,11 @@ export SWITCHBOARD_MCP_TOKEN=<本机的 MCP 令牌，或 VPS .env 里的 SWITCHB
 
 1. 在 Linux 主机上为 `hibernaut` 生成 Relay、MCP 两枚令牌，写进主机的 `hb.env`，暂不重启。
 2. 把两枚令牌的哈希写进 VPS `switchboard.toml` 的 `[auth.relay]`、`[auth.mcp]`，`--check` 通过后重建 `switchboard`。此刻起共享令牌不能再当 `hibernaut` 连 Relay，Mac 上那枚对 Relay 已经失效。
-3. 重启主机上的 Hibernaut。`delivery_log` 里 `hibernaut` 的事件在断开期间保持 `pending`，连上后补投。确认日志出现 `relay consumer hibernaut connected`，并有一次运行结果经 `/mcp` 上报成功。
-4. 对 Taskboard 做同样的 1–3 步（`consumer_id` 默认 `taskboard`，令牌写进 `deploy/taskboard/.env`）。
-5. 所有 consumer 都在 `[auth.relay]`、`[auth.mcp]` 里之后，清空 `.env` 的 `SWITCHBOARD_RELAY_WEBHOOK_SECRET` 与 `SWITCHBOARD_MCP_WEBHOOK_SECRET`，重建 `switchboard`。这一步之后 Mac 上那对共享令牌彻底作废（包括不带请求头的 `/mcp` 调用）。
+   从重建到第 3 步重启之间，还在用共享令牌的 Hibernaut 连不上 Relay（按退避重试，日志 `relay rejected authentication`），`/mcp` 上报也会 401。所以挑 Hibernaut 没有 Run 在跑的时候做，重建完立刻做第 3 步。
+   Hibernaut 一直有活、等不到空闲时，可以先让它新旧都认：值写成 `["sha256:<新令牌的哈希>", "sha256:<共享令牌的哈希>"]`，重建后 Hibernaut 用旧令牌照常连着，第 3 步就能等它排空（见下）再重启，最后从列表里删掉共享令牌的哈希、再重建一次。这段时间 `--check` 会报 `auth.<渠道>.'hibernaut' is the hash of SWITCHBOARD_*_WEBHOOK_SECRET`，属预期，启动不受影响；不要停在这一步。
+3. 重启主机上的 Hibernaut（重新读 `hb.env`；只是自动更新换进程不会）。Linux 主机上要等在跑的 Run 做完再换进程时，用 `systemctl --user kill -s TERM --kill-whom=main hibernaut`：`run_updating.py` 收到后不再派新 Run、等在跑的做完再退出，systemd（`Restart=always`）随即带着新的 `hb.env` 拉起；`systemctl restart` 超过 `TimeoutStopSec`（15 分钟）会强杀在跑的 Run。`delivery_log` 里 `hibernaut` 的事件在断开期间保持 `pending`，连上后补投。确认日志出现 `relay consumer hibernaut connected`，并有一次运行结果经 `/mcp` 上报成功：`inbound_events` 里出现重启后 `source = 'hibernaut'`、`event_type = 'execution.reported'` 的行（Taskboard 对应的是 `source = 'taskboard'` 的 `work.ready`）。
+4. 对 Taskboard 做同样的 1–3 步（`consumer_id` 默认 `taskboard`，令牌写进 `deploy/taskboard/.env`）。Dokploy 部署时把两枚令牌另存为 Environment 里的新变量（如 `TASKBOARD_SWITCHBOARD_RELAY_TOKEN`、`TASKBOARD_SWITCHBOARD_MCP_TOKEN`），compose 里 `taskboard` 的 `SWITCHBOARD_RELAY_TOKEN`、`SWITCHBOARD_MCP_TOKEN` 改为引用它们；否则第 5 步删掉共享变量后 Taskboard 拿到空令牌，启动失败。Taskboard 的 Environment 一变容器就会重建，不用再重启。
+5. 所有 consumer 都在 `[auth.relay]`、`[auth.mcp]` 里之后，清空 `.env` 的 `SWITCHBOARD_RELAY_WEBHOOK_SECRET` 与 `SWITCHBOARD_MCP_WEBHOOK_SECRET`，重建 `switchboard`。Dokploy 部署时从 Environment 删掉这两个变量，同时删掉 compose 里 `switchboard` 引用它们的两行（留着的话 compose 会警告变量未设置、按空值处理）。这一步之后 Mac 上那对共享令牌彻底作废（包括不带请求头的 `/mcp` 调用）。
 
 回滚：第 2–4 步任一步出问题，从 `[auth.*]` 删掉该 consumer 的行并重建 `switchboard`，它就回到共享令牌。第 5 步之后要回滚，需先把共享变量放回 `.env`。
 
@@ -224,14 +226,14 @@ export SWITCHBOARD_MCP_TOKEN=<本机的 MCP 令牌，或 VPS .env 里的 SWITCHB
    # 101（握手成功后连接被 --max-time 截断，curl 退出码 28 属正常）
    ```
 
-3. Relay 鉴权：用一个不会收到事件的 `consumer_id` 外连，约 10 秒内没有任何输出即通过，Ctrl+C 退出；故意填错令牌应打印 `relay rejected authentication`。
+3. Relay 鉴权：用一个不会收到事件的 `consumer_id` 外连，约 10 秒内没有任何输出即通过，Ctrl+C 退出；故意填错令牌应打印 `relay rejected authentication`。删掉共享变量（「按 consumer 签令牌」迁移第 5 步）后，没列在 `[auth.relay]` 里的 `consumer_id` 用什么令牌都连不上，这一步只剩错令牌被拒这一半；连通看各 consumer 自己的 `relay consumer <id> connected` 日志。
 
    ```bash
    SWITCHBOARD_RELAY_TOKEN=<relay 令牌> PYTHONPATH=src \
      python3 -m switchboard.relay_agent --url wss://sb.example.com/ws/relay --consumer-id smoke-test
    ```
 
-   不要用 `--consumer-id hibernaut`，否则会顶掉正在运行的 Hibernaut。
+   不要拿 `hibernaut` 的真令牌用 `--consumer-id hibernaut`，否则会顶掉正在运行的 Hibernaut。错令牌在鉴权时就被拒，不会顶掉它，所以「用别的 consumer 的令牌冒充 `hibernaut` 应被拒」可以这样测。
 
 4. MCP 鉴权：
 
@@ -242,7 +244,7 @@ export SWITCHBOARD_MCP_TOKEN=<本机的 MCP 令牌，或 VPS .env 里的 SWITCHB
    # 返回 submit_work、post_message、decide_approval、report_execution、replay_delivery
    ```
 
-   不带或带错令牌应返回 401。
+   不带或带错令牌应返回 401。按 consumer 签令牌后，用 consumer 自己的令牌要再带 `-H 'X-Switchboard-Consumer: <consumer_id>'`；删掉共享变量后，不带这个请求头的调用一律 401。
 
 5. 端口检查：从外网 `curl -m 5 http://<VPS IP>:8790/healthz` 应连接失败。
 

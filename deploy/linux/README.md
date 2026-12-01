@@ -275,7 +275,7 @@ python3 deploy/linux/check_orca_repos.py --open-terminal
 8. 用 `make_config.py` 生成影子配置，`--check` 通过后跑 `systemctl --user start hibernaut.service`，开始第 3 阶段的影子演练。
 9. 第 4 阶段切换时：
    - 停掉 Mac 上的 hb，用 `--live` 重新生成配置。
-   - Kun 这时才为这台主机新签 Switchboard 的 relay 和 MCP 令牌，写进 `hb.env`（0400）。
+   - Kun 这时才为这台主机新签 Switchboard 的 relay 和 MCP 令牌，写进 `hb.env`（0400）；不要沿用 Mac 上的那对。令牌在主机上生成，只把哈希登记到 Switchboard 的 `[auth.relay]`、`[auth.mcp]` 的 `hibernaut` 下，做法和顺序见 [`deploy/switchboard/README.md`](../switchboard/README.md)「按 consumer 签令牌」。
    - 要经代理改 Dokploy 时，`ubuntu` 先建一个不是 `hibernaut` 的写账号，再跑 `sudo ~/hibernaut-admin/deploy/dokploy-proxy/install.sh --hb-user hibernaut --writer-user <写账号>`。不用给 `--token-file`：第 7 步的原文件已经销毁，安装脚本沿用代理里存的那份；客户端令牌也不变。hb 仍然只能读，见上文「未定」。
    - 重启 `hibernaut.service`。
    - 用 `--live` 配置跑 `check_orca_repos.py --open-terminal`，全过再开始验收；验收要覆盖每个纳管项目，不只 kun-g/hibernaut。
