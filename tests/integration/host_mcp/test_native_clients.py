@@ -60,7 +60,7 @@ async def claude_control(proc, rid, subtype, **params):
     return reply["response"]
 
 
-async def query(client, proc, cwd):
+async def query(client, proc, cwd, *, approval):
     if client == "codex":
         await rpc(proc, 1, "initialize", {"clientInfo": {"name": "hb_fixture", "version": "1"},
                                          "capabilities": {"experimentalApi": True}})
@@ -71,11 +71,15 @@ async def query(client, proc, cwd):
         return result["content"]
     init = await claude_control(proc, "1", "initialize")
     assert "mcp_call_check_permissions_v1" in init["capabilities"]
+    required = {"hb_scys", "hb_scys_approval"} if approval else {"hb_scys"}
     for i in range(60):
         status = await claude_control(proc, f"s{i}", "mcp_status")
-        if any(s.get("name") == "hb_scys" and s.get("status") == "connected" for s in status["mcpServers"]):
+        connected = {s["name"] for s in status["mcpServers"] if s.get("status") == "connected"}
+        if required <= connected:
             break
         await asyncio.sleep(0.1)
+    else:
+        raise TimeoutError(f"MCP servers not connected: {sorted(required - connected)}")
     return await claude_control(proc, "2", "mcp_call", tool="mcp__hb_scys__contentSearch",
                                 arguments={"keyword": KEYWORD}, check_permissions=True, result_not_for_model=True)
 
@@ -88,7 +92,7 @@ async def native_call(client, mode, env, cwd, profile, *, extra_args=()):
         proc = await asyncio.create_subprocess_exec(client, *args, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE,
                                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         try:
-            return await query(client, proc, cwd)
+            return await query(client, proc, cwd, approval="--permission-prompt-tool" in extra_args)
         finally:
             proc.kill()
             await proc.communicate()
@@ -109,7 +113,7 @@ async def native_call(client, mode, env, cwd, profile, *, extra_args=()):
 
     async def control(proc, **kwargs):
         try:
-            result = await query(client, proc, cwd)
+            result = await query(client, proc, cwd, approval="--permission-prompt-tool" in extra_args)
             return json.dumps(result).encode(), b"", 0
         finally:
             proc.kill()
