@@ -140,10 +140,17 @@ def environment(root):
     root.mkdir()
     for child in ("codex", "claude"):
         (root / child).mkdir()
+    # The Linux wrapper normally resolves both its client and proxy file under HOME.
+    # Keep the binary across nested fixture homes, but never load the operator's proxy file.
+    client = os.environ.get("HIBERNAUT_CLAUDE", str(Path.home() / ".local/bin/claude"))
+    proxy = {"HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1",
+             "NO_PROXY": "localhost,127.0.0.1"}
+    proxy_file = root / "claude-proxy.env"
+    proxy_file.write_text("".join(f"{key}={value}\n" for key, value in proxy.items()))
     return {"PATH": os.environ["PATH"], "HOME": str(root), "CODEX_HOME": str(root / "codex"),
             "CLAUDE_CONFIG_DIR": str(root / "claude"), "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-            "HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1",
-            "NO_PROXY": "localhost,127.0.0.1", "LANG": "en_US.UTF-8"}
+            "HIBERNAUT_CLAUDE": client, "HIBERNAUT_CLAUDE_PROXY_ENV": str(proxy_file),
+            **proxy, "LANG": "en_US.UTF-8"}
 
 
 def existing_entry(client, name, cwd, env, action):
