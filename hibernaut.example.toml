@@ -393,6 +393,25 @@ issue_link = "refs"             # 任务来自 GitHub Issue 时 PR 正文开头�
 git_command = "git"
 gh_command = "gh"
 
+# 可选：项目 Steward 的 release_tag（打 c* / v* tag 部署，见 README 配置表）。写了 pretest_inbox 时，预发布健康后向它投一张测试单，
+# payload.test 写明这次测哪个环境、哪个 tag，报告投回哪里（<项目主 Inbox>:pretest-<tag>，由项目 Steward 分拣）；不写 = 不测。
+# [projects.hibernaut.release]
+# staging_health_url = "https://pre.example.com/health"
+# production_health_url = "https://example.com/health"
+# production_approvers = ["ou_xxx"]
+# pretest_inbox = "sys:exploratory-testing"   # 须有下面这样的绑定；旧键 pretest_bot（Orca bot）只在没写本项时照旧交 bot
+#
+# 测试角色：一个命令执行器，在自己的目录里收测试单（最后一个参数是含 ## events 的提示），用无头浏览器测、出报告、投回 report_inbox。
+# [executors.exploratory-tester]
+# command = "/usr/bin/python3"
+# args = ["/absolute/path/to/workspace/runtime/tools/exploratory_testing/exploratory_tester.py"]
+# timeout_seconds = 7200.0
+# [[runtime.inbox_bindings]]
+# pattern = "sys:exploratory-testing"
+# default_agent = "exploratory-tester"
+# agents = ["exploratory-tester"]
+# workdir = "/absolute/path/to/tester-state"   # 可写，只给这一个 Inbox
+
 # 可选：handoff = "peer" 的项目所用的 ccpeer 接收端（launchd 常驻，见 deploy/ccpeer/README.md；hb 只读它的收件箱，不启动它）。
 # 任务、返工、跟进以 peer 消息发给 Orca 终端里的 Claude Code 会话，会话用 SendMessage 把结果 JSON 发回这个名字。
 # [peer]

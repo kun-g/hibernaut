@@ -76,7 +76,8 @@
 - **运维 agent**：绑在运维 Inbox 上的 `steward` Agent。预发布直接部署；生产上线、删除由代码判为 `deploy_production` / `delete_resource`，挂起等人批准。
 - **扣住的调用**（held call）：运维 Steward 的 `dokploy` 调用或项目 Steward 的生产 `release_tag` 调用被门禁判为 `defer` 时不执行，记进本轮的 `deferred`，随挂起一起送审；批准后由 Hibernaut 按原参数重判再执行，Steward 再跑一轮报告结果。
 - **发布 tag**：项目写了 `[projects.<name>.release]` 时，项目 Steward 用 `release_tag` 推的注解 tag。预发布 tag（默认 `c<x.y.z-n>`）打在远端 main 上直接推；生产 tag（默认 `v<x.y.z-n>`）打在同号预发布 tag 的提交上，是扣住的调用；工具本身只认 `production_approvers` 里的人经飞书卡片亲手点的、针对这个 tag 和提交的批准。推完由 Hibernaut 等部署工作流和 `/health`，结果回项目主 Inbox。
-- **预发布测试 Inbox**：`<项目主 Inbox>:pretest-<tag>`，外部测试 bot 的报告投到这里，由项目 Steward 分拣。
+- **预发布测试 Inbox**：`<项目主 Inbox>:pretest-<tag>`，测试角色的报告投到这里，由项目 Steward 分拣。
+- **测试 Inbox**（`pretest_inbox`）：预发布部署健康后 `release_tag` 投测试单的 Inbox，绑定的 agent 即测试角色（如 `sys:exploratory-testing`）；测哪个环境由每张单的 payload `test` 给出。
 - **`create_repo`**：全局 Steward 在绑定写 `repo_tools = true` 时多出的工具：在配置允许的账号或组织下建私有 GitHub 仓库，未指定时用 `[repo_tools] owner`，首次提交是来源文件夹里该项目最新的文件；仓库已存在就停。不是命令行。
 - **来源文件夹**（sources folder）：Drive 凭据代理配置的 `sources_folder_id`，下面每个项目一个子文件夹放各个版本；`create_repo` 按项目名查找时使用。代理显式开启 `allow_any_source_folder` 后，也可用共享的项目文件夹链接直接取其文件。`source_folder_ids` 写了时只放行列出的几个文件夹（例如 AuraDesk 上游的 dev/），按名查找和别的文件夹都拒绝；它与 `allow_any_source_folder` 互斥，同时写了代理拒绝启动。
 - **一句话开新项目**：单聊里一句话，由全局 Steward 依次 `create_repo`、转交系统 Steward 接入、转交运维 agent 配环境，每步结果回同一单聊；前一步回信 `done` 才能转下一步（回信带 `status`：`done` / `failed`）。
