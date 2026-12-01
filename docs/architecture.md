@@ -324,6 +324,7 @@
 ## 8. 架构决策记录（ADR）
 
 - [ADR-0001：跨项目协议采用 JSON Schema（暂不引入 Protobuf）](adr/0001-cross-project-protocol-schema.md)
+- [ADR-0002：连接器层（`src/connectors/`）——薄连接器、PDP/PEP 二分与渐进收口](adr/0002-connector-layer.md)
 
 ## 9. ccpeer：与本机 Claude Code 会话收发消息
 
@@ -423,6 +424,7 @@
 - **配置与零写侵入**（`dashboard/config.py`、`dashboard/snapshot.py`）：`resolve_config()` 从 `--config`（或 `$HIBERNAUT_CONFIG` / 当前目录 `hibernaut.toml`）解析本地 `hibernaut.db`、`ledger.db`、`runs/`、`outbox/` 与远端 Hub 根地址（取 `[switchboard].mcp_url` 或 `relay_url`，`--hub-url` 可覆盖），并从 `--hub-deploy-dir`（默认 `~/.config/hibernaut/hub-deploy`）读取 `switchboard.toml`、`taskboard.toml` 与 `taskboard.env`（优先 `$TASKBOARD_MCP_TOKEN`）。所有 SQLite 连接均使用只读 URI（`file:<path>?mode=ro`），绝不写库、不争抢 WAL 写锁；所有响应均不回传任何 token 或密钥。
 - **远端探针与防穿越**：并行探测 `/switchboard/healthz`、`/taskboard/healthz` 与 `/taskboard/mcp`（`initialize` + `tb_list_tasks`），带短 TTL 缓存（默认 4 秒，`?force=1` 强制刷新）；`/api/run/<session_id>` 与 `/api/outbox/<filename>` 强制白名单文件名正则与 `resolve().relative_to()` 边界校验，拒绝路径穿越。
 - **HTTP 服务与单页界面**（`dashboard/server.py`、`dashboard/static/`）：`python3 -m dashboard [--config hibernaut.toml] [--host 127.0.0.1] [--port 8877]` 默认仅监听回环地址，提供 `/`（总览）与 `/details`（7 个独立明细页签：事件队列、交付 PR & Worktrees、Taskboard、Switchboard、执行账本、`ccpeer`、Outbox 报告）前端无刷新切换，以及两页共用的可展开/收起拓扑状态条；事件队列与 Switchboard 中处于 `processing` 状态的事件行支持行内展开，展示关联的 Session 及其当前状态与活跃 Run 进度。静态资源随 `[tool.setuptools.package-data]` 一并打包。
+- **深度探活 `GET /healthz`**（`dashboard/health.py`，给 Uptime Kuma / Prometheus 等外部监控）：同样只读（`mode=ro`），不回传 token，结果缓存 `remote_cache_ttl`（`?force=1` 强制刷新）。四项硬检查任一 `fail` 返回 **503** 与 `status: "unhealthy"`：`hb_db`（`hibernaut.db` 只读可开且有 `event_inbox`、`sessions`、`worker_leases`）；`switchboard`（Hub `/switchboard/healthz` 返回 200，`mode = "relay"` 时 hb daemon 到 relay 端口的连接经 `ps` + `lsof` 观察，连续断开超过 `--relay-grace`，默认 300 秒）；`worker_leases`（租约过期超过 `--lease-grace`，默认 300 秒，且该 Inbox 仍有 `pending` / `processing` 事件；崩溃留下、Inbox 已空的过期租约行只计 `stale_idle`）；`workspace_pull`（配置 `--workspace-pull-status` 或 `$HIBERNAUT_WORKSPACE_PULL_STATUS` 才查，读 `deploy/linux/bin/workspace-pull` 写的 `ok <sha>` / `fail <原因>` 与 mtime，超过 `--workspace-pull-max-age`，默认 1800 秒，算陈旧；未配置为 `skipped`）。业务问题（失败事件、待处理事件、挂起审批、24 小时内失败的 Run、失败的 Outbox）与 `warn` 检查只让响应变为 **200** 与 `status: "degraded"`，计数见 `degraded`、文字见 `warnings`，不触发 503。返回码约定与 Uptime Kuma 接入见 [`deploy/linux/README.md`](../deploy/linux/README.md)。
 
 ## 14. Memory Hub：分层预算的项目记忆（`src/memory_hub/`）
 
@@ -518,6 +520,8 @@ hb 也能在一台 Linux 主机上全天运行（方案 B，目标主机 `codex-
 
 ## 本机主机级 MCP
 
-本地 CLI 执行器按 `[runtime] host_mcp_profile` 注入服务入口。手动客户端登记相同的 stdio 入口。客户端通过私有 Unix socket 把工具调用交给 `HostBroker`，后者校验本地 grant、具体工具名和参数，并经 `PermissionPort.check()` 判定。SCYS 仅开放 `contentSearch`。Codex 凭据代理使用现有 app-server 的控制协议、自己的临时只读线程与原生 MCP 注册，OAuth 刷新留在原 daemon。Claude 打印模式可显式使用独立的原生审批工具，把单次搜索询问传到前台 broker 的控制终端。批准只回答原请求，搜索仍经过相同的授权门禁。试点默认关闭。登记、配置作用域、限流和撤销见[本机 SCYS MCP 试点](host-mcp.md)。
+连接器层（[ADR-0002](adr/0002-connector-layer.md)）：同仓独立包 `src/connectors/` 只依赖标准库，负责凭据隔离、协议适配、单系统原子工具与不可绕过的硬白名单（PEP），可脱离 HB 用 `python -m connectors` 直接运行；业务审批（PDP）留在控制面的 `PermissionPort`，跨系统组合工作流（如 `release_tag`）留在 `agent_runtime`。`.importlinter` 的 `connectors-zero-business-deps`、`business-packages-no-connectors` 与 `runtime-connectors-via-adapters` 守护边界：只有 `agent_runtime/adapters/` 接线层导入它。`connectors/grant.py` 提供 HMAC-SHA256 短时 Grant（绑定 `service_id`、`tool_name`、`args_sha256`、`exp`、`nonce`，默认 60 秒，内存 nonce 窗口防重放），契约在 `schemas/connectors/v1/`。首个样板是 HostBroker 与 SCYS；GitHub App 签发方、Dokploy、Drive 与 GitLab 合并代理暂不迁移。
+
+本地 CLI 执行器按 `[runtime] host_mcp_profile` 注入服务入口。手动客户端登记相同的 stdio 入口。客户端通过私有 Unix socket 把工具调用交给 `HostBroker`（`connectors/host.py`；HB 经 `adapters/host_mcp.py` 薄桥接，传入 `AutoModePermissionAdapter` 作 PDP），后者依次校验本地 grant、硬白名单里的服务、工具名和参数，可选的逐次签名 Grant，再经 `PermissionPort.check()` 判定，每个请求写一条只含哈希的回执（`schemas/connectors/v1/receipt.schema.json`）。SCYS 仅开放 `contentSearch`。Codex 凭据代理（`connectors/scys.py`）使用现有 app-server 的控制协议、自己的临时只读线程与原生 MCP 注册，OAuth 刷新留在原 daemon。Claude 打印模式可显式使用独立的原生审批工具，把单次搜索询问传到前台 broker 的控制终端。批准只回答原请求，搜索仍经过相同的授权门禁。试点默认关闭。登记、配置作用域、限流和撤销见[本机 SCYS MCP 试点](host-mcp.md)。
 
 GitLab 合并使用独立配置和会话级 Unix socket。可信启动器绑定 caller/session；进入代理前逐次执行运行时权限检查。独立凭据代理只向专用 v1 提交或查询路径注入中心身份。中心维护 MR head、幂等记录、会话结果访问与飞书本人审批，并持有 GitLab 凭据。中心在登记与执行前分别校验源 head 对应的成功流水线。启动器关闭即可释放 socket；中心记录跨进程重启保留。见 [GitLab 合并试点](gitlab-merge-mcp.md)。

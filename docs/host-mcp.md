@@ -2,6 +2,8 @@
 
 手动运行的 Claude Code、Codex 和 Hibernaut 启动的本地原生 CLI 都可调用 `hb_scys.contentSearch`。传入 `{"keyword":"复盘"}`，返回一条精简搜索结果。试点按本机 OS 用户授权，具备该用户文件访问权限的进程可以使用已登记的 grant。环境中有互不信任的用户时，各自使用独立的 OS 用户和 profile。
 
+实现位于独立连接器包 `src/connectors/`（[ADR-0002](adr/0002-connector-layer.md)）：通用 `HostBroker`、Unix socket 传输、SCYS 只读适配与确认终端都在那里，只依赖标准库。下文的 `python -m agent_runtime.app.main host-mcp` 是 HB 的薄桥接，命令、`[runtime] host_mcp_profile` 与已登记的入口保持不变；不装 HB 时见[不经 HB 使用](#不经-hb-使用)。
+
 ## 主机登记
 
 使用已安装 Hibernaut 的长期保留的 Python 环境。在**已有 SCYS 授权的 Codex 用户**下运行。该用户的现有 Codex daemon 须可用，原生注册 `scys-mcp` 指向 `https://mcp.scys.com`。先确认所用账号。试点没有 OAuth 登录步骤。
@@ -14,7 +16,7 @@ python -m agent_runtime.app.main host-mcp serve "$P"
 
 `register` 新建 0700 目录、服务清单和 0600 本地 grant。已有目录会被保留。默认取登记当时的 `CODEX_HOME`，未设置时取 `~/.codex`。其他已授权的 Codex profile 可显式指定 `--codex-home /absolute/path`。请在可信目录下登记。若客户端已有 `hb_scys`，登记时用 `--name hb_scys_pilot` 选择空闲名称。隔离测试可将预期源指定为 `--origin http://127.0.0.1:PORT`。
 
-`serve` 在前台持有本机 Unix socket。首次获准调用时，它连接该 Codex home 的标准控制 socket，在其 daemon 内创建一个专用、临时、只读的线程。HB 在这个线程上直接调用 MCP。上游请求和 OAuth 刷新都由现有 Codex 执行。服务端成功回执只在 stderr 记录工具名和返回内容的 SHA-256。HB 重新核对生效的注册、源站和工具策略，专用线程关闭其他已配置的 MCP 和插件。上游要求确认、拒绝访问或不可达时，本次调用失败。遇到限流，返回并保存上游的 `retryAfterSeconds` 截止时间。连接中断时，HB 放弃该次调用，下次请求重新建立连接。正常退出会取消对专用线程的订阅，重启后建立新线程。
+`serve` 在前台持有本机 Unix socket。首次获准调用时，它连接该 Codex home 的标准控制 socket，在其 daemon 内创建一个专用、临时、只读的线程。HB 在这个线程上直接调用 MCP。上游请求和 OAuth 刷新都由现有 Codex 执行。服务端对每个请求在 stderr 写一行 `connector-receipt <JSON>` 回执（格式见 `schemas/connectors/v1/receipt.schema.json`），只记服务、工具、参数与返回内容的 SHA-256、结果和拒绝原因，不记搜索词和返回内容。HB 重新核对生效的注册、源站和工具策略，专用线程关闭其他已配置的 MCP 和插件。上游要求确认、拒绝访问或不可达时，本次调用失败。遇到限流，返回并保存上游的 `retryAfterSeconds` 截止时间。连接中断时，HB 放弃该次调用，下次请求重新建立连接。正常退出会取消对专用线程的订阅，重启后建立新线程。
 
 ## 手动客户端
 
@@ -61,6 +63,21 @@ Claude 每个打印模式进程只使用一个审批处理器。请将这个处�
 
 Claude 只有在原生策略要求询问时才调用处理器。审批终端显示搜索词和本次确认码。输入确认码并回车仅批准这一次，直接回车拒绝；40 秒未答、关闭终端、撤权或其他工具的请求均拒绝。收到明确拒绝后结束该次请求。实际搜索仍须通过 HB 授权和 Codex 原生授权。关于原生交互见 [Claude 审批文档](https://code.claude.com/docs/en/agent-sdk/user-input)。
 
+## 不经 HB 使用
+
+只装 `connectors` 包时（标准库即可，不需要 `agent_runtime`），用 `python -m connectors` 完成同样的登记与服务，默认登记名为 `host_scys`：
+
+```sh
+P="$HOME/.scys-host"
+python -m connectors register "$P"
+python -m connectors serve "$P"            # 加 --claude-approvals 在前台终端逐次确认
+python -m connectors entry "$P"            # 打印 stdio 入口 JSON
+claude mcp add-json --scope local host_scys "$(python -m connectors entry "$P")"
+python -m connectors revoke "$P"
+```
+
+独立运行时连接器的策略只有代码里的硬白名单（`connectors.guard.Allowlist`）。嵌入方可给 `HostBroker` 传入 `grants=GrantVerifier(key)`，此后每次调用须带控制面签发的短时 Grant（`call_grant`，绑定服务、工具与参数哈希，默认 60 秒，同一 Grant 只能用一次）。
+
 ## 退出
 
 1. 执行 `python -m agent_runtime.app.main host-mcp revoke "$P"`。在途请求可能完成，后续请求被拒绝。停止前台 `serve` 进程。
@@ -69,6 +86,6 @@ Claude 只有在原生策略要求询问时才调用处理器。审批终端显�
 
 ## 验证
 
-`pytest tests/unit/host_mcp tests/integration/host_mcp`。原生往返测试使用本地无凭据 HTTP MCP、独立客户端目录、真实 Claude Code 和 Codex，以及同进程的 HB 本地执行器。两种二进制均可用时才运行此集成用例。本地验证使用 Claude Code 2.1.332、Codex 0.172.0。业务账号的真实查询须按试点授权单独验收。
+`pytest tests/unit/host_mcp tests/unit/connectors_grant tests/unit/connectors_host_sample tests/integration/host_mcp tests/integration/connectors_standalone`。`connectors_standalone` 以 `python -I -S`（不加载 site-packages）只挂 `connectors` 一个包，跑通登记、入口、MCP stdio 往返与撤销。原生往返测试使用本地无凭据 HTTP MCP、独立客户端目录、真实 Claude Code 和 Codex，以及同进程的 HB 本地执行器。两种二进制均可用时才运行此集成用例。本地验证使用 Claude Code 2.1.332、Codex 0.172.0。业务账号的真实查询须按试点授权单独验收。
 
 控制协议及单个凭据刷新事务的实现见 [Codex 0.172.0 app-server](https://github.com/openai/codex/tree/rust-v0.172.0/codex-rs/app-server) 和 [Codex OAuth 刷新锁](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/rmcp-client/src/oauth/refresh_lock.rs)。

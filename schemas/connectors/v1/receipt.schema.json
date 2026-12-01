@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/kun-g/hibernaut/schemas/connectors/v1/receipt.schema.json",
+  "title": "ConnectorReceipt",
+  "description": "Audit receipt a connector writes for every request it answers. It carries hashes only: neither the arguments nor the upstream content enter a receipt.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "receipt_id",
+    "occurred_at",
+    "connector",
+    "operation",
+    "service_id",
+    "tool_name",
+    "args_sha256",
+    "outcome",
+    "reason",
+    "result_sha256",
+    "grant_nonce",
+    "duration_ms"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "receipt_id": {
+      "type": "string",
+      "pattern": "^rcp_[0-9a-f]{16}$"
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "connector": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The connector that answered, e.g. host."
+    },
+    "operation": {
+      "type": "string",
+      "enum": [
+        "call",
+        "confirm"
+      ],
+      "description": "call runs the tool; confirm only asks an operator about one call."
+    },
+    "service_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The requested service; null when the request named none."
+    },
+    "tool_name": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "args_sha256": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Same digest as the grant's args_sha256; null when the arguments were not an object."
+    },
+    "outcome": {
+      "type": "string",
+      "enum": [
+        "ok",
+        "approved",
+        "denied",
+        "refused",
+        "rate_limited",
+        "upstream_error",
+        "unavailable"
+      ]
+    },
+    "reason": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Why a request was refused: profile_grant, whitelist, arguments, call_grant_<grant refusal>, policy, no_operator or busy; empty for an upstream with no payload."
+    },
+    "result_sha256": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "SHA-256 of the content returned to the caller, for ok."
+    },
+    "grant_nonce": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Nonce of the call grant the connector accepted, when it requires one."
+    },
+    "duration_ms": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}
