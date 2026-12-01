@@ -39,6 +39,9 @@ args = ["-p", "{prompt}", "--output-format", "json"]
 # 可选：当 session.executor_id == "claude" 且存在 executor_session_id 时，自动使用原生会话续接参数
 resume_args = ["-p", "{prompt}", "--resume", "{executor_session_id}", "--output-format", "json"]
 timeout_seconds = 300.0
+# 可选：提示词怎么交给 CLI。stdin（默认）：单独一项 "{prompt}" 从参数里去掉，提示词写进 stdin；没写 "{prompt}" 时同样走 stdin。
+# Linux 限制单个参数不超过 128 KiB，评审提示词带整份 diff 会超。CLI 读不了 stdin 时写 argv（内置 dsh 模板就是）。
+# prompt_via = "stdin"
 # 可选：透传本地模型网关（如 yetone/magpie）所需环境变量
 # [executors.claude.env]
 # ANTHROPIC_BASE_URL = "http://127.0.0.1:8787"

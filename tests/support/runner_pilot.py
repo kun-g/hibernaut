@@ -48,7 +48,7 @@ def _relay(tmp_path: Path) -> RunnerPilotRelay:
 ORIGINAL_CLI = textwrap.dedent(
     """
     import json, sys
-    events = json.loads(sys.argv[-1].split("## events\\n", 1)[1])
+    events = json.loads((sys.stdin.read() or sys.argv[-1]).split("## events\\n", 1)[1])
     print(json.dumps({"outcome": "emit", "messages": ["original path: " + events[-1]["payload"]["text"]]}))
     """
 )
