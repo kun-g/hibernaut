@@ -446,6 +446,9 @@ class DriveQueueGuard:
         if "folder_id" in args:
             folder_id, _ = self._source_folder_meta(args, excluded)
             folders = {folder_id}
+        elif self._source_folder_ids:
+            # A file named alone must sit directly in a listed folder, like one named with its folder.
+            folders = set(self._source_folder_ids)
         else:
             # Older clients send only file_id. Their scope stays within the configured sources root.
             folders = set(self._drive.find_subfolders(self._sources_root()).values())

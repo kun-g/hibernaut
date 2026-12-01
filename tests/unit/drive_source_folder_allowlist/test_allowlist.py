@@ -110,3 +110,20 @@ def test_the_list_and_allow_any_cannot_be_combined(tmp_path):
                    f'allow_any_source_folder = true\nsource_folder_ids = ["{DEV}"]\n')
     with pytest.raises(ValueError, match="allow_any_source_folder"):
         load_proxy_config(cfg)
+
+
+def test_a_bare_file_id_is_judged_by_the_list_too():
+    drive = _drive()
+    drive.folder("sources", "sources", parent="queue")
+    drive.folder("proj", "proj", parent="sources")
+    drive.file("code", "proj.zip", b"zip", "proj", "2026-12-01")
+    guard = DriveQueueGuard(drive, root_folder_id="queue", sources_folder_id="sources", source_folder_ids=(DEV,))
+
+    with pytest.raises(ProxyRefused) as under_root:
+        guard.download_source({"file_id": "code"})
+    with pytest.raises(ProxyRefused) as elsewhere:
+        guard.download_source({"file_id": "secret"})
+
+    assert (under_root.value.status, elsewhere.value.status) == (403, 403)
+    assert drive.downloads == []
+    assert guard.download_source({"file_id": "pkg"}).content == b"tar"
