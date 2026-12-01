@@ -974,6 +974,8 @@ def build_daemon(
         bearer_token=mcp_bearer_token,
         ledger=ledger,
         memory=MemoryControlPlane(memory_hub, ledger),
+        deliveries=SQLiteDeliveryStore(db),
+        usage=SQLiteWorkUsage(db),
     )
 
     return AlwaysOnDaemon(
@@ -1766,6 +1768,8 @@ def build_daemon_from_config(
             worktree_manager_for=_manager_for,
             ledger=daemon.ledger,
             memory=MemoryControlPlane(memory_hub, daemon.ledger),
+            deliveries=deliveries,
+            usage=usage,
         )
 
     grouped = frozenset(group.inbox_id for group in config.feishu_groups)

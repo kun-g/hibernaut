@@ -48,6 +48,8 @@ class ReclaimResult:
     # The directory was already removed outside Hibernaut; reclaimed means only its record and sessions went, and
     # reason then says so for the owning inbox.
     gone: bool = False
+    # The local ref an abandoned delivery's HEAD was kept in before its worktree went; empty otherwise.
+    kept_ref: str = ""
 
 
 def _default_runner(cmd: Sequence[str], cwd: Path | None) -> CommandResult:
@@ -313,11 +315,14 @@ class OrcaWorktreeManager:
         notify_outbox: OutboxPort | None = None,
         inbox_id: str | None = None,
         merged_head: str | None = None,
+        abandoned_head: str | None = None,
     ) -> ReclaimResult:
         # Safety 3: dual ownership check (DB record + 'hb-' basename prefix) + 3 safety gates.
         # work_key is the sessions' key; with inbox_id it maps to the inbox's workspace, without it it is the
         # workspaces-table key itself (as hibernaut_list_workspaces shows it).
         # merged_head: the head a delivery saw merged; given, the task's local branch goes with the worktree.
+        # abandoned_head: the HEAD a person abandoned the delivery at; given, gate 4 lets unpushed commits go only
+        # while HEAD is still exactly there, after keeping it in a local ref, and the local branch goes too.
         key = self.workspace_key(inbox_id, work_key)
         record = self._store.get(key)
         if record is None:
@@ -333,7 +338,7 @@ class OrcaWorktreeManager:
             return self._forget_removed(
                 record, key, sessions_key, owner, notify_outbox, inbox_id, merged_head,
             )
-        refusal = self._refusal(sessions_key, record.branch, record.repo_checkout, workdir, owner, key)
+        refusal = self._refusal(sessions_key, record.branch, record.repo_checkout, workdir, owner, key, abandoned_head)
         if refusal is not None:
             self._alert(notify_outbox, inbox_id, refusal)
             return ReclaimResult(reclaimed=False, reason=refusal, workdir=record.workdir)
@@ -353,7 +358,7 @@ class OrcaWorktreeManager:
                 workdir=record.workdir,
             )
         # The gates ran before the claim; a session, event or commit may have arrived since.
-        late = self._refusal(sessions_key, record.branch, record.repo_checkout, workdir, owner, key)
+        late = self._refusal(sessions_key, record.branch, record.repo_checkout, workdir, owner, key, abandoned_head)
         if late is not None:
             self._store.release_reclaim(key, claim=claim, status=record.status)
             msg = f"{late} (on recheck after claiming the worktree)"
@@ -387,12 +392,21 @@ class OrcaWorktreeManager:
             msg = f"Reclaim of '{workdir}' lost its claim; record left to its new owner"
             self._alert(notify_outbox, inbox_id, msg)
             return ReclaimResult(reclaimed=False, reason=msg, workdir=record.workdir)
-        branch = ""
+        branch, kept_ref, deleted = "", "", True
         if merged_head:
             deleted, branch = self._delete_local_branch(primary, record.branch, merged_head)
-            if not deleted:
-                self._alert(notify_outbox, inbox_id, f"Reclaimed '{workdir}'; {branch}")
-        return ReclaimResult(reclaimed=True, reason="reclaimed", workdir=record.workdir, branch=branch)
+        elif abandoned_head:
+            # Removing the worktree leaves the branch, which still holds the unpushed commits. The ref is written only
+            # now that this reclaim went through, and the branch goes only once the ref keeps them instead.
+            kept_ref, why = self._keep_abandoned(primary, record.branch, abandoned_head)
+            if kept_ref:
+                deleted, branch = self._delete_local_branch(primary, record.branch, abandoned_head, kept_ref=kept_ref)
+            else:
+                deleted, branch = False, f"local branch {record.branch} kept: {why}"
+        if not deleted:
+            self._alert(notify_outbox, inbox_id, f"Reclaimed '{workdir}'; {branch}")
+        return ReclaimResult(reclaimed=True, reason="reclaimed", workdir=record.workdir, branch=branch,
+                             kept_ref=kept_ref)
 
     def _forget_removed(
         self,
@@ -512,21 +526,40 @@ class OrcaWorktreeManager:
                     closed.append(session.session_id)
         return sorted(closed)
 
-    def _delete_local_branch(self, primary: Path, branch: str, merged_head: str) -> tuple[bool, str]:
+    def _delete_local_branch(self, primary: Path, branch: str, head: str, *, kept_ref: str = "") -> tuple[bool, str]:
         # Orca keeps a branch it cannot prove merged, and `git branch -d` refuses a squash-merged one; the delivery's
-        # merged head is that proof, so only a branch still at exactly that head is force-deleted.
+        # merged head is that proof, so only a branch still at exactly that head is force-deleted. With kept_ref the
+        # head is an abandoned one, already kept in that ref.
+        what = "abandoned head" if kept_ref else "merged head"
+        done = f"kept as {kept_ref}" if kept_ref else f"merged as {head[:12]}"
         tip_res = self._runner(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}"], primary)
         tip = tip_res.stdout.strip() if tip_res.returncode == 0 else ""
         if not tip:
-            return True, f"deleted local branch {branch}"
+            return True, f"deleted local branch {branch}" + (f" ({done})" if kept_ref else "")
         if self._runner(["git", "branch", "-d", branch], primary).returncode == 0:
-            return True, f"deleted local branch {branch}"
-        if tip != merged_head:
-            return False, f"local branch {branch} kept: it is at {tip[:12]}, not the merged head {merged_head[:12]}"
+            return True, f"deleted local branch {branch}" + (f" ({done})" if kept_ref else "")
+        if tip != head:
+            return False, f"local branch {branch} kept: it is at {tip[:12]}, not the {what} {head[:12]}"
         res = self._runner(["git", "branch", "-D", branch], primary)
         if res.returncode != 0:
             return False, f"local branch {branch} kept: {res.stderr.strip()}"
-        return True, f"deleted local branch {branch} (merged as {merged_head[:12]})"
+        return True, f"deleted local branch {branch} ({done})"
+
+    def _keep_abandoned(self, primary: Path, branch: str, head: str) -> tuple[str, str]:
+        # (ref, "") once head is in refs/hb-abandoned/<branch>, or in refs/hb-abandoned/<branch>-<full head> when that
+        # ref already keeps another commit (the full name: an abbreviation can be shared by two abandoned commits);
+        # an existing ref is never moved. ("", why) when neither keeps head nor could be written.
+        for ref in (f"refs/hb-abandoned/{branch}", f"refs/hb-abandoned/{branch}-{head}"):
+            current = self._runner(["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], primary)
+            kept = current.stdout.strip() if current.returncode == 0 else ""
+            if kept == head:
+                return ref, ""
+            if kept:
+                continue
+            # An empty old value: created only if absent, so a concurrent writer is never overwritten.
+            if self._runner(["git", "update-ref", ref, head, ""], primary).returncode == 0:
+                return ref, ""
+        return "", f"could not keep the abandoned HEAD {head[:12]} of '{branch}' in a refs/hb-abandoned/ ref"
 
     def _users_scope(self, record: WorkspaceRecord, work_key: str, inbox_id: str | None) -> tuple[str, str | None]:
         # The sessions' work_key and the owning inbox whose sessions count, for a record found by its storage key.
@@ -536,10 +569,46 @@ class OrcaWorktreeManager:
         owner = (record.inbox_id or inbox_id or self._primary_inbox_id) if self._isolate else None
         return sessions_key, owner
 
-    def in_use(self, record: WorkspaceRecord) -> str | None:
-        # Gates 0 and 1 only, read from the database: why the worktree cannot go yet, or None.
+    def workspace_record(self, key: str) -> WorkspaceRecord | None:
+        return self._store.get(key)
+
+    def in_use(self, record: WorkspaceRecord, *, usage: Callable[[str], list[str]] | None = None) -> str | None:
+        # Gates 0 and 1 only, read from the database: why the worktree cannot go yet, or None. usage replaces the
+        # configured gate 1 reader for this call.
         sessions_key, owner = self._users_scope(record, record.work_key, None)
-        return self._in_use(sessions_key, owner, record.work_key)
+        return self._in_use(sessions_key, owner, record.work_key, usage)
+
+    def abandon_refusal(self, record: WorkspaceRecord, activity: Callable[[str], list[str]]) -> tuple[str | None, str]:
+        # (why the delivery of this worktree may not be abandoned now, its HEAD). Read-only: gates 0-3 with activity
+        # as gate 1, so the unfinished delivery being given up does not hold it, and no PR merged at that HEAD.
+        busy = self.in_use(record, usage=activity)
+        if busy is not None:
+            return busy, ""
+        workdir, primary, branch = Path(record.workdir), Path(record.repo_checkout), record.branch
+        cwd = workdir if workdir.is_dir() else primary
+        open_prs = self._pr_list(branch, "open", "number", cwd)
+        if open_prs is None:
+            return f"could not check for open PRs on '{branch}'", ""
+        if open_prs:
+            numbers = ", ".join(f"#{pr.get('number')}" for pr in open_prs)
+            return f"branch '{branch}' has open PR(s) {numbers}; close them first", ""
+        if workdir.is_dir():
+            status = self._runner(["git", "status", "--porcelain", "--untracked-files=all"], workdir)
+            if status.returncode != 0 or status.stdout.strip():
+                return f"uncommitted changes present in '{workdir}'; commit or discard them first", ""
+            res = self._runner(["git", "rev-parse", "HEAD"], workdir)
+        else:
+            res = self._runner(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}"], primary)
+        head = res.stdout.strip() if res.returncode == 0 else ""
+        if workdir.is_dir() and not head:
+            return f"could not read the HEAD of '{workdir}'", ""
+        if head:
+            merged = self._pr_list(branch, "merged", "number,headRefOid", cwd)
+            if merged is None:
+                return f"could not check for merged PRs on '{branch}'", ""
+            if any(pr.get("headRefOid") == head for pr in merged):
+                return f"a PR of '{branch}' is merged at its HEAD {head[:12]}; nothing to abandon", ""
+        return None, head
 
     def settle(self, record: WorkspaceRecord) -> None:
         owner = record.inbox_id or self._primary_inbox_id
@@ -566,7 +635,9 @@ class OrcaWorktreeManager:
             return None
         return any(pr.get("headRefOid") == head.stdout.strip() for pr in merged)
 
-    def _in_use(self, work_key: str, owner: str | None, storage_key: str) -> str | None:
+    def _in_use(
+        self, work_key: str, owner: str | None, storage_key: str, usage: Callable[[str], list[str]] | None = None,
+    ) -> str | None:
         # Gate 0: no active or suspended session, child included, still references work_key.
         if self._session_store is not None:
             active_refs = self._session_store.count_active_by_work_key(work_key, owner)
@@ -575,19 +646,25 @@ class OrcaWorktreeManager:
                 occupying = cast(list[str], list_fn(work_key, owner)) if callable(list_fn) else []
                 suffix = f" ({', '.join(occupying)})" if occupying else f" ({active_refs} active)"
                 return f"Skipped reclaim for '{work_key}': active/suspended session(s) still referencing worktree{suffix}"
-        return self._usage_gate(work_key, storage_key)
+        return self._usage_gate(work_key, storage_key, usage)
 
-    def _usage_gate(self, work_key: str, storage_key: str) -> str | None:
+    def _usage_gate(
+        self, work_key: str, storage_key: str, usage: Callable[[str], list[str]] | None = None,
+    ) -> str | None:
         # Gate 1: no reviewer, queued event, open Run or unfinished delivery still needs the worktree.
-        if self._usage is not None:
-            blockers = self._usage(work_key)
+        reader = usage or self._usage
+        if reader is not None:
+            blockers = reader(work_key)
             if storage_key != work_key:
-                blockers = [*blockers, *self._usage(storage_key)]
+                blockers = [*blockers, *reader(storage_key)]
             if blockers:
                 return f"Skipped reclaim for '{work_key}': still in use: {'; '.join(blockers)}"
         return None
 
-    def _refusal(self, work_key: str, branch: str, repo_checkout: str, workdir: Path, owner: str | None, storage_key: str) -> str | None:
+    def _refusal(
+        self, work_key: str, branch: str, repo_checkout: str, workdir: Path, owner: str | None, storage_key: str,
+        abandoned_head: str | None = None,
+    ) -> str | None:
         in_use = self._in_use(work_key, owner, storage_key)
         if in_use is not None:
             return in_use
@@ -608,6 +685,14 @@ class OrcaWorktreeManager:
             status_res = self._runner(["git", "status", "--porcelain", "--untracked-files=all"], workdir)
             if status_res.returncode != 0 or status_res.stdout.strip():
                 return f"Skipped reclaim for '{workdir}': uncommitted changes present"
+
+            if abandoned_head:
+                # An abandoned delivery lets only the HEAD it was abandoned at go; a later commit is new work.
+                head = self._runner(["git", "rev-parse", "HEAD"], workdir).stdout.strip()
+                if head != abandoned_head:
+                    return (f"Skipped reclaim for '{workdir}': HEAD {head[:12] or 'unknown'} is not the HEAD "
+                            f"{abandoned_head[:12]} its delivery was abandoned at")
+                return None
 
             # Gate 4: every commit of this worktree is on a remote, or its PR was squash-merged at exactly this head.
             unpushed = self._runner(["git", "log", "HEAD", "--not", "--remotes", "--oneline"], workdir)

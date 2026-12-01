@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from collections.abc import Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
@@ -24,12 +25,14 @@ from runner.protocol import (
     InterruptRequest,
     RunRequest,
     RunResult,
+    PINNED_RUNNER_KEY,
     RunnerPort,
+    SESSION_RUNNER_KEY,
     ToolAuthorizer,
     ToolCall,
     ToolDecision,
 )
-from runner.registry import NoEligibleRunnerError, NodeAffinityOfflineError
+from runner.registry import AffinityBusyError, NoEligibleRunnerError, NodeAffinityOfflineError
 from runner.transport.relay_hub import RunnerConnectionLostError
 
 _CHECKPOINT_KIND = "runner_tool_defer"
@@ -136,8 +139,19 @@ class RunnerExecutorBridge:
         authorize_tools: bool = False,
         node_wait_seconds: float = 0.0,
         readonly: bool = False,
+        fallback: RunnerPort | None = None,
+        fallback_runner_id: str | None = None,
+        session_owners: bool = False,
     ) -> None:
         self._runner = runner
+        # Takes a Run no node took within node_wait_seconds (none online, or no free slot). Only for read-only Runs:
+        # a writable one would leave its work where the next Run of the same work_key cannot find it.
+        self._fallback = fallback
+        self._fallback_runner_id = fallback_runner_id
+        # Several nodes (and this host) run the same executor: a CLI session lives on the machine that made it, so the
+        # stored id carries that runner_id ("<id>@<runner>") and no other machine is asked to resume it. An id without
+        # one predates this and resumes nowhere.
+        self._session_owners = session_owners
         # Every Run is read-only, whatever its events ask for.
         self._readonly = readonly
         # None means unknown. An executor that may call tools runs only with authorize_tools, which puts each call to
@@ -208,13 +222,14 @@ class RunnerExecutorBridge:
             work_key=work_key,
             name_hint=name_hint,
             executor_id=self._executor_id,
-            executor_session_id=session.executor_session_id,
+            executor_session_id=self._session_id(session.executor_session_id)[1],
             readonly=readonly,
             interactive=interactive,
             prompt=prompt,
             authorize_tools=gated,
             timeout_seconds=self._timeout_seconds,
             metadata={
+                **({SESSION_RUNNER_KEY: owner} if (owner := self._session_id(session.executor_session_id)[0]) else {}),
                 "session_id": session.session_id,
                 "correlation_key": session.correlation_key,
                 "event_ids": [ev.event_id for ev in events],
@@ -266,10 +281,27 @@ class RunnerExecutorBridge:
                 prompt=_approval_prompt(request_id, deferred),
                 session_checkpoint=deferred.dump(),
                 session_id=session.session_id,
-                executor_session_id=result.executor_session_id or session.executor_session_id,
+                executor_session_id=self._owned(result) or session.executor_session_id,
                 telemetry=run_telemetry(result),
             )
-        return self._translate(result, session, events)
+        outcome = self._translate(result, session, events)
+        if self._session_owners and outcome.executor_session_id is not None:
+            outcome = replace(outcome, executor_session_id=self._owned(result))
+        return outcome
+
+    def _session_id(self, stored: str | None) -> tuple[str | None, str | None]:
+        if not self._session_owners or stored is None:
+            return None, stored
+        bare, sep, owner = stored.rpartition("@")
+        if not sep or not bare or not owner:
+            return None, None
+        return owner, bare
+
+    def _owned(self, result: RunResult) -> str | None:
+        sid = result.executor_session_id
+        if not self._session_owners or sid is None:
+            return sid
+        return f"{sid}@{result.runner_id}"
 
     def _prepare_request(self, req: RunRequest, events: Sequence[Event], session: SessionRef) -> RunRequest:
         return req
@@ -280,6 +312,8 @@ class RunnerExecutorBridge:
     async def _submit(self, req: RunRequest, authorizer: ToolAuthorizer | None, stop: asyncio.Event) -> RunResult:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._node_wait_seconds
+        # Once the workspace has been busy on a node, it is that node's until the wait is over: this host would race it.
+        pinned = False
         while True:
             try:
                 if authorizer is None:
@@ -288,22 +322,61 @@ class RunnerExecutorBridge:
                     result = await self._runner.run(req, authorizer=authorizer)
                 remaining = deadline - loop.time()
                 # slots_full, workspace_busy: nothing ran, and the same request may run once the cause is gone.
-                if result.status != "refused" or result.error_kind != "rate_limit" or remaining <= 0:
+                if result.status != "refused" or result.error_kind != "rate_limit":
                     return result
-            except (NoEligibleRunnerError, NodeAffinityOfflineError):
+                if not pinned and (result.error_summary or "").startswith("workspace_busy") and result.runner_id:
+                    # Only that node may take it from now on: another node or this host would race the busy workspace.
+                    pinned = True
+                    req = replace(req, metadata={**req.metadata, PINNED_RUNNER_KEY: result.runner_id})
+                if remaining <= 0:
+                    if self._fallback is None or pinned:
+                        return result
+                    return await self._run_fallback(req, authorizer, result.error_summary or "no free slot", stop)
+            except (NoEligibleRunnerError, NodeAffinityOfflineError) as exc:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
-                    raise
+                    # A workspace bound to a node holds commits only that node has: it waits for that node alone.
+                    if self._fallback is None or pinned or isinstance(exc, (AffinityBusyError, NodeAffinityOfflineError)):
+                        raise
+                    return await self._run_fallback(req, authorizer, str(exc), stop)
             if await _set_within(stop, min(_NODE_POLL_SECONDS, remaining)):
                 raise RunCancelled("interrupted while waiting for a runner node")
 
+    async def _run_fallback(
+        self, req: RunRequest, authorizer: ToolAuthorizer | None, why: str, stop: asyncio.Event,
+    ) -> RunResult:
+        assert self._fallback is not None
+        if not req.readonly:
+            raise RuntimeError(f"run {req.run_id} is writable; only read-only runs fall back to this host")
+        owner = req.metadata.get(SESSION_RUNNER_KEY)
+        if req.executor_session_id is not None and owner is not None and owner != self._fallback_runner_id:
+            req = replace(req, executor_session_id=None)
+        print(f"[hibernaut] [runner] run {req.run_id} ({req.executor_id}) runs on this host: {why}",
+              file=sys.stderr, flush=True)
+        while True:
+            if authorizer is None:
+                result = await self._fallback.run(req)
+            else:
+                result = await self._fallback.run(req, authorizer=authorizer)
+            # This host's slots are taken by other fallen-back Runs: wait for one, as long as no new event arrives.
+            if result.status != "refused" or result.error_kind != "rate_limit":
+                return result
+            if await _set_within(stop, _NODE_POLL_SECONDS):
+                raise RunCancelled("interrupted while waiting for a slot on this host")
+
     async def _try_interrupt(self, run_id: str, reason: InterruptReason) -> bool:
-        try:
-            res = await self._runner.interrupt(InterruptRequest(run_id=run_id, reason=reason))
-        except Exception:
-            return False
+        # The Run is on one of them, and only that one knows its run_id.
+        for port in (self._runner, self._fallback):
+            if port is None:
+                continue
+            try:
+                res = await port.interrupt(InterruptRequest(run_id=run_id, reason=reason))
+            except Exception:
+                continue
+            if res.accepted or res.state == "already_finished":
+                return True
         # not_found: the runner has not registered the run yet, so ask again on the next poll.
-        return res.accepted or res.state == "already_finished"
+        return False
 
     async def _stop_run(self, run_task: asyncio.Task[RunResult], run_id: str) -> None:
         accepted = False

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import ssl
 import urllib.parse
 from typing import Any, cast
 from collections.abc import Mapping
@@ -39,7 +40,10 @@ class RunnerRelayAgent:
         reconnect_delays: tuple[float, ...] = (0.2, 0.5, 1.0, 2.0, 5.0),
         handshake_timeout_seconds: float = 10.0,
         min_silence_seconds: float = 60.0,
+        ssl_context: ssl.SSLContext | None = None,
     ) -> None:
+        # wss only. None trusts the system's CAs; a node pins its hub's private CA instead.
+        self._ssl_context = ssl_context
         # A forwarded connection may stay open while nothing answers behind it: without these the node would wait on it
         # for good. The silence allowed is three of the hub's heartbeats, and never less than min_silence_seconds.
         self._handshake_timeout = handshake_timeout_seconds
@@ -121,8 +125,8 @@ class RunnerRelayAgent:
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or (443 if parsed.scheme == "wss" else 80)
         path = parsed.path or "/ws/runner"
-        use_ssl = parsed.scheme == "wss"
-        reader, writer = await asyncio.open_connection(host=host, port=port, ssl=use_ssl)
+        tls: ssl.SSLContext | bool = (self._ssl_context or True) if parsed.scheme == "wss" else False
+        reader, writer = await asyncio.open_connection(host=host, port=port, ssl=tls)
         self._writer = writer
         send_lock = asyncio.Lock()
 

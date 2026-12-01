@@ -17,7 +17,8 @@ NewEventPolicy: TypeAlias = Literal["defer", "fold", "interrupt"]
 # How an Emit ended, as the executor states it; channels never infer it from the message text.
 EmitStatus: TypeAlias = Literal["done", "failed", "stopped", "refused"]
 EMIT_STATUSES: tuple[EmitStatus, ...] = ("done", "failed", "stopped", "refused")
-DeliveryState: TypeAlias = Literal["local", "pr_open", "merged"]
+# abandoned: a person gave the delivery up (duplicate, fixed elsewhere); nothing is pushed, and the worktree may go.
+DeliveryState: TypeAlias = Literal["local", "pr_open", "merged", "abandoned"]
 MergeHold: TypeAlias = Literal["", "review", "ci", "other"]
 # Outbox metadata key the worker fills with {title, source, executor_id, trace_id, status, delivery}; status is an EmitStatus
 # or "awaiting_approval", delivery the Emit's DeliveryOutcome as a dict when it has one. Nested so channels that pass
@@ -414,6 +415,8 @@ def delivery_chat_reply(delivery: Mapping[str, object]) -> str:
                 str(delivery.get("hold")), "PR 已创建，等待合并。")
         case "local":
             result = "改动已提交到本地，还没有创建 PR。"
+        case "abandoned":
+            result = "交付已放弃，改动没有推送。"
         case _:
             return ""
     url = delivery.get("pr_url")

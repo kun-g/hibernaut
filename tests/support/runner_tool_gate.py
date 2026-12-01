@@ -58,7 +58,7 @@ class Caps:
 
 class Node:
     def __init__(self, tmp_path: Path, *, runner_id: str = "runner-gate", env: dict[str, str] | None = None,
-                 real_worktree: bool = False, arm_timeout: float = 60.0, **driver: Any) -> None:
+                 real_worktree: bool = False, arm_timeout: float = 60.0, slots: int = 4, **driver: Any) -> None:
         repo = tmp_path / "repo"
         worktrees = None
         if real_worktree:
@@ -84,7 +84,7 @@ class Node:
             "tool_hook": "claude",
             **driver,
         }
-        self.config: RunnerConfig = _config(tmp_path, repo, runner_id=runner_id)
+        self.config: RunnerConfig = _config(tmp_path, repo, runner_id=runner_id, max_concurrent=slots)
         self.daemon = RunnerDaemon(self.config, drivers={"claude": TemplateCLIDriver(**fields)},
                                    worktree_manager=worktrees, hook_arm_timeout_seconds=arm_timeout)
         self.client = InProcessRunnerClient(self.daemon, caller_id="hibernaut", bound_namespace="hb")
