@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Refreshes the Runner nodes' query clones at load and every 15 minutes, on a Mac that reaches GitHub and the other
+  nodes over SSH. Replace /Users/YOU and the peer, then see REMOTE.md. The SSH key must work without a prompt; put no
+  credential here.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.hibernaut.runner-clone-refresh</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/Users/YOU/runner-agent/bin/refresh_clones.py</string>
+    <string>--clone</string>
+    <string>/Users/YOU/runner-agent/hibernaut</string>
+    <string>--peer</string>
+    <string>mm5:runner-agent/hibernaut:runner-agent/source.bundle</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartInterval</key>
+  <integer>900</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>/Users/YOU/runner-agent/logs/refresh.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/YOU/runner-agent/logs/refresh.log</string>
+</dict>
+</plist>

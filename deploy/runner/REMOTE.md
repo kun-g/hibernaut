@@ -26,7 +26,7 @@ Hibernaut 指名一个专用执行器（下文 `remote-claude`）时，这一单
    ```bash
    mkdir -p ~/runner-agent && cd ~/runner-agent
    git clone <仓库地址> src-checkout      # Runner 代码；Python ≥ 3.11，只用标准库
-   git clone <仓库地址> hibernaut         # 供查询；看到的是它的 origin/main，需要新提交时由人 git fetch
+   git clone <仓库地址> hibernaut         # 供查询；看到的是它的 origin/main，由下面「查询克隆自动刷新」或人 git fetch 更新
    ```
 
    私有仓库需要凭据时由人临时克隆，不把凭据留在这个账号里（`git remote -v` 里也不能有）。
@@ -162,6 +162,35 @@ Hibernaut 指名一个专用执行器（下文 `remote-claude`）时，这一单
    多一个节点就多一段 `[runner.nodes.<runner_id>]`，`[executors.remote-claude] max_concurrency` 改成节点数。节点之间不分先后，哪个有空槽派给哪个。
 
 4. **节点配置**：`agent-runner.toml` 的 `[relay]` 改为 `url = "wss://hub.example:8790/ws/runner"` 与 `ca_file = "~/.config/hibernaut/runner-hub-ca.pem"`，`--check` 后 `launchctl kickstart -k gui/$(id -u)/com.hibernaut.runner-agent`。重启 Hibernaut 后日志应有 `relay hub listening on wss://100.64.0.1:8790/ws/runner`，节点日志 `relay connected`。别的地址连 8790 时 Hibernaut 日志有 `not an allowed peer`。
+
+### 查询克隆自动刷新（可选）
+
+节点按查询克隆的 `origin/main` 建只读 worktree，每单前重置一次，所以更新这个 ref 就够，不用重启节点服务。`refresh_clones.py` 在一台能访问 GitHub、并能 SSH 到其他节点的 Mac 上定时跑（生产是 MBP）：
+
+- 本机克隆：匿名从 GitHub 拉 `main` 到 `origin/main`（仓库公开，不需要凭据）。
+- 其他节点（`--peer 主机:克隆路径:bundle 路径`，相对节点家目录）：`origin/main` 不同时在本机打 bundle，`scp` 过去先写 `.tmp` 再改名，节点从 bundle `fetch`。节点上不放任何凭据；本机用已有的 SSH 钥匙，须不需要口令（`BatchMode=yes`）。
+- 每次每个克隆记一行日志；有克隆没更新到时退出码 1。
+
+安装（在跑它的 Mac 上）：
+
+```bash
+mkdir -p ~/runner-agent/bin ~/runner-agent/logs
+cp src-checkout/deploy/runner/refresh_clones.py ~/runner-agent/bin/
+cp src-checkout/deploy/runner/com.hibernaut.runner-clone-refresh.plist.example \
+   ~/Library/LaunchAgents/com.hibernaut.runner-clone-refresh.plist   # 改 /Users/YOU 和 --peer
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.hibernaut.runner-clone-refresh.plist
+```
+
+加载时跑一次，之后每 15 分钟一次。手动触发：`launchctl kickstart gui/$(id -u)/com.hibernaut.runner-clone-refresh`，结果看 `~/runner-agent/logs/refresh.log`。核对：各克隆的 `git rev-parse origin/main` 与 `git ls-remote https://github.com/kun-g/hibernaut.git refs/heads/main` 相同。这台 Mac 睡眠时其他节点也不更新。
+
+卸载：
+
+```bash
+launchctl bootout gui/$(id -u)/com.hibernaut.runner-clone-refresh
+rm ~/Library/LaunchAgents/com.hibernaut.runner-clone-refresh.plist ~/runner-agent/bin/refresh_clones.py
+```
+
+克隆停在最后一次刷新的提交；节点上的 `source.bundle` 可留可删。
 
 ### 本机回落（可选）
 
