@@ -1,0 +1,367 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import socket
+import sqlite3
+import threading
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_runtime.adapters.storage_sqlite.db import SCHEMA_SQL
+from dashboard import DashboardServer, resolve_config
+from dashboard.health import HealthProbes
+from ledger.store_sqlite import _DDL as LEDGER_DDL  # pyright: ignore[reportPrivateUsage]
+
+SECRETS = ("sk-live-healthz-secret-0001", "tb-mcp-healthz-secret-0002", "relay-token-healthz-0003")
+NOW = 1_800_000_000.0
+
+
+class _HubHandler(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: Any) -> None:
+        return None
+
+    def do_GET(self) -> None:
+        ok = self.path == "/switchboard/healthz"
+        raw = json.dumps({"status": "ok"} if ok else {"error": "not found"}).encode()
+        self.send_response(200 if ok else 404)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+@pytest.fixture
+def hub() -> Iterator[str]:
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _HubHandler)
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    yield f"127.0.0.1:{srv.server_address[1]}"
+    srv.shutdown()
+    srv.server_close()
+    thread.join(5)
+
+
+def _closed_port() -> str:
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return f"127.0.0.1:{port}"
+
+
+@dataclass
+class Env:
+    root: Path
+    hub: str
+    relay: list[tuple[bool | None, str]] = field(default_factory=lambda: [(True, "established")])
+    wall: list[float] = field(default_factory=lambda: [NOW])
+    mono: list[float] = field(default_factory=lambda: [1000.0])
+    workspace_pull_status: Path | None = None
+
+    @property
+    def db(self) -> Path:
+        return self.root / "state" / "hibernaut.db"
+
+    @property
+    def ledger(self) -> Path:
+        return self.root / "state" / "ledger.db"
+
+    def write_config(self) -> Path:
+        cfg = self.root / "hibernaut.toml"
+        cfg.write_text(
+            f"""
+[runtime]
+db_path = "./state/hibernaut.db"
+
+[switchboard]
+enabled = true
+mode = "relay"
+relay_url = "ws://{self.hub}/switchboard/ws/relay?token={SECRETS[2]}"
+mcp_url = "http://{self.hub}/switchboard/mcp"
+consumer_id = "hibernaut"
+
+[credential_proxy]
+token = "{SECRETS[0]}"
+""",
+            encoding="utf-8",
+        )
+        deploy = self.root / "deploy"
+        deploy.mkdir(exist_ok=True)
+        (deploy / "taskboard.env").write_text(f"TASKBOARD_MCP_TOKEN={SECRETS[1]}\n", encoding="utf-8")
+        return cfg
+
+    def sql(self, statement: str, params: tuple[Any, ...] = ()) -> None:
+        conn = sqlite3.connect(self.db)
+        try:
+            conn.execute(statement, params)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def server(self) -> DashboardServer:
+        cfg = resolve_config(
+            config_path=self.write_config(),
+            hub_deploy_dir=self.root / "deploy",
+            workspace_pull_status=self.workspace_pull_status,
+        )
+        probes = HealthProbes(
+            relay_connection=lambda _url: self.relay[0],
+            clock=lambda: self.wall[0],
+            monotonic=lambda: self.mono[0],
+        )
+        return DashboardServer(cfg, port=0, health_probes=probes)
+
+
+@pytest.fixture
+def env(tmp_path: Path, hub: str, monkeypatch: pytest.MonkeyPatch) -> Env:
+    monkeypatch.delenv("TASKBOARD_MCP_TOKEN", raising=False)
+    monkeypatch.delenv("HIBERNAUT_WORKSPACE_PULL_STATUS", raising=False)
+    e = Env(root=tmp_path, hub=hub)
+    e.db.parent.mkdir(parents=True)
+    conn = sqlite3.connect(e.db)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=OFF;")
+    conn.executescript(SCHEMA_SQL)
+    conn.close()
+    lconn = sqlite3.connect(e.ledger)
+    lconn.execute("PRAGMA synchronous=OFF;")
+    for ddl in LEDGER_DDL:
+        lconn.execute(ddl)
+    lconn.commit()
+    lconn.close()
+    return e
+
+
+def _get(server: DashboardServer, path: str = "/healthz") -> tuple[int, dict[str, Any], str]:
+    try:
+        with urllib.request.urlopen(server.base_url + path, timeout=10) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, json.loads(raw), raw
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8")
+        return exc.code, json.loads(raw), raw
+
+
+def _probe(env: Env, path: str = "/healthz") -> tuple[int, dict[str, Any], str]:
+    server = env.server()
+    server.start()
+    try:
+        return _get(server, path)
+    finally:
+        server.stop()
+
+
+def _event(env: Env, n: int, inbox_id: str, status: str) -> None:
+    env.sql(
+        "INSERT INTO event_inbox (event_id, inbox_id, source, external_id, occurred_at, payload_json, status) "
+        "VALUES (?, ?, 'test', ?, '2026-12-01T00:00:00+00:00', '{}', ?)",
+        (f"ev-{n}", inbox_id, f"x-{n}", status),
+    )
+
+
+def test_healthy_system_is_200_ok(env: Env) -> None:
+    code, body, _ = _probe(env)
+    assert code == 200
+    assert body["status"] == "ok"
+    assert set(body) >= {"status", "checked_at", "checks", "degraded", "warnings"}
+    checks = body["checks"]
+    assert checks["hb_db"]["status"] == "ok"
+    assert checks["switchboard"]["status"] == "ok"
+    assert checks["worker_leases"]["status"] == "ok"
+    assert checks["workspace_pull"]["status"] == "skipped"
+    assert body["warnings"] == []
+    assert all(v == 0 for v in body["degraded"].values())
+
+
+def test_business_failures_and_waiting_approvals_are_200_degraded(env: Env) -> None:
+    _event(env, 1, "proj:a", "failed")
+    _event(env, 2, "proj:a", "pending")
+    env.sql(
+        "INSERT INTO sessions (session_id, inbox_id, updated_at, status, pending_request_id) "
+        "VALUES ('s1', 'proj:a', '2026-12-01T00:00:00+00:00', 'suspended', 'req-1')"
+    )
+    started = (datetime.fromtimestamp(NOW, UTC) - timedelta(hours=1)).isoformat()
+    lconn = sqlite3.connect(env.ledger)
+    lconn.execute(
+        "INSERT INTO runs (run_id, schema_version, inbox_id, session_id, executor_id, runner_id, started_at, "
+        "ended_at, duration_ms, outcome_kind, error_kind, error_summary) "
+        "VALUES ('r1', '1', 'proj:a', 's1', 'sde', 'local', ?, ?, 10, 'emit', 'executor_crash', 'boom')",
+        (started, started),
+    )
+    lconn.commit()
+    lconn.close()
+
+    code, body, _ = _probe(env)
+    assert code == 200
+    assert body["status"] == "degraded"
+    assert body["degraded"]["failed_events"] == 1
+    assert body["degraded"]["pending_events"] == 1
+    assert body["degraded"]["pending_approvals"] == 1
+    assert body["degraded"]["failed_runs_24h"] == 1
+    assert body["warnings"]
+    assert all(c["status"] != "fail" for c in body["checks"].values())
+
+
+def test_unreadable_database_is_503(env: Env) -> None:
+    env.db.unlink()
+    env.db.write_bytes(b"this is not a sqlite database at all" * 200)
+    code, body, _ = _probe(env)
+    assert code == 503
+    assert body["status"] == "unhealthy"
+    assert body["checks"]["hb_db"]["status"] == "fail"
+
+
+def test_missing_database_is_503(env: Env) -> None:
+    env.db.unlink()
+    code, body, _ = _probe(env)
+    assert code == 503
+    assert body["checks"]["hb_db"]["status"] == "fail"
+
+
+def test_unreachable_switchboard_is_503(env: Env) -> None:
+    env.hub = _closed_port()
+    code, body, _ = _probe(env)
+    assert code == 503
+    assert body["status"] == "unhealthy"
+    assert body["checks"]["switchboard"]["status"] == "fail"
+    assert body["checks"]["hb_db"]["status"] == "ok"
+
+
+def test_relay_disconnect_warns_then_fails_after_grace(env: Env) -> None:
+    env.relay[0] = (False, "no established connection")
+    server = env.server()
+    server.start()
+    try:
+        code, body, _ = _get(server)
+        assert code == 200
+        assert body["status"] == "degraded"
+        assert body["checks"]["switchboard"]["status"] == "warn"
+
+        env.mono[0] += 301
+        code, body, _ = _get(server, "/healthz?force=1")
+        assert code == 503
+        assert body["checks"]["switchboard"]["status"] == "fail"
+
+        env.relay[0] = (True, "established")
+        code, body, _ = _get(server, "/healthz?force=1")
+        assert code == 200
+        assert body["checks"]["switchboard"]["status"] == "ok"
+    finally:
+        server.stop()
+
+
+def test_zombie_lease_with_waiting_work_is_503(env: Env) -> None:
+    env.sql("INSERT INTO worker_leases VALUES ('proj:stuck', 'w-1', ?)", (NOW - 1000,))
+    _event(env, 1, "proj:stuck", "processing")
+    code, body, _ = _probe(env)
+    assert code == 503
+    assert body["status"] == "unhealthy"
+    leases = body["checks"]["worker_leases"]
+    assert leases["status"] == "fail"
+    assert [z["inbox_id"] for z in leases["stuck"]] == ["proj:stuck"]
+
+
+def test_recently_expired_or_idle_leases_are_not_503(env: Env) -> None:
+    env.sql("INSERT INTO worker_leases VALUES ('proj:recent', 'w-1', ?)", (NOW - 100,))
+    _event(env, 1, "proj:recent", "processing")
+    env.sql("INSERT INTO worker_leases VALUES ('proj:idle', 'w-2', ?)", (NOW - 5000,))
+    env.sql("INSERT INTO worker_leases VALUES ('proj:live', 'w-3', ?)", (NOW + 60,))
+    code, body, _ = _probe(env)
+    assert code == 200
+    leases = body["checks"]["worker_leases"]
+    assert leases["status"] == "ok"
+    assert leases["stuck"] == []
+    assert leases["stale_idle"] == 1
+
+
+def test_workspace_pull_status_file(env: Env) -> None:
+    status = env.root / "workspace-pull.status"
+    env.workspace_pull_status = status
+
+    status.write_text("ok abc1234\n", encoding="utf-8")
+    env.wall[0] = status.stat().st_mtime + 10
+    code, body, _ = _probe(env)
+    assert code == 200
+    assert body["checks"]["workspace_pull"]["status"] == "ok"
+
+    status.write_text("fail tracked files changed locally; not updated\n", encoding="utf-8")
+    env.wall[0] = status.stat().st_mtime + 10
+    code, body, _ = _probe(env)
+    assert code == 503
+    assert body["checks"]["workspace_pull"]["status"] == "fail"
+    assert "tracked files changed locally" in body["checks"]["workspace_pull"]["detail"]
+
+    status.write_text("ok abc1234\n", encoding="utf-8")
+    env.wall[0] = status.stat().st_mtime + 3600
+    code, body, _ = _probe(env)
+    assert code == 503
+    assert body["checks"]["workspace_pull"]["status"] == "fail"
+
+
+def test_results_are_cached_until_ttl_or_force(env: Env) -> None:
+    server = env.server()
+    server.start()
+    try:
+        _, first, _ = _get(server)
+        env.hub = _closed_port()
+        _event(env, 1, "proj:a", "failed")
+        _, cached, _ = _get(server)
+        assert cached["checked_at"] == first["checked_at"]
+        assert cached["degraded"]["failed_events"] == 0
+        code, fresh, _ = _get(server, "/healthz?force=1")
+        assert code == 200
+        assert fresh["degraded"]["failed_events"] == 1
+    finally:
+        server.stop()
+
+
+def _file_digest(path: Path) -> str | None:
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+
+
+def test_no_secrets_and_no_sqlite_writes(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    _event(env, 1, "proj:a", "failed")
+    env.sql("INSERT INTO worker_leases VALUES ('proj:stuck', 'w-1', ?)", (NOW - 1000,))
+    _event(env, 2, "proj:stuck", "pending")
+    watched = [env.db, env.ledger]
+    wals = [Path(f"{env.db}-wal"), Path(f"{env.ledger}-wal")]
+    before = [_file_digest(p) for p in watched]
+
+    read_actions = {sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_PRAGMA}
+    uris: list[str] = []
+    writes: list[int] = []
+    real_connect: Callable[..., sqlite3.Connection] = sqlite3.connect
+
+    def _authorize(action: int, *_args: object) -> int:
+        if action not in read_actions:
+            writes.append(action)
+        return sqlite3.SQLITE_OK
+
+    def _connect(database: Any, *args: Any, **kwargs: Any) -> sqlite3.Connection:
+        uris.append(str(database))
+        conn = real_connect(database, *args, **kwargs)
+        conn.set_authorizer(_authorize)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", _connect)
+    code, body, raw = _probe(env)
+    monkeypatch.undo()
+
+    assert code == 503
+    assert body["checks"]["worker_leases"]["status"] == "fail"
+    assert uris and all(u.startswith("file:") and u.endswith("?mode=ro") for u in uris)
+    assert writes == []
+    assert [_file_digest(p) for p in watched] == before
+    # A reader of a WAL database with no open writer may create an empty -wal; no frames means nothing was written.
+    assert all(not w.exists() or w.stat().st_size == 0 for w in wals)
+    for secret in SECRETS:
+        assert secret not in raw

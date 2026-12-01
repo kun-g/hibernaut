@@ -40,7 +40,7 @@ GitHub App 的令牌签发方是系统服务，用 [`install-github-app-broker.s
 | `git-credential-hibernaut` | git 的凭据助手：访问 `https://github.com/<owner>/<repo>` 时，向签发方要 App 的安装令牌 |
 | `claude` | 读 `claude-proxy.env` 再启动 `~/.local/bin/claude`，让 Claude 只从 Lisa 出去；文件不在就拒绝启动，不会改走本机 IP |
 | `run-hibernaut` | systemd 的启动脚本：Switchboard 令牌来自 `hb.env`（0400，`EnvironmentFile=`，切换时才写），本机令牌读 `mcp-token`、`collaboration-hub.token`；不碰钥匙串 |
-| `workspace-pull` | 干净且在 main 上时 `git merge --ff-only`；做不到就退出码 1 并说明原因 |
+| `workspace-pull` | 干净且在 main 上时 `git merge --ff-only`；做不到就退出码 1 并说明原因。设了 `HIBERNAUT_WORKSPACE_PULL_STATUS` 时每次把结果写成一行（`ok <sha>` 或 `fail <原因>`），单元默认写到 `~/.local/state/hibernaut/workspace-pull.status`，供看板的 `/healthz` 读 |
 
 ## GitHub 身份：只有 App
 
@@ -186,6 +186,34 @@ python3 deploy/linux/make_config.py ~/workspace/runtime/repos/hibernaut/hibernau
 空闲派活（`runtime/tools/idle_work`）在 Linux 上不判断人在不在电脑前，只看额度和负载（Kun 2026-12-01）。
 
 `hibernaut-workspace-pull.timer` 快进 `~/workspace`。快进不了时（不在 main、有本地改动、和 origin/main 分叉、fetch 失败），服务以退出码 1 失败，原因写在 journal 里，在 `systemctl --user --failed` 里能看到；不会悄悄停在旧版本。
+
+## 外部监控：看板的 `/healthz`
+
+活性告警交给外部监控（Uptime Kuma / Prometheus），仓库里不另写 Watchdog。只看端口通不通会漏掉「进程活着、队列卡死」，所以探活打只读看板（`src/dashboard/`）的 `GET /healthz`。看板是独立进程，只用 `mode=ro` 读 `hibernaut.db` 与 `ledger.db`，hb 卡死时照样应答。
+
+```bash
+PYTHONPATH=src python3 -m dashboard --config hibernaut.toml --host 127.0.0.1 --port 8877 \
+  --workspace-pull-status ~/.local/state/hibernaut/workspace-pull.status
+```
+
+返回码约定（结果缓存 4 秒，响应里 `cached` 标明；`?force=1` 重新检查）：
+
+| 情况 | HTTP | `status` |
+| :--- | :--- | :--- |
+| 四项硬检查都没有 `fail`，也没有业务告警 | 200 | `ok` |
+| 只有业务问题：失败事件、待处理事件、挂起等审批、24 小时内失败的 Run、发送失败的 Outbox，或某项检查为 `warn`（如 relay 刚断不到宽限期） | 200 | `degraded` |
+| 任一硬检查 `fail` | 503 | `unhealthy` |
+
+硬检查（`checks` 里逐项给 `status`：`ok` / `warn` / `fail` / `skipped`，和 `detail`）：
+
+- `hb_db`：`hibernaut.db` 能只读打开，且有 `event_inbox`、`sessions`、`worker_leases`。
+- `switchboard`：Hub 的 `/switchboard/healthz` 返回 200；`[switchboard] mode = "relay"` 时还看 hb daemon 有没有连到 relay 端口的 TCP 连接（`ps` + `lsof`），断开超过 `--relay-grace`（默认 300 秒）才算 `fail`，没装 `lsof` 时记 `warn`。没启用 Switchboard 也没有 Hub 地址时 `skipped`。
+- `worker_leases`：租约过期超过 `--lease-grace`（默认 300 秒）而它的 Inbox 还有 `pending` / `processing` 事件，即没人接手的卡死队列。hb 崩溃后留下的过期租约行在下一次取租约前一直在，Inbox 没有待办时不算故障，只计入 `stale_idle`。
+- `workspace_pull`：配了 `--workspace-pull-status`（或 `$HIBERNAUT_WORKSPACE_PULL_STATUS`）才检查：文件缺失、最后一次是 `fail`、或超过 `--workspace-pull-max-age`（默认 1800 秒，即错过约 3 次定时）都是 `fail`；没配是 `skipped`。
+
+响应体固定有 `status`、`checked_at`、`cached`、`checks`、`degraded`（各业务计数：`failed_events`、`pending_events`、`pending_approvals`、`failed_outbox`、`failed_runs_24h`）与 `warnings`，不含任何 token 或密钥。
+
+Uptime Kuma 接入：新建监控，类型 **HTTP(s)**，URL 填 `http://127.0.0.1:8877/healthz`（Kuma 不在本机时经 SSH 隧道或内网地址，看板默认只听回环），「接受的状态码」保持 `200-299`，心跳间隔 60 秒：只有 503 告警，`degraded` 仍是绿的。想在 `degraded` 时也看到提示，另建一个 **HTTP(s) - Keyword** 监控，关键字 `"status": "ok"`，通知发到不会半夜打扰的渠道。Prometheus 用 blackbox exporter 的 `http_2xx` 模块抓同一地址即可。
 
 ## 每个纳管项目都要在 Orca 里登记
 
