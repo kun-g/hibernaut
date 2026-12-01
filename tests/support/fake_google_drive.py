@@ -4,6 +4,7 @@ import base64
 import functools
 import json
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -240,10 +241,12 @@ class FakeGoogleDrive:
                         q = query["q"][0]
                         parent = q.split("'")[1]
                         want_folders = f"mimeType = '{FOLDER_MIME}'" in q
+                        named = re.search(r"name = '((?:[^'\\]|\\.)*)'", q)
                         files = [
                             self._meta(it)
                             for it in drive.items.values()
                             if parent in it.parents and (it.mime_type == FOLDER_MIME) == want_folders and not it.trashed
+                            and (named is None or it.name == re.sub(r"\\(.)", r"\1", named.group(1)))
                         ]
                         # Paged like Drive: at most pageSize per response, the rest behind nextPageToken.
                         size = int(query.get("pageSize", ["100"])[0])

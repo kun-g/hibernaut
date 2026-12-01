@@ -10,6 +10,7 @@ import pytest
 
 from agent_runtime.adapters.credential_proxy.gdrive_queue import (
     AuthorizedUserTokenProvider,
+    REQUESTS_NOT_CONFIGURED,
     DriveQueueGuard,
     GoogleDriveHTTPClient,
     ServiceAccountTokenProvider,
@@ -111,3 +112,15 @@ def test_a_failed_upload_leaves_no_request_folder_behind(setup):
     left = [it for it in google.children("requests") if not it.trashed]
     assert [it.name for it in left] == ["README.md"]
 
+
+
+@pytest.mark.parametrize("size", [100, 2 * 1024 * 1024])
+def test_a_proxy_without_requests_answers_not_configured_whatever_the_body(setup, size):
+    google, start, _, _ = setup
+    url = start(None)
+    body = {"name": "2026-12-01-big", "files": [{"name": "README.md", "text": "x" * size}]}
+
+    status, got = _post(url, body)
+
+    assert (status, got) == (403, {"error": REQUESTS_NOT_CONFIGURED})
+    assert [it.name for it in google.children("requests")] == ["README.md"]

@@ -17,6 +17,7 @@ def client_file(tmp_path: Path) -> Path:
     path = tmp_path / "client.json"
     path.write_text(json.dumps({"installed": {"client_id": "cid.apps", "client_secret": "csecret",
                                               "token_uri": "https://token.test/token"}}))
+    path.chmod(0o600)
     return path
 
 
@@ -38,6 +39,8 @@ class FakeGoogle:
             if self.refresh_token:
                 reply["refresh_token"] = self.refresh_token
             return json.dumps(reply).encode()
+        if url == "https://oauth2.googleapis.com/revoke":
+            return b"{}"
         if url.startswith("https://www.googleapis.com/drive/v3/files"):
             return json.dumps({"id": "new-requests-folder"}).encode()
         raise AssertionError(url)
@@ -86,6 +89,8 @@ def test_ignores_a_callback_with_another_state(client_file, tmp_path):
 @pytest.mark.parametrize(("google", "reason"), [
     (FakeGoogle(refresh_token=""), "no refresh token"),
     (FakeGoogle(scope="openid"), "drive.file permission was not granted"),
+    (FakeGoogle(scope=""), "drive.file permission was not granted"),
+    (FakeGoogle(scope=f"{DRIVE_FILE_SCOPE} https://www.googleapis.com/auth/drive"), "more than drive.file"),
 ])
 def test_refuses_an_unusable_grant(client_file, tmp_path, google, reason):
     with pytest.raises(AuthorizeError, match=reason):
@@ -99,3 +104,24 @@ def test_never_overwrites_an_existing_credential(client_file, tmp_path):
     with pytest.raises(AuthorizeError, match="already exists"):
         authorize(client_file, out, show_url=FakeGoogle().browser)
     assert out.read_text() == "keep"
+
+
+def test_a_wider_grant_is_revoked_before_refusing(client_file, tmp_path):
+    google = FakeGoogle(scope=f"https://www.googleapis.com/auth/drive.readonly {DRIVE_FILE_SCOPE}")
+    with pytest.raises(AuthorizeError, match=r"more than drive.file \(https://www.googleapis.com/auth/drive.readonly\)"):
+        authorize(client_file, tmp_path / "out.json", show_url=google.browser, http_request=google.http,
+                  create_folder="requests")
+    url, _, body = google.calls[-1]
+    assert url == "https://oauth2.googleapis.com/revoke"
+    assert urllib.parse.parse_qs((body or b"").decode()) == {"token": ["1//refresh"]}
+    assert not (tmp_path / "out.json").exists()
+
+
+@pytest.mark.parametrize("mode", [0o640, 0o604, 0o644])
+def test_refuses_a_client_secret_others_can_read(client_file, tmp_path, mode):
+    client_file.chmod(mode)
+    google = FakeGoogle()
+    shown: list[str] = []
+    with pytest.raises(AuthorizeError, match="readable by group or others"):
+        authorize(client_file, tmp_path / "out.json", show_url=shown.append, http_request=google.http)
+    assert shown == [] and google.calls == []

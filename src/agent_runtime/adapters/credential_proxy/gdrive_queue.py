@@ -65,6 +65,8 @@ _REQUEST_FILE_TYPES = {
     ".json": "application/json",
 }
 _MAX_REQUEST_FILES = 20
+# Clients fall back to their old way of writing a request on exactly this answer, so it is part of the contract.
+REQUESTS_NOT_CONFIGURED = "request uploads are not configured on this proxy"
 
 HttpRequestFn = Callable[[str, str, Mapping[str, str], bytes | None], bytes]
 
@@ -230,7 +232,8 @@ class TokenProvider(Protocol):
 
 
 class RequestDriveProtocol(Protocol):
-    def find_subfolders(self, parent_id: str) -> dict[str, str]: ...
+    # IDs of every folder directly in parent_id with this name: Drive allows several with one name.
+    def folders_named(self, parent_id: str, name: str) -> list[str]: ...
     def create_folder(self, name: str, parent_id: str) -> str: ...
     def upload_text(self, name: str, parent_id: str, text: str, mime_type: str) -> str: ...
     def trash(self, file_id: str) -> None: ...
@@ -350,6 +353,16 @@ class GoogleDriveHTTPClient:
         self._http("PATCH", url, self._auth_headers({"Content-Type": "application/json"}), b"{}")
 
     # Request uploads: supportsAllDrives lets the same calls reach a folder on a shared drive.
+    def folders_named(self, parent_id: str, name: str) -> list[str]:
+        if not _DRIVE_ID.fullmatch(parent_id):
+            raise ValueError("parent_id must be a Drive ID")
+        escaped = name.replace("\\", "\\\\").replace("'", "\\'")
+        query = (f"'{parent_id}' in parents and name = '{escaped}' and mimeType = '{_GOOGLE_FOLDER_MIME}' "
+                 "and trashed = false")
+        items = self._list_all({"q": query, "fields": "nextPageToken,files(id)", "supportsAllDrives": "true",
+                                "includeItemsFromAllDrives": "true"})
+        return [str(item["id"]) for item in items]
+
     def create_folder(self, name: str, parent_id: str) -> str:
         url = f"{self._files_url}?{urllib.parse.urlencode({'supportsAllDrives': 'true', 'fields': 'id'})}"
         body = json.dumps({"name": name, "mimeType": _GOOGLE_FOLDER_MIME, "parents": [parent_id]}).encode("utf-8")
@@ -442,6 +455,8 @@ class DriveQueueGuard:
         self._drive = drive
         self._requests = requests_folder_id
         self._requests_drive = requests_drive
+        # One request name at a time in this process; another process is caught by the check after creating.
+        self._requests_lock = threading.Lock()
         self._root = root_folder_id
         self._explicit = (pending_folder_id, in_progress_folder_id, done_folder_id, failed_folder_id)
         self._explicit_attachments = attachments_folder_id
@@ -581,9 +596,13 @@ class DriveQueueGuard:
             raise ProxyRefused(403, "file is outside the task queue")
         return meta
 
+    @property
+    def requests_enabled(self) -> bool:
+        return bool(self._requests) and self._requests_drive is not None
+
     def create_request(self, args: Mapping[str, Any]) -> dict[str, Any]:
-        if not self._requests or self._requests_drive is None:
-            raise ProxyRefused(403, "request uploads are not configured on this proxy")
+        if not self.requests_enabled:
+            raise ProxyRefused(403, REQUESTS_NOT_CONFIGURED)
         unknown = sorted(set(args) - {"name", "files"})
         if unknown:
             raise ProxyRefused(400, f"unexpected field(s): {', '.join(unknown)}")
@@ -592,9 +611,23 @@ class DriveQueueGuard:
             raise ProxyRefused(400, "'name' must look like YYYY-MM-DD-<lowercase-slug>")
         files = _request_files(args.get("files"))
         drive = self._requests_drive
-        if name in drive.find_subfolders(self._requests):
-            raise ProxyRefused(409, f"requests/ already has a folder named '{name}'")
-        folder_id = drive.create_folder(name, self._requests)
+        assert drive is not None
+        exists = ProxyRefused(409, f"requests/ already has a folder named '{name}'")
+        with self._requests_lock:
+            if drive.folders_named(self._requests, name):
+                raise exists
+            folder_id = drive.create_folder(name, self._requests)
+            # Two proxies (Mac and Linux) can still race past the check; every racer keeps only the folder with
+            # the smallest ID, so exactly one survives and the others answer 409.
+            named = drive.folders_named(self._requests, name)
+            if folder_id in named and min(named) != folder_id:
+                self._trash_quietly(drive, folder_id)
+                raise exists
+            return self._fill_request(drive, folder_id, name, files)
+
+    def _fill_request(
+        self, drive: RequestDriveProtocol, folder_id: str, name: str, files: list[tuple[str, str]]
+    ) -> dict[str, Any]:
         written: list[dict[str, str]] = []
         try:
             for file_name, text in files:
@@ -602,12 +635,16 @@ class DriveQueueGuard:
                 written.append({"id": drive.upload_text(file_name, folder_id, text, mime), "name": file_name})
         except Exception:
             # Upstream reads every folder in requests/ as a request; a half-written one must not stay there.
-            try:
-                drive.trash(folder_id)
-            except Exception as exc:  # noqa: BLE001
-                _log(f"request_create: could not trash half-written folder {folder_id}: {type(exc).__name__}")
+            self._trash_quietly(drive, folder_id)
             raise
         return {"folder": {"id": folder_id, "name": name}, "files": written}
+
+    @staticmethod
+    def _trash_quietly(drive: RequestDriveProtocol, folder_id: str) -> None:
+        try:
+            drive.trash(folder_id)
+        except Exception as exc:  # noqa: BLE001
+            _log(f"request_create: could not trash folder {folder_id}: {type(exc).__name__}")
 
     @staticmethod
     def _require_text_file(meta: DriveFileMeta) -> None:
@@ -769,6 +806,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
     do_GET = do_PUT = do_PATCH = do_DELETE = do_HEAD = _not_post  # noqa: N815
 
+    def _discard_body(self) -> None:
+        try:
+            remaining = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return
+        if remaining > _MAX_DRAIN_BYTES:
+            return
+        while remaining > 0:
+            chunk = self.rfile.read(min(remaining, 65536))
+            if not chunk:
+                return
+            remaining -= len(chunk)
+
     def _read_body(self) -> bytes | None:
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -809,6 +859,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if op not in DriveQueueGuard.OPS:
             self.close_connection = True
             self._refuse(404, "unknown operation")
+            return
+        if op == "request_create" and not self.server.guard.requests_enabled:
+            # Answer "not configured" whatever the body: a client decides on that answer, not on the body's size.
+            self._discard_body()
+            self.close_connection = True
+            self._refuse(403, REQUESTS_NOT_CONFIGURED, op)
             return
         raw = self._read_body()
         if raw is None:

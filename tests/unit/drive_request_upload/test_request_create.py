@@ -1,3 +1,5 @@
+import threading
+import time
 from dataclasses import dataclass, field
 
 import pytest
@@ -36,6 +38,11 @@ class UploadDrive(MemoryDrive):
 
     def trash(self, file_id: str) -> None:
         self.trashed.append(file_id)
+        del self.entries[file_id]
+
+    def folders_named(self, parent_id: str, name: str) -> list[str]:
+        return [i for i, e in self.entries.items()
+                if e.meta.mime_type == FOLDER and e.meta.name == name and parent_id in e.meta.parents]
 
     def folder_meta(self, folder_id: str) -> tuple[DriveFileMeta, bool]:
         return self.get_file_meta(folder_id), True
@@ -123,8 +130,8 @@ def test_a_failed_upload_trashes_the_half_written_folder():
 
     with pytest.raises(OSError):
         guard.handle("request_create", {"name": "2026-12-01-x", "files": _files("README.md", "0005-fix.patch")})
-    created = [i for i, e in drive.entries.items() if e.meta.mime_type == FOLDER and e.meta.name == "2026-12-01-x"]
-    assert drive.trashed == created
+    assert drive.trashed == ["new-1"]
+    assert drive.folders_named(REQUESTS, "2026-12-01-x") == []
 
 
 def test_check_reports_whether_the_requests_credential_can_add_files():
@@ -145,3 +152,53 @@ def test_check_fails_when_the_requests_credential_cannot_add_files():
 
     with pytest.raises(ValueError, match="cannot add files to the requests folder"):
         guard.check()
+
+
+class SlowDrive(UploadDrive):
+    # Holds every folder creation long enough for a second request to arrive in between.
+    def create_folder(self, name: str, parent_id: str) -> str:
+        time.sleep(0.05)
+        return super().create_folder(name, parent_id)
+
+
+def test_concurrent_requests_with_one_name_create_one_folder():
+    drive = SlowDrive()
+    drive.folder(REQUESTS, "requests", parent="dev")
+    guard = DriveQueueGuard(drive, root_folder_id="queue", requests_folder_id=REQUESTS, requests_drive=drive)
+    outcomes: list[object] = []
+
+    def send() -> None:
+        try:
+            outcomes.append(guard.handle("request_create", {"name": "2026-12-01-x", "files": _files("README.md")}))
+        except ProxyRefused as exc:
+            outcomes.append(exc.status)
+
+    threads = [threading.Thread(target=send) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(drive.folders_named(REQUESTS, "2026-12-01-x")) == 1
+    assert sorted(o for o in outcomes if isinstance(o, int)) == [409, 409, 409]
+
+
+@pytest.mark.parametrize(("other", "ours_kept"), [("aaa-earlier", False), ("zzz-later", True)])
+def test_a_race_with_another_proxy_leaves_exactly_one_folder(other, ours_kept):
+    drive, guard = _setup()
+    real_create = drive.create_folder
+
+    def create_while_another_proxy_does(name: str, parent_id: str) -> str:
+        drive.folder(other, name, parent=parent_id)  # the other proxy got past the same check
+        return real_create(name, parent_id)
+
+    drive.create_folder = create_while_another_proxy_does  # type: ignore[method-assign]
+    body = {"name": "2026-12-01-x", "files": _files("README.md")}
+    if ours_kept:
+        assert guard.handle("request_create", body)["folder"]["id"] == "new-1"
+        assert drive.trashed == []
+    else:
+        with pytest.raises(ProxyRefused) as exc:
+            guard.handle("request_create", body)
+        assert exc.value.status == 409
+        assert drive.trashed == ["new-1"]
+        assert drive.folders_named(REQUESTS, "2026-12-01-x") == [other]

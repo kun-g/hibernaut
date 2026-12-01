@@ -23,6 +23,7 @@ from agent_runtime.adapters.credential_proxy.gdrive_queue import HttpRequestFn
 DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
 _AUTH_URI = "https://accounts.google.com/o/oauth2/v2/auth"
 _TOKEN_URI = "https://oauth2.googleapis.com/token"
+_REVOKE_URI = "https://oauth2.googleapis.com/revoke"
 _FOLDER_MIME = "application/vnd.google-apps.folder"
 
 
@@ -37,6 +38,12 @@ def _http(method: str, url: str, headers: Mapping[str, str], body: bytes | None)
 
 
 def _client(path: Path) -> dict[str, str]:
+    # The client secret together with a refresh token is the whole credential; keep it as private as the token.
+    st = path.stat()
+    if st.st_mode & 0o077:
+        raise AuthorizeError(f"{path} is readable by group or others; run chmod 600 on it first")
+    if st.st_uid != os.geteuid():
+        raise AuthorizeError(f"{path} is owned by uid {st.st_uid}, not by you (uid {os.geteuid()})")
     raw: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
     section: dict[str, Any] = raw.get("installed") or raw.get("web") or raw
     if not section.get("client_id") or not section.get("client_secret"):
@@ -89,6 +96,14 @@ def _wait_for_code(state: str, timeout: float, ready: Callable[[str], None]) -> 
     return got["code"]
 
 
+def _revoke(http: HttpRequestFn, token: str) -> None:
+    try:
+        http("POST", _REVOKE_URI, {"Content-Type": "application/x-www-form-urlencoded"},
+             urllib.parse.urlencode({"token": token}).encode("utf-8"))
+    except Exception:  # noqa: BLE001
+        print("could not revoke the grant; remove it at https://myaccount.google.com/connections", flush=True)
+
+
 def authorize(
     client_secret_file: Path,
     out_file: Path,
@@ -139,8 +154,14 @@ def authorize(
     reply = json.loads(http("POST", client["token_uri"], {"Content-Type": "application/x-www-form-urlencoded"}, form))
     if not reply.get("refresh_token"):
         raise AuthorizeError("Google returned no refresh token; remove the app's access in the account and retry")
-    if DRIVE_FILE_SCOPE not in str(reply.get("scope", DRIVE_FILE_SCOPE)).split():
-        raise AuthorizeError("the drive.file permission was not granted; retry and tick it on the consent screen")
+    granted = set(str(reply.get("scope", "")).split())
+    if granted != {DRIVE_FILE_SCOPE}:
+        # A wider grant (an OAuth client reused for other scopes) would put more than drive.file in the proxy.
+        _revoke(http, str(reply["refresh_token"]))
+        if DRIVE_FILE_SCOPE not in granted:
+            raise AuthorizeError("the drive.file permission was not granted; retry and tick it on the consent screen")
+        raise AuthorizeError(f"Google granted more than drive.file ({' '.join(sorted(granted - {DRIVE_FILE_SCOPE}))}); "
+                             "the grant was revoked and nothing was saved. Use an OAuth client made for this only")
     credential = {
         "type": "authorized_user",
         "client_id": client["client_id"],
