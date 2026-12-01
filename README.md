@@ -215,6 +215,6 @@ pytest -n auto --dist worksteal -v   # 单元和集成测试全量（本地快�
 pyright        # src/ 下全部包的 strict 类型检查
 ```
 
-CI 中，选中至少 12 个集成测试文件时，两台 runner 分担 pytest。小改动在一台 runner 上执行检查，GitHub 的 `gates` 汇总所有结果。
+CI 中，`lint-imports`、`ruff check`、`pyright` 在独立的 `static-gates` runner 上全量运行，不等选测；pytest 按选测结果跑。选中的测试按 `scripts/ci_test_durations.json` 记录的串行耗时合计不少于 30 秒时，两台 runner 按耗时均衡分担，否则一台执行。依赖用 `uv sync --locked --extra dev` 按 `uv.lock` 安装。同一 PR 的新推送会取消还在跑的旧检查，GitHub 的 `gates` 汇总所有结果。测试耗时变化较大后，用 `pytest -p no:xdist -q tests --junitxml=<xml>` 串行跑一遍，再执行 `python -m scripts.ci_test_matrix --record <xml>` 刷新记录；没有记录的新测试文件按记录的中位耗时计，照样会跑。
 
 单独计时一个测试文件可用 `pytest -p no:xdist -q tests/unit/test_concurrency_limits.py`。配额等待用测试时钟推进，跨线程重放仍检查线程归属。
