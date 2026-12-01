@@ -34,6 +34,23 @@ _KEYS = frozenset({
 })
 
 Runner = Callable[[Sequence[str], str], subprocess.CompletedProcess[str]]
+# Deploy workflows send v* tags to production whatever hb calls them, so no staging prefix may reach into it.
+_PRODUCTION_WORD = "v"
+
+
+def _overlap(a: str, b: str) -> bool:
+    a, b = a.lower(), b.lower()
+    return a.startswith(b) or b.startswith(a)
+
+
+def prefix_problem(staging: str, production: str) -> str | None:
+    if not (_PREFIX.fullmatch(staging) and _PREFIX.fullmatch(production)):
+        return "staging_prefix and production_prefix must be lower-case words"
+    if _overlap(staging, production):
+        return "staging_prefix and production_prefix overlap: neither may start the other"
+    if _overlap(staging, _PRODUCTION_WORD):
+        return f"staging_prefix may not overlap {_PRODUCTION_WORD!r}, which deploy workflows treat as production"
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +68,11 @@ class ReleaseConfig:
     pretest_bot: str = ""
     # Feishu open ids whose own card click lets a production tag out; empty: no production tag goes out at all.
     production_approvers: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        problem = prefix_problem(self.staging_prefix, self.production_prefix)
+        if problem is not None:
+            raise ValueError(problem)
 
 
 def parse_release(where: str, raw: object) -> ReleaseConfig:
@@ -75,11 +97,11 @@ def parse_release(where: str, raw: object) -> ReleaseConfig:
         return float(value)
 
     staging, production = text("staging_prefix", d.staging_prefix), text("production_prefix", d.production_prefix)
-    if not (_PREFIX.fullmatch(staging) and _PREFIX.fullmatch(production)) or (
-        staging.startswith(production) or production.startswith(staging)
-    ):
-        raise ValueError(f"{where}: staging_prefix and production_prefix must be two lower-case words, neither "
-                         "starting the other")
+    # Compared as written, before strip(): " v" is refused, not read as "v".
+    problem = prefix_problem(str(item.get("staging_prefix", d.staging_prefix)),
+                             str(item.get("production_prefix", d.production_prefix)))
+    if problem is not None:
+        raise ValueError(f"{where}: {problem}")
     workflow = text("workflow", d.workflow)
     if not _WORKFLOW.fullmatch(workflow):
         raise ValueError(f"{where}: workflow must be a workflow file name such as deploy.yml")

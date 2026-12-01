@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 
 from agent_runtime.adapters.permissions import AutoModePermissionAdapter
-from agent_runtime.app.release_tools import PRODUCTION, STAGING, parse_release
+from agent_runtime.app.release_tools import PRODUCTION, STAGING, ReleaseConfig, parse_release
 
 
 class ConfigTests(unittest.TestCase):
@@ -27,6 +27,19 @@ class ConfigTests(unittest.TestCase):
                 parse_release("projects.a.release", {"staging_health_url": "https://pre.example/health",
                                                      "production_health_url": "https://pro.example/health", **bad})
 
+
+    def test_overlapping_prefixes_are_refused_however_the_config_is_built(self) -> None:
+        urls = {"staging_health_url": "https://pre.example/health", "production_health_url": "https://pro.example/health"}
+        for staging, production in (("v", "v"), ("V", "v"), ("v", "V"), (" v", "v"), ("v", "vx"), ("cv", "c"),
+                                    ("c", "cv"), ("v", "p"), ("vc", "p"), ("", "v"), ("c", "")):
+            with self.subTest(staging=staging, production=production):
+                with self.assertRaises(ValueError):
+                    parse_release("projects.a.release", {**urls, "staging_prefix": staging,
+                                                         "production_prefix": production})
+                with self.assertRaises(ValueError):
+                    ReleaseConfig(staging_prefix=staging, production_prefix=production)
+        ok = ReleaseConfig(staging_prefix="c", production_prefix="p")
+        self.assertEqual((ok.staging_prefix, ok.production_prefix), ("c", "p"))
 
     def test_staging_goes_ahead_and_production_waits(self) -> None:
         gate = AutoModePermissionAdapter()
