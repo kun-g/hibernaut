@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import sqlite3
 import threading
+from time import monotonic
 from typing import Any, cast
 
 from ledger.models import (
@@ -27,8 +28,9 @@ from ledger.schema_validate import (
     validate_run_record_dict,
 )
 
-_DDL = """
-CREATE TABLE IF NOT EXISTS audit_events (
+_BUSY_TIMEOUT_MS = 5000
+_DDL = (
+    """CREATE TABLE IF NOT EXISTS audit_events (
     audit_id TEXT PRIMARY KEY,
     schema_version TEXT NOT NULL,
     occurred_at TEXT NOT NULL,
@@ -47,15 +49,13 @@ CREATE TABLE IF NOT EXISTS audit_events (
     actor TEXT,
     duration_ms INTEGER,
     detail_json TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_audit_corr    ON audit_events(correlation_key, occurred_at DESC);
-CREATE INDEX IF NOT EXISTS idx_audit_trace   ON audit_events(trace_id, occurred_at ASC);
-CREATE INDEX IF NOT EXISTS idx_audit_svc     ON audit_events(service, stage, occurred_at DESC);
-CREATE INDEX IF NOT EXISTS idx_audit_sev     ON audit_events(severity, occurred_at DESC);
-CREATE INDEX IF NOT EXISTS idx_audit_run     ON audit_events(run_id, occurred_at ASC);
-
-CREATE TABLE IF NOT EXISTS runs (
+)""",
+    "CREATE INDEX IF NOT EXISTS idx_audit_corr    ON audit_events(correlation_key, occurred_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_trace   ON audit_events(trace_id, occurred_at ASC)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_svc     ON audit_events(service, stage, occurred_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_sev     ON audit_events(severity, occurred_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_run     ON audit_events(run_id, occurred_at ASC)",
+    """CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT PRIMARY KEY,
     schema_version TEXT NOT NULL,
     inbox_id TEXT NOT NULL,
@@ -78,24 +78,22 @@ CREATE TABLE IF NOT EXISTS runs (
     exit_code INTEGER,
     log_ref TEXT,
     usage_json TEXT
-);
-
-CREATE TABLE IF NOT EXISTS run_events (
+)""",
+    """CREATE TABLE IF NOT EXISTS run_events (
     run_id TEXT NOT NULL,
     event_id TEXT NOT NULL,
     seq_order INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (run_id, event_id),
     FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
-);
-
-CREATE INDEX IF NOT EXISTS idx_runs_inbox    ON runs(inbox_id, started_at DESC);
-CREATE INDEX IF NOT EXISTS idx_runs_corr     ON runs(correlation_key, started_at DESC);
-CREATE INDEX IF NOT EXISTS idx_runs_trace    ON runs(trace_id, started_at ASC);
-CREATE INDEX IF NOT EXISTS idx_runs_session  ON runs(session_id, started_at DESC);
-CREATE INDEX IF NOT EXISTS idx_runs_exec     ON runs(executor_id, started_at DESC);
-CREATE INDEX IF NOT EXISTS idx_runs_err_kind ON runs(error_kind, started_at DESC);
-CREATE INDEX IF NOT EXISTS idx_run_events_ev ON run_events(event_id);
-"""
+)""",
+    "CREATE INDEX IF NOT EXISTS idx_runs_inbox    ON runs(inbox_id, started_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_runs_corr     ON runs(correlation_key, started_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_runs_trace    ON runs(trace_id, started_at ASC)",
+    "CREATE INDEX IF NOT EXISTS idx_runs_session  ON runs(session_id, started_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_runs_exec     ON runs(executor_id, started_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_runs_err_kind ON runs(error_kind, started_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_run_events_ev ON run_events(event_id)",
+)
 
 
 class SQLiteLedgerStore:
@@ -116,20 +114,32 @@ class SQLiteLedgerStore:
         with self._lock:
             if self._db_path != ":memory:":
                 self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
             self._conn.execute("PRAGMA foreign_keys=ON")
-            # A complete schema needs no writer lock. Begin inside executescript, which
-            # would otherwise commit a transaction started by the caller.
-            try:
-                with self._conn:
-                    self._conn.executescript("BEGIN;\n" + _DDL)
-            except sqlite3.OperationalError as exc:
-                if exc.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_BUSY_SNAPSHOT):
-                    raise
-                # A missing object needs a write; another writer can prevent the read
-                # snapshot from upgrading. Retry the rolled-back batch with the lock first.
-                with self._conn:
-                    self._conn.executescript("BEGIN IMMEDIATE;\n" + _DDL)
+            self._ensure_schema()
+
+    def _ensure_schema(self) -> None:
+        begin = "BEGIN"  # Reopening a complete schema does not need a writer lock.
+        deadline = monotonic() + _BUSY_TIMEOUT_MS / 1000
+        try:
+            while True:
+                try:
+                    with self._conn:
+                        self._conn.execute(begin)
+                        for statement in _DDL:
+                            self._conn.execute(statement)
+                    return
+                except sqlite3.OperationalError as exc:
+                    remaining_ms = int((deadline - monotonic()) * 1000)
+                    if exc.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_BUSY_SNAPSHOT) or remaining_ms <= 0:
+                        raise
+                    # A stale snapshot cannot upgrade. Start over with the writer lock;
+                    # all lock waits share the original busy timeout, not five seconds each.
+                    begin = "BEGIN IMMEDIATE"
+                    self._conn.execute(f"PRAGMA busy_timeout={remaining_ms}")
+        finally:
+            if begin == "BEGIN IMMEDIATE":
+                self._conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
 
     @property
     def db_path(self) -> str:
