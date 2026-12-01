@@ -1500,6 +1500,7 @@ def build_daemon_from_config(
             executors_by_project[proj.name] = {
                 exec_name: LocalCLIExecutor(
                     host_mcp_profile=config.runtime.host_mcp_profile,
+                    gitlab_merge_profile=config.runtime.gitlab_merge_profile,
                     worktree_manager=wt_mgr,
                     inbox_checkout_map=inbox_checkout_map,
                     templates=config.executors,
@@ -1528,6 +1529,7 @@ def build_daemon_from_config(
         fallback_executors: dict[str, ExecutorPort] = {
             exec_name: LocalCLIExecutor(
                 host_mcp_profile=config.runtime.host_mcp_profile,
+                gitlab_merge_profile=config.runtime.gitlab_merge_profile,
                 worktree_manager=default_mgr,
                 inbox_checkout_map=inbox_checkout_map,
                 templates=config.executors,
@@ -1541,6 +1543,7 @@ def build_daemon_from_config(
             bound.rule.pattern: {
                 exec_name: LocalCLIExecutor(
                     host_mcp_profile=config.runtime.host_mcp_profile,
+                    gitlab_merge_profile=config.runtime.gitlab_merge_profile,
                     worktree_manager=default_mgr,
                     inbox_checkout_map=inbox_checkout_map,
                     templates=config.executors,

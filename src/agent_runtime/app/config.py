@@ -87,6 +87,7 @@ class RuntimeConfig:
     # Inboxes of no project, each with the directory its agents start in; the first that matches applies.
     inbox_bindings: tuple[WorkdirBinding, ...] = ()
     host_mcp_profile: Path | None = None
+    gitlab_merge_profile: Path | None = None
 
     def workdir_binding(self, inbox_id: str) -> WorkdirBinding | None:
         return next((b for b in self.inbox_bindings if b.rule.matches(inbox_id)), None)
@@ -1509,7 +1510,11 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     host_profile = rt.text("host_mcp_profile") if "host_mcp_profile" in rt_raw else ""
     if host_profile and not Path(host_profile).is_absolute():
         raise ValueError("runtime.host_mcp_profile must be an absolute path")
+    merge_profile = rt.text("gitlab_merge_profile") if "gitlab_merge_profile" in rt_raw else ""
+    if merge_profile and not Path(merge_profile).is_absolute():
+        raise ValueError("runtime.gitlab_merge_profile must be an absolute path")
     runtime = RuntimeConfig(
+        gitlab_merge_profile=Path(merge_profile) if merge_profile else None,
         host_mcp_profile=Path(host_profile) if host_profile else None,
         db_path=rt.string("db_path", "./hibernaut.db"),
         ledger_db_path=rt.string("ledger_db_path"),

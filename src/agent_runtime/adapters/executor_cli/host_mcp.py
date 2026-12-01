@@ -44,14 +44,24 @@ def install(profile: Path, client: str, alias: str, *, permission_prompt: bool =
 
 def injected_args(profile: Path, command: str, template: Sequence[str], cwd: Path,
                   env: Mapping[str, str]) -> list[str]:
+    return inject_entry(name_for(profile), entry(profile, "scys"), command, template, cwd, env)
+
+
+def inject_entry(alias: str, spec: dict[str, Any], command: str, template: Sequence[str],
+                 cwd: Path, env: Mapping[str, str], *, exclusive: bool = False) -> list[str]:
+    def occupied() -> list[str]:
+        if exclusive:
+            raise ValueError(f"the session-scoped MCP name {alias} is already in use")
+        return args
+
     client = Path(command).name
-    alias = name_for(profile)
     args = list(template)
     if client == "codex" and any(arg.split("=", 1)[0] == "--remote" for arg in args):
+        if exclusive:
+            raise ValueError("session-scoped MCP requires a local client")
         return args
-    spec = entry(profile, "scys")
     if "--strict-mcp-config" not in args and native_entry_exists(command, alias, cwd, env):
-        return args
+        return occupied()
     if client == "codex":
         for i, arg in enumerate(args):
             if arg in ("-c", "--config") and i + 1 < len(args):
@@ -65,7 +75,7 @@ def injected_args(profile: Path, command: str, template: Sequence[str], cwd: Pat
                 # Parsing the key only also accepts Codex's unquoted string values.
                 names = tomllib.loads(f"{key}=true").get("mcp_servers")
                 if names is True or (isinstance(names, dict) and alias in names):
-                    return args
+                    return occupied()
         value = f'{{command={json.dumps(spec["command"])},args={json.dumps(spec["args"])}}}'
         return ["-c", f"mcp_servers.{alias}={value}", *args]
     # Claude's variadic --mcp-config accepts many documents under one flag.
@@ -82,7 +92,7 @@ def injected_args(profile: Path, command: str, template: Sequence[str], cwd: Pat
                     break
                 raw: dict[str, Any] = json.loads(value if value.lstrip().startswith("{") else (cwd / value).read_text())
                 if alias in raw.get("mcpServers", {}):
-                    return args
+                    return occupied()
             insert_at = i + 1
     if insert_at is not None:
         args.insert(insert_at, document)

@@ -515,3 +515,5 @@ hb 也能在一台 Linux 主机上全天运行（方案 B，目标主机 `codex-
 ## 本机主机级 MCP
 
 本地 CLI 执行器按 `[runtime] host_mcp_profile` 注入服务入口。手动客户端登记相同的 stdio 入口。客户端通过私有 Unix socket 把工具调用交给 `HostBroker`，后者校验本地 grant、具体工具名和参数，并经 `PermissionPort.check()` 判定。SCYS 仅开放 `contentSearch`。Codex 凭据代理使用现有 app-server 的控制协议、自己的临时只读线程与原生 MCP 注册，OAuth 刷新留在原 daemon。Claude 打印模式可显式使用独立的原生审批工具，把单次搜索询问传到前台 broker 的控制终端。批准只回答原请求，搜索仍经过相同的授权门禁。试点默认关闭。登记、配置作用域、限流和撤销见[本机 SCYS MCP 试点](host-mcp.md)。
+
+GitLab 合并使用独立配置和会话级 Unix socket。可信启动器绑定 caller/session；进入代理前逐次执行运行时权限检查。独立凭据代理只向专用 v1 提交或查询路径注入中心身份。中心维护 MR head、幂等记录、会话结果访问与飞书本人审批，并持有 GitLab 凭据。中心在登记与执行前分别校验源 head 对应的成功流水线。启动器关闭即可释放 socket；中心记录跨进程重启保留。见 [GitLab 合并试点](gitlab-merge-mcp.md)。
