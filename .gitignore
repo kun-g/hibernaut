@@ -28,6 +28,8 @@ outbox/
 /attachments/
 # Open Run state for restart resume (runs_root sits next to the database); untracked files block auto-update
 /runs/
+# [runner] state_dir 缺省（db_path 同目录的 runner/）：Relay Hub 的亲和库、本机回落的状态与日志
+/runner/
 # Socket of the memory tools of SDE sessions (next to the database too)
 /.hibernaut-memory/
 .env
