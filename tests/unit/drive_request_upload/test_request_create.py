@@ -25,12 +25,24 @@ class UploadDrive(MemoryDrive):
         return f"new-{self._next}"
 
     properties: dict[str, dict[str, str]] = field(default_factory=dict[str, dict[str, str]])
+    created: dict[str, str] = field(default_factory=dict[str, str])
+    # Raised by the next request_folders call after a folder is created (the re-check), once.
+    fail_recheck: Exception | None = None
+    _clock: int = 0
 
-    def create_folder(self, name: str, parent_id: str, properties: Mapping[str, str]) -> str:
+    def other_proxy_folder(self, folder_id: str, name: str, created: str, **properties: str) -> None:
+        self.folder(folder_id, name, parent=REQUESTS)
+        self.created[folder_id] = created
+        self.properties[folder_id] = dict(properties)
+
+    def create_folder(self, name: str, parent_id: str, properties: Mapping[str, str]) -> RequestFolder:
         folder_id = self._id()
         self.folder(folder_id, name, parent=parent_id)
         self.properties[folder_id] = dict(properties)
-        return folder_id
+        self._clock += 1
+        self.created[folder_id] = f"2026-12-01T10:00:{self._clock:02d}.000Z"
+        self.just_created = True
+        return RequestFolder(folder_id, properties.get("hbRequestDigest", ""), False, self.created[folder_id])
 
     def set_properties(self, file_id: str, properties: Mapping[str, str]) -> None:
         self.properties.setdefault(file_id, {}).update(properties)
@@ -51,10 +63,16 @@ class UploadDrive(MemoryDrive):
         return [i for i, e in self.entries.items()
                 if e.meta.mime_type == FOLDER and e.meta.name == name and parent_id in e.meta.parents]
 
+    just_created: bool = False
+
     def request_folders(self, parent_id: str, name: str) -> list[RequestFolder]:
+        if self.just_created and self.fail_recheck is not None:
+            failure, self.fail_recheck = self.fail_recheck, None
+            raise failure
+        self.just_created = False
         props = self.properties
         return [RequestFolder(i, props.get(i, {}).get("hbRequestDigest", ""),
-                              props.get(i, {}).get("hbRequestComplete") == "1")
+                              props.get(i, {}).get("hbRequestComplete") == "1", self.created.get(i, ""))
                 for i in self.folders_named(parent_id, name)]
 
     def folder_meta(self, folder_id: str) -> tuple[DriveFileMeta, bool]:
@@ -169,7 +187,7 @@ def test_check_fails_when_the_requests_credential_cannot_add_files():
 
 class SlowDrive(UploadDrive):
     # Holds every folder creation long enough for a second request to arrive in between.
-    def create_folder(self, name: str, parent_id: str, properties: Mapping[str, str]) -> str:
+    def create_folder(self, name: str, parent_id: str, properties: Mapping[str, str]) -> RequestFolder:
         time.sleep(0.05)
         return super().create_folder(name, parent_id, properties)
 
@@ -196,26 +214,75 @@ def test_concurrent_requests_with_one_name_create_one_folder():
     assert sorted(o for o in outcomes if isinstance(o, int)) == [409, 409, 409]
 
 
-@pytest.mark.parametrize(("other", "ours_kept"), [("aaa-earlier", False), ("zzz-later", True)])
-def test_a_race_with_another_proxy_leaves_exactly_one_folder(other, ours_kept):
+def _digest_of(body: dict[str, object]) -> str:
+    # The key the proxy stores, read back from a throwaway run on a copy of the setup.
+    probe, probe_guard = _setup()
+    probe_guard.handle("request_create", body)
+    return probe.properties[probe.folders_named(REQUESTS, str(body["name"]))[0]]["hbRequestDigest"]
+
+
+BODY = {"name": "2026-12-01-x", "files": _files("README.md", "0005-fix.patch")}
+
+
+@pytest.mark.parametrize(
+    ("other_id", "other_created", "ours_kept"),
+    [
+        ("aaa-smaller-id", "2026-12-01T10:00:00.000Z", False),  # created first: it stays
+        ("zzz-larger-id", "2026-12-01T10:00:00.000Z", False),
+        ("aaa-smaller-id", "2026-12-01T10:00:59.000Z", True),  # created after ours: ours stays, whatever the ID
+        ("zzz-larger-id", "2026-12-01T10:00:59.000Z", True),
+    ],
+)
+def test_two_proxies_racing_keep_the_earliest_folder(other_id, other_created, ours_kept):
     drive, guard = _setup()
+    digest = _digest_of(BODY)
     real_create = drive.create_folder
 
-    def create_while_another_proxy_does(name: str, parent_id: str, properties: Mapping[str, str]) -> str:
-        drive.folder(other, name, parent=parent_id)  # the other proxy got past the same check
+    def create_while_another_proxy_does(name: str, parent_id: str, properties: Mapping[str, str]) -> RequestFolder:
+        drive.other_proxy_folder(other_id, name, other_created, hbRequestDigest=digest)  # got past the same check
         return real_create(name, parent_id, properties)
 
     drive.create_folder = create_while_another_proxy_does  # type: ignore[method-assign]
-    body = {"name": "2026-12-01-x", "files": _files("README.md")}
-    if ours_kept:
-        assert guard.handle("request_create", body)["folder"]["id"] == "new-1"
-        assert drive.trashed == []
-    else:
-        with pytest.raises(ProxyRefused) as exc:
-            guard.handle("request_create", body)
-        assert exc.value.status == 409
-        assert drive.trashed == ["new-1"]
-        assert drive.folders_named(REQUESTS, "2026-12-01-x") == [other]
+
+    got = guard.handle("request_create", BODY)
+
+    # The other proxy, ordering the same two folders, picks the same one.
+    kept = other_id if not ours_kept else "new-1"
+    assert got["folder"]["id"] == kept
+    assert drive.trashed == ([] if ours_kept else ["new-1"])
+    assert sorted(f["name"] for f in got["files"]) == ["0005-fix.patch", "README.md"]
+    assert sorted(m.name for m in drive.list_files(kept)) == ["0005-fix.patch", "README.md"]
+    assert drive.properties[kept]["hbRequestComplete"] == "1"
+
+
+def test_a_race_lost_to_other_content_drops_our_empty_folder_and_refuses():
+    drive, guard = _setup()
+    real_create = drive.create_folder
+
+    def create_while_another_proxy_does(name: str, parent_id: str, properties: Mapping[str, str]) -> RequestFolder:
+        drive.other_proxy_folder("other", name, "2026-12-01T09:00:00.000Z", hbRequestDigest="something-else")
+        return real_create(name, parent_id, properties)
+
+    drive.create_folder = create_while_another_proxy_does  # type: ignore[method-assign]
+    with pytest.raises(ProxyRefused, match="different folder") as exc:
+        guard.handle("request_create", BODY)
+    assert exc.value.status == 409
+    assert drive.trashed == ["new-1"]
+    assert drive.folders_named(REQUESTS, "2026-12-01-x") == ["other"]
+
+
+def test_a_failed_recheck_removes_our_empty_folder_and_a_retry_succeeds():
+    drive, guard = _setup()
+    drive.fail_recheck = OSError("Drive list failed")
+
+    with pytest.raises(OSError):
+        guard.handle("request_create", BODY)
+    assert drive.trashed == ["new-1"]
+    assert drive.folders_named(REQUESTS, "2026-12-01-x") == []
+
+    got = guard.handle("request_create", BODY)
+    assert sorted(f["name"] for f in got["files"]) == ["0005-fix.patch", "README.md"]
+    assert drive.folders_named(REQUESTS, "2026-12-01-x") == [got["folder"]["id"]]
 
 
 def test_the_same_request_again_is_answered_as_delivered_without_writing():
@@ -233,17 +300,26 @@ def test_the_same_request_again_is_answered_as_delivered_without_writing():
     assert "existing" not in first
 
 
-def test_same_name_with_other_content_or_unfinished_is_refused():
-    drive, guard = _setup()
+def test_same_name_with_other_content_is_refused():
+    _, guard = _setup()
     guard.handle("request_create", {"name": "2026-12-01-x", "files": _files("README.md")})
     with pytest.raises(ProxyRefused, match="different folder") as exc:
         guard.handle("request_create", {"name": "2026-12-01-x", "files": _files("README.md", "0005-fix.patch")})
     assert exc.value.status == 409
 
-    body = {"name": "2026-12-01-y", "files": _files("README.md")}
-    guard.handle("request_create", body)
-    folder = drive.folders_named(REQUESTS, "2026-12-01-y")[0]
-    del drive.properties[folder]["hbRequestComplete"]  # as if another proxy were still writing it
-    with pytest.raises(ProxyRefused, match="still being written") as exc:
-        guard.handle("request_create", body)
-    assert exc.value.status == 409
+
+def test_a_retry_finishes_an_unfinished_folder_in_place():
+    drive, guard = _setup()
+    digest = _digest_of(BODY)
+    # An earlier try (or the other proxy) created the folder and wrote README.md, then stopped.
+    drive.other_proxy_folder("earlier", "2026-12-01-x", "2026-12-01T09:00:00.000Z", hbRequestDigest=digest)
+    drive.file("earlier-readme", "README.md", b"content of README.md\n", "earlier", "2026-12-01", "text/markdown")
+
+    got = guard.handle("request_create", BODY)
+
+    assert got["folder"]["id"] == "earlier"
+    assert "existing" not in got
+    assert sorted(m.name for m in drive.list_files("earlier")) == ["0005-fix.patch", "README.md"]
+    assert drive.properties["earlier"]["hbRequestComplete"] == "1"
+    assert drive.folders_named(REQUESTS, "2026-12-01-x") == ["earlier"]
+    assert drive.trashed == []

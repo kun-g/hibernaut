@@ -50,6 +50,7 @@ _DRIVE_ID = re.compile(r"^[A-Za-z0-9_-]{1,200}$")
 _SERVICE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _MAX_REQUEST_BYTES = 1024 * 1024
 _MAX_DRAIN_BYTES = 16 * 1024 * 1024
+_LINGER_SECONDS = 0.5
 _MIN_TOKEN_CHARS = 16
 # 100 MiB: room for a code bundle or a scanned PDF. The proxy holds a download in memory while relaying it, and
 # Hibernaut holds it again while writing it out, so the bound is per-request memory as much as transfer size.
@@ -241,12 +242,18 @@ class RequestFolder:
     digest: str = ""
     # Set once every file is written; a folder without it is still being written, or was abandoned.
     complete: bool = False
+    # Drive's createdTime (RFC 3339, UTC): with the ID, the order every proxy agrees on.
+    created_time: str = ""
+
+
+def _earliest(folders: Sequence[RequestFolder]) -> RequestFolder:
+    return min(folders, key=lambda folder: (folder.created_time, folder.folder_id))
 
 
 class RequestDriveProtocol(Protocol):
     # Every folder directly in parent_id with this name: Drive allows several with one name.
     def request_folders(self, parent_id: str, name: str) -> list[RequestFolder]: ...
-    def create_folder(self, name: str, parent_id: str, properties: Mapping[str, str]) -> str: ...
+    def create_folder(self, name: str, parent_id: str, properties: Mapping[str, str]) -> RequestFolder: ...
     def set_properties(self, file_id: str, properties: Mapping[str, str]) -> None: ...
     def upload_text(self, name: str, parent_id: str, text: str, mime_type: str) -> str: ...
     def list_files(self, folder_id: str) -> list[DriveFileMeta]: ...
@@ -373,21 +380,23 @@ class GoogleDriveHTTPClient:
         escaped = name.replace("\\", "\\\\").replace("'", "\\'")
         query = (f"'{parent_id}' in parents and name = '{escaped}' and mimeType = '{_GOOGLE_FOLDER_MIME}' "
                  "and trashed = false")
-        items = self._list_all({"q": query, "fields": "nextPageToken,files(id,appProperties)",
+        items = self._list_all({"q": query, "fields": "nextPageToken,files(id,appProperties,createdTime)",
                                 "supportsAllDrives": "true", "includeItemsFromAllDrives": "true"})
         folders: list[RequestFolder] = []
         for item in items:
             props: dict[str, Any] = item.get("appProperties") or {}
             folders.append(RequestFolder(str(item["id"]), str(props.get(_DIGEST_PROPERTY, "")),
-                                         props.get(_COMPLETE_PROPERTY) == "1"))
+                                         props.get(_COMPLETE_PROPERTY) == "1", str(item.get("createdTime", ""))))
         return folders
 
-    def create_folder(self, name: str, parent_id: str, properties: Mapping[str, str]) -> str:
-        url = f"{self._files_url}?{urllib.parse.urlencode({'supportsAllDrives': 'true', 'fields': 'id'})}"
+    def create_folder(self, name: str, parent_id: str, properties: Mapping[str, str]) -> RequestFolder:
+        query = urllib.parse.urlencode({"supportsAllDrives": "true", "fields": "id,createdTime"})
+        url = f"{self._files_url}?{query}"
         body = json.dumps({"name": name, "mimeType": _GOOGLE_FOLDER_MIME, "parents": [parent_id],
                            "appProperties": dict(properties)}).encode("utf-8")
-        reply = self._http("POST", url, self._auth_headers({"Content-Type": "application/json"}), body)
-        return str(json.loads(reply.decode("utf-8"))["id"])
+        reply = json.loads(self._http("POST", url, self._auth_headers({"Content-Type": "application/json"}), body))
+        return RequestFolder(str(reply["id"]), properties.get(_DIGEST_PROPERTY, ""), False,
+                             str(reply.get("createdTime", "")))
 
     def upload_text(self, name: str, parent_id: str, text: str, mime_type: str) -> str:
         # Multipart: metadata and content in one request. The metadata names no Google type, so Drive stores the
@@ -639,45 +648,57 @@ class DriveQueueGuard:
         drive = self._requests_drive
         assert drive is not None
         digest = hashlib.sha256(json.dumps([name, files], ensure_ascii=False).encode("utf-8")).hexdigest()
-        exists = ProxyRefused(409, f"requests/ already has a different folder named '{name}'")
         with self._requests_lock:
             found = drive.request_folders(self._requests, name)
-            for folder in found:
-                if folder.digest == digest and folder.complete:
-                    # The same request again (a client retrying after a timeout): already delivered.
-                    return self._delivered(drive, folder.folder_id, name)
-            if any(folder.digest == digest for folder in found):
-                raise ProxyRefused(409, f"'{name}' is still being written by another call; ask again later")
             if found:
-                raise exists
-            folder_id = drive.create_folder(name, self._requests, {_DIGEST_PROPERTY: digest})
-            # Two proxies (Mac and Linux) can still race past the check; every racer keeps only the folder with
-            # the smallest ID, so exactly one survives and the others answer 409.
-            named = [folder.folder_id for folder in drive.request_folders(self._requests, name)]
-            if folder_id in named and min(named) != folder_id:
-                self._trash_quietly(drive, folder_id)
-                raise ProxyRefused(409, f"'{name}' is being written by another proxy; ask again later")
-            return self._fill_request(drive, folder_id, name, files)
+                return self._settle(drive, _earliest(found), name, files, digest)
+            ours = drive.create_folder(name, self._requests, {_DIGEST_PROPERTY: digest})
+            try:
+                found = drive.request_folders(self._requests, name)
+            except Exception:
+                # Nothing is written into it yet: an empty folder left behind would only confuse the next try.
+                self._trash_quietly(drive, ours.folder_id)
+                raise
+            # Two proxies (Mac and Linux) can race past the first check. Every racer keeps the earliest folder by
+            # (createdTime, ID), so all agree on one; a racer whose folder is not it drops its own empty folder.
+            winner = _earliest([ours, *(folder for folder in found if folder.folder_id != ours.folder_id)])
+            if winner.folder_id == ours.folder_id:
+                return self._fill_request(drive, ours.folder_id, name, files, own=True)
+            self._trash_quietly(drive, ours.folder_id)
+            return self._settle(drive, winner, name, files, digest)
 
-    @staticmethod
-    def _delivered(drive: RequestDriveProtocol, folder_id: str, name: str) -> dict[str, Any]:
-        files = [{"id": meta.file_id, "name": meta.name} for meta in drive.list_files(folder_id)]
-        return {"folder": {"id": folder_id, "name": name}, "files": files, "existing": True}
+    def _settle(
+        self, drive: RequestDriveProtocol, folder: RequestFolder, name: str, files: list[tuple[str, str]], digest: str
+    ) -> dict[str, Any]:
+        # The folder that stays under this name decides: other content is a different request.
+        if folder.digest != digest:
+            raise ProxyRefused(409, f"requests/ already has a different folder named '{name}'")
+        if folder.complete:
+            # The same request again (a client retrying after a timeout): already delivered.
+            listed = [{"id": meta.file_id, "name": meta.name} for meta in drive.list_files(folder.folder_id)]
+            return {"folder": {"id": folder.folder_id, "name": name}, "files": listed, "existing": True}
+        # Same request, not finished (an earlier try, or the other proxy): finish it in place.
+        return self._fill_request(drive, folder.folder_id, name, files, own=False)
 
     def _fill_request(
-        self, drive: RequestDriveProtocol, folder_id: str, name: str, files: list[tuple[str, str]]
+        self, drive: RequestDriveProtocol, folder_id: str, name: str, files: list[tuple[str, str]], *, own: bool
     ) -> dict[str, Any]:
-        written: list[dict[str, str]] = []
+        present = {} if own else {meta.name: meta.file_id for meta in drive.list_files(folder_id)}
+        result = [{"id": file_id, "name": file_name} for file_name, file_id in present.items()]
         try:
             for file_name, text in files:
+                if file_name in present:
+                    continue
                 mime = _REQUEST_FILE_TYPES[Path(file_name).suffix.lower()]
-                written.append({"id": drive.upload_text(file_name, folder_id, text, mime), "name": file_name})
+                result.append({"id": drive.upload_text(file_name, folder_id, text, mime), "name": file_name})
             drive.set_properties(folder_id, {_COMPLETE_PROPERTY: "1"})
         except Exception:
-            # Upstream reads every folder in requests/ as a request; a half-written one must not stay there.
-            self._trash_quietly(drive, folder_id)
+            # Upstream reads every folder in requests/ as a request; a half-written one of ours must not stay
+            # there. A folder found in place is left for the next try to finish.
+            if own:
+                self._trash_quietly(drive, folder_id)
             raise
-        return {"folder": {"id": folder_id, "name": name}, "files": written}
+        return {"folder": {"id": folder_id, "name": name}, "files": result}
 
     @staticmethod
     def _trash_quietly(drive: RequestDriveProtocol, folder_id: str) -> None:
@@ -846,18 +867,21 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
     do_GET = do_PUT = do_PATCH = do_DELETE = do_HEAD = _not_post  # noqa: N815
 
-    def _discard_body(self) -> None:
+    def _linger(self) -> None:
+        # After answering early: closing a socket with unread bytes makes the kernel send a reset, which can
+        # destroy the answer before the client reads it. Take what already arrives for a moment, then close.
+        self.wfile.flush()
+        deadline = time.monotonic() + _LINGER_SECONDS
+        taken = 0
         try:
-            remaining = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
+            while taken < _MAX_DRAIN_BYTES and (left := deadline - time.monotonic()) > 0:
+                self.connection.settimeout(left)
+                chunk = self.connection.recv(65536)
+                if not chunk:
+                    return
+                taken += len(chunk)
+        except OSError:
             return
-        if remaining > _MAX_DRAIN_BYTES:
-            return
-        while remaining > 0:
-            chunk = self.rfile.read(min(remaining, 65536))
-            if not chunk:
-                return
-            remaining -= len(chunk)
 
     def _read_body(self) -> bytes | None:
         try:
@@ -901,10 +925,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self._refuse(404, "unknown operation")
             return
         if op == "request_create" and not self.server.guard.requests_enabled:
-            # Answer "not configured" whatever the body: a client decides on that answer, not on the body's size.
-            self._discard_body()
+            # Answer "not configured" at once, before any of the body: a client decides on that answer alone.
             self.close_connection = True
             self._refuse(403, REQUESTS_NOT_CONFIGURED, op)
+            self._linger()
             return
         raw = self._read_body()
         if raw is None:

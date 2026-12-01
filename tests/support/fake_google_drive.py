@@ -76,6 +76,7 @@ class _Item:
     markdown: str | None = None
     trashed: bool = False
     app_properties: dict[str, str] = field(default_factory=dict[str, str])
+    created_time: str = "2026-11-22T03:00:00.000Z"
 
 
 @dataclass
@@ -127,7 +128,8 @@ class FakeGoogleDrive:
 
     def _new_item(self, name: str, mime_type: str, parent: str, content: str = "") -> _Item:
         self._next_id += 1
-        item = _Item(f"created-{self._next_id}", name, mime_type, [parent], content)
+        item = _Item(f"created-{self._next_id}", name, mime_type, [parent], content,
+                     created_time=f"2026-12-01T10:{self._next_id // 60:02d}:{self._next_id % 60:02d}.000Z")
         self.items[item.file_id] = item
         return item
 
@@ -190,7 +192,7 @@ class FakeGoogleDrive:
                     item = drive._new_item(meta["name"], meta.get("mimeType", "application/octet-stream"),
                                            meta["parents"][0], content)
                     item.app_properties.update(meta.get("appProperties", {}))
-                self._json(200, {"id": item.file_id})
+                self._json(200, {"id": item.file_id, "createdTime": item.created_time})
 
             def _meta(self, item: _Item) -> dict[str, Any]:
                 meta: dict[str, Any] = {
@@ -199,6 +201,7 @@ class FakeGoogleDrive:
                     "mimeType": item.mime_type,
                     "modifiedTime": item.modified_time,
                     "parents": list(item.parents),
+                    "createdTime": item.created_time,
                 }
                 if item.app_properties:
                     meta["appProperties"] = dict(item.app_properties)

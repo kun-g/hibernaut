@@ -1,8 +1,10 @@
 import json
 import os
 import shutil
+import socket
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -131,3 +133,22 @@ def test_a_proxy_without_requests_answers_not_configured_whatever_the_body(setup
 
     assert (status, got) == (403, {"error": REQUESTS_NOT_CONFIGURED})
     assert [it.name for it in google.children("requests")] == ["README.md"]
+
+
+def test_a_proxy_without_requests_answers_before_reading_the_body(setup):
+    _, start, _, _ = setup
+    url = urllib.parse.urlsplit(start(None))
+    # Headers promise 2 MiB; only a few bytes follow. Waiting for the body would never answer.
+    head = (f"POST {url.path} HTTP/1.1\r\nHost: {url.netloc}\r\nAuthorization: Bearer {CLIENT_TOKEN}\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {2 * 1024 * 1024}\r\n\r\n").encode()
+    with socket.create_connection((url.hostname, url.port), timeout=3) as sock:
+        sock.sendall(head + b'{"name": "2026-12-01-x", "files": [')
+        reply = b""
+        while b"\r\n\r\n" not in reply or not reply.rstrip().endswith(b"}"):
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            reply += chunk
+    status_line, _, rest = reply.partition(b"\r\n")
+    assert status_line.startswith(b"HTTP/1.0 403") or status_line.startswith(b"HTTP/1.1 403"), reply
+    assert json.loads(rest.split(b"\r\n\r\n", 1)[1]) == {"error": REQUESTS_NOT_CONFIGURED}
