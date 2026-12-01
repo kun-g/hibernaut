@@ -75,3 +75,38 @@ def test_config_reads_the_list_and_rejects_bad_ids(tmp_path):
     cfg.write_text(base + f'source_folder_ids = "{DEV}"\n')
     with pytest.raises(ValueError, match="source_folder_ids"):
         load_proxy_config(cfg)
+
+
+def test_a_list_only_admits_its_folders_not_the_sources_root():
+    drive = _drive()
+    drive.folder("sources", "sources", parent="queue")
+    drive.folder("proj", "proj", parent="sources")
+    drive.file("code", "proj.zip", b"zip", "proj", "2026-12-01")
+    guard = DriveQueueGuard(drive, root_folder_id="queue", sources_folder_id="sources", source_folder_ids=(DEV,))
+
+    with pytest.raises(ProxyRefused) as by_id:
+        guard.source_folder({"folder_id": "proj"})
+    with pytest.raises(ProxyRefused) as by_name:
+        guard.source_folder({"name": "proj"})
+    with pytest.raises(ProxyRefused) as download:
+        guard.download_source({"folder_id": "proj", "file_id": "code"})
+
+    assert (by_id.value.status, by_name.value.status, download.value.status) == (403, 403, 403)
+    assert drive.downloads == []
+
+
+def test_the_list_and_allow_any_cannot_be_combined(tmp_path):
+    with pytest.raises(ValueError, match="allow_any_source_folder"):
+        DriveQueueGuard(_drive(), root_folder_id="queue", allow_any_source_folder=True, source_folder_ids=(DEV,))
+
+    key = tmp_path / "sa.json"
+    key.write_text("{}")
+    token = tmp_path / "client.token"
+    token.write_text("x" * 32)
+    key.chmod(0o600)
+    token.chmod(0o600)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(f'root_folder_id = "queue"\nservice_account_key_file = "{key}"\nclient_token_file = "{token}"\n'
+                   f'allow_any_source_folder = true\nsource_folder_ids = ["{DEV}"]\n')
+    with pytest.raises(ValueError, match="allow_any_source_folder"):
+        load_proxy_config(cfg)

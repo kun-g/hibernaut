@@ -303,6 +303,11 @@ def _drive_id(args: Mapping[str, Any], key: str) -> str:
     return value
 
 
+# A list narrows source reads to its folders; combined with allow_any_source_folder it would widen them instead.
+_EXCLUSIVE_SOURCES = "source_folder_ids and allow_any_source_folder cannot both be set: choose one"
+_NOT_LISTED = "only the folders in source_folder_ids can be read"
+
+
 class DriveQueueGuard:
     OPS = ("subfolders", "list", "meta", "read", "append", "move", "download", "source_folder", "source_download")
 
@@ -325,6 +330,8 @@ class DriveQueueGuard:
         max_append_bytes: int = 256 * 1024,
         max_download_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
     ) -> None:
+        if allow_any_source_folder and source_folder_ids:
+            raise ValueError(_EXCLUSIVE_SOURCES)
         self._drive = drive
         self._root = root_folder_id
         self._explicit = (pending_folder_id, in_progress_folder_id, done_folder_id, failed_folder_id)
@@ -396,8 +403,9 @@ class DriveQueueGuard:
     def _source_folder_meta(self, args: Mapping[str, Any], excluded: set[str]) -> tuple[str, str]:
         if "folder_id" in args:
             folder_id = _drive_id(args, "folder_id")
-            listed = folder_id in self._source_folder_ids
-            root = None if self._allow_any_source_folder or listed else self._sources_root()
+            if self._source_folder_ids and folder_id not in self._source_folder_ids:
+                raise ProxyRefused(403, _NOT_LISTED)
+            root = None if self._allow_any_source_folder or self._source_folder_ids else self._sources_root()
             try:
                 meta = self._drive.get_file_meta(folder_id)
             except urllib.error.HTTPError as exc:
@@ -412,6 +420,8 @@ class DriveQueueGuard:
                 raise ProxyRefused(403, "folder is not directly inside the sources folder")
             folder_id, name = meta.file_id, meta.name
         else:
+            if self._source_folder_ids:
+                raise ProxyRefused(403, _NOT_LISTED)
             root = self._sources_root()
             name = args.get("name")
             if not isinstance(name, str) or not name.strip():
@@ -764,6 +774,8 @@ def load_proxy_config(path: str | Path) -> DriveProxyConfig:
         isinstance(i, str) and _DRIVE_ID.fullmatch(i) for i in cast(list[object], listed)
     ):
         raise ValueError("source_folder_ids must be a list of Drive folder IDs")
+    if allow_any and listed:
+        raise ValueError(_EXCLUSIVE_SOURCES)
 
     ids: dict[str, str] = {}
     for key in ("root_folder_id", "pending_folder_id", "in_progress_folder_id", "done_folder_id", "failed_folder_id",
