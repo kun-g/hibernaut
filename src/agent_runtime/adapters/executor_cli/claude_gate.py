@@ -12,6 +12,7 @@
 # and stderr, prints nothing on the command's stdout, and becomes the command, which that wrapper then supervises.
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Generator
 from pathlib import Path
 from typing import Any, cast
 
@@ -123,39 +125,79 @@ def claude_config_file(env: dict[str, str]) -> Path:
     return Path(config_dir or home, f".claude{suffix}.json")
 
 
-def trust_folder(config: Path, folder: Path) -> str:
+# Claude Code guards its config with proper-lockfile: `mkdir <config>.lock`, a lock older than 10 s is stale and may be
+# taken over (its holder refreshes the mtime every 5 s). Taking the same lock keeps a running session's save and this
+# one from overwriting each other; inside it the file is read again, so neither side's keys are lost.
+LOCK_STALE_SECONDS = 10.0
+LOCK_TIMEOUT_SECONDS = 15.0
+
+
+class ConfigLockBusy(Exception):
+    pass
+
+
+@contextlib.contextmanager
+def config_lock(config: Path, *, timeout: float = LOCK_TIMEOUT_SECONDS) -> Generator[None]:
+    lock = config.with_name(f"{config.name}.lock")
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            os.mkdir(lock)
+            break
+        except FileExistsError:
+            try:
+                stale = time.time() - lock.stat().st_mtime > LOCK_STALE_SECONDS
+            except FileNotFoundError:
+                continue
+            if stale:
+                with contextlib.suppress(OSError):
+                    os.rmdir(lock)
+                continue
+            if time.monotonic() >= deadline:
+                raise ConfigLockBusy(f"{lock} held for over {timeout:g}s") from None
+            time.sleep(0.02)
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            os.rmdir(lock)
+
+
+def trust_folder(config: Path, folder: Path, *, timeout: float = LOCK_TIMEOUT_SECONDS) -> str:
     # Marks the folder trusted, as Orca does for the agents it launches itself. Claude Code on Linux asks about every
     # new worktree (a trusted parent does not count), and an unanswered prompt keeps the session from ever registering.
     keys = list(dict.fromkeys([os.path.abspath(folder), os.path.realpath(folder)]))
-    try:
-        raw: object = json.loads(config.read_text(encoding="utf-8"))
-        mode = config.stat().st_mode & 0o777
-    except FileNotFoundError:
-        raw, mode = {}, 0o600
-    if not isinstance(raw, dict):
-        return "refused"
-    data = cast(dict[str, Any], raw)
-    projects: object = data.get("projects", {})
-    if not isinstance(projects, dict):
-        return "refused"
-    entries = cast(dict[str, Any], projects)
-    if any(isinstance(entries.get(k), dict) and entries[k].get("hasTrustDialogAccepted") is True for k in keys):
-        return "unchanged"
-    for key in keys:
-        entry = entries.get(key)
-        entries[key] = {**entry, "hasTrustDialogAccepted": True} if isinstance(entry, dict) else {"hasTrustDialogAccepted": True}
-    data["projects"] = entries
-    # Same directory and mode, then one rename: a running Claude Code never reads a half-written file.
-    tmp = config.with_name(f"{config.name}.hibernaut-{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(json.dumps(data, indent=2) + "\n")
-        os.chmod(tmp, mode)
-        os.replace(tmp, config)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    with config_lock(config, timeout=timeout):
+        try:
+            raw: object = json.loads(config.read_text(encoding="utf-8"))
+            mode = config.stat().st_mode & 0o777
+        except FileNotFoundError:
+            raw, mode = {}, 0o600
+        if not isinstance(raw, dict):
+            return "refused"
+        data = cast(dict[str, Any], raw)
+        projects: object = data.get("projects", {})
+        if not isinstance(projects, dict):
+            return "refused"
+        entries = cast(dict[str, Any], projects)
+        if any(isinstance(entries.get(k), dict) and entries[k].get("hasTrustDialogAccepted") is True for k in keys):
+            return "unchanged"
+        for key in keys:
+            entry = entries.get(key)
+            entries[key] = ({**entry, "hasTrustDialogAccepted": True} if isinstance(entry, dict)
+                            else {"hasTrustDialogAccepted": True})
+        data["projects"] = entries
+        # Same directory and mode, then one rename: a reader never sees a half-written file.
+        tmp = config.with_name(f"{config.name}.hibernaut-{os.getpid()}-{threading.get_ident()}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(json.dumps(data, indent=2) + "\n")
+            os.chmod(tmp, mode)
+            os.replace(tmp, config)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     return "granted"
 
 
@@ -163,7 +205,7 @@ def _trust(env: dict[str, str], folder: Path) -> None:
     config = claude_config_file(env)
     try:
         result = trust_folder(config, folder)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, ConfigLockBusy) as exc:
         result = f"failed ({type(exc).__name__}: {exc})"
     if result != "unchanged":
         # Not fatal: without trust Claude Code shows its prompt and Hibernaut reports that it never registered.

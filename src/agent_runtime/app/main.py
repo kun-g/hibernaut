@@ -71,7 +71,7 @@ from agent_runtime.adapters.executor_cli.reclaim_sweep import (
     SweepTarget,
     WorktreeReclaimSweeper,
 )
-from agent_runtime.adapters.executor_cli.worktree import ReclaimResult
+from agent_runtime.adapters.executor_cli.worktree import ReclaimResult, task_worktree_refusal
 from agent_runtime.adapters.storage_sqlite.workspaces import WorkspaceRecord
 from agent_runtime.adapters.executor_cli.peer import DeveloperPeerResolver, registry_dirs
 from agent_runtime.adapters.executor_cli.claude_code import ClaudeCodeError
@@ -1253,7 +1253,10 @@ def build_daemon_from_config(
         # Instantiate all configured [executors.<id>] per project so AgentWorker can sticky-route.
         # Role executors are rebuilt with each config reload, so the next run uses the new profile and launcher.
         terminal_bindings = SQLiteTerminalBindingStore(daemon.db)
-        terminal_runner = OrcaVisibleRunner(bindings=terminal_bindings)
+        def _trust_check(workdir: Path) -> str | None:
+            return task_worktree_refusal(daemon.workspaces, workdir)
+
+        terminal_runner = OrcaVisibleRunner(bindings=terminal_bindings, trust_check=_trust_check)
 
         def _notify(inbox_id: str, text: str) -> None:
             daemon.outbox.enqueue(inbox_id, text, metadata={"kind": "peer_notice"})
@@ -1263,7 +1266,7 @@ def build_daemon_from_config(
 
         # Projects with handoff = "peer" share one runner; the receiver's inbox and cursor live outside any Run.
         peer_runner = OrcaVisibleRunner(
-            bindings=terminal_bindings, notify=_notify,
+            bindings=terminal_bindings, notify=_notify, trust_check=_trust_check,
             peer=PeerHandoff(config.peer, SQLitePeerMailbox(daemon.db, config.peer.receiver)),
         )
         cli_terminal = OrcaCommandTerminal()

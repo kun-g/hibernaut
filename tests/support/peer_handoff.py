@@ -247,7 +247,7 @@ class PeerCase(unittest.IsolatedAsyncioTestCase):
                   "register_timeout": 5.0, "exit_timeout": 5.0, **overrides}
         return PeerHandoffConfig(**values)
 
-    def make_runner(self, db: SQLiteDatabase | None = None, **overrides) -> OrcaVisibleRunner:
+    def make_runner(self, db: SQLiteDatabase | None = None, *, trust_check=None, **overrides) -> OrcaVisibleRunner:
         db = db or self.db
         config = self.config(**overrides)
         return OrcaVisibleRunner(
@@ -255,6 +255,7 @@ class PeerCase(unittest.IsolatedAsyncioTestCase):
             handoff_root=self.root / "handoff",
             peer=PeerHandoff(config, SQLitePeerMailbox(db, config.receiver)),
             notify=lambda inbox, text: self.notes.append((inbox, text)),
+            trust_check=trust_check,
         )
 
     def profile(self) -> ClaudeCodeProfile:

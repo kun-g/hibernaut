@@ -294,6 +294,11 @@ def terminal_title(executor_id: str, role: str, subject: str) -> str:
     return f"{who} · {subject}"
 
 
+def _marks_trust() -> bool:
+    # Claude Code asks about every new worktree on Linux; on the Mac it has not asked about hb's.
+    return sys.platform.startswith("linux")
+
+
 def session_gate(profile: ClaudeCodeProfile, *, unset_extra: Sequence[str] = ()) -> dict[str, Any]:
     # What claude_gate.py needs to set the environment and check the session the launcher would open.
     launcher = profile.launcher
@@ -330,8 +335,12 @@ class OrcaVisibleRunner:
         liveness_interval: float = 5.0,
         peer: PeerHandoff | None = None,
         notify: Callable[[str, str], None] | None = None,
+        trust_check: Callable[[Path], str | None] | None = None,
     ) -> None:
         self._bindings = bindings
+        # Linux only: why a workdir must not be marked trusted for Claude Code (None: it is a Hibernaut task worktree).
+        # Without a check nothing is marked.
+        self._trust_check = trust_check
         self._roots = list(transcript_roots) if transcript_roots is not None else None
         self._poll_interval = poll_interval
         self._handoff_root = handoff_root or Path(tempfile.gettempdir()) / "hibernaut-handoff"
@@ -773,10 +782,16 @@ class OrcaVisibleRunner:
                      *(("--", instruction) if instruction is not None else ())],
             "status": str(turn / "gate-status.json"),
         }
-        if sys.platform.startswith("linux"):
+        if _marks_trust():
             # Claude Code on Linux prompts for every new worktree, and the prompt blocks the session (claude_gate.py).
-            # The Mac's Claude Code has not asked for hb's worktrees, so its config is left alone there.
-            spec["trust"] = str(workdir)
+            # The Mac's Claude Code has not asked for hb's worktrees, so its config is left alone there. Only a
+            # worktree Hibernaut made for a task is marked; an explicitly given directory never is.
+            refusal = ("no check of Hibernaut's worktrees is configured" if self._trust_check is None
+                       else await asyncio.to_thread(self._trust_check, workdir))
+            if refusal is None:
+                spec["trust"] = str(workdir)
+            else:
+                _log.warning("not marking %s trusted for Claude Code: %s", workdir, refusal)
         lease = _new_lease()
         spec["lease"] = str(lease)
         spec_path = turn / "gate.json"

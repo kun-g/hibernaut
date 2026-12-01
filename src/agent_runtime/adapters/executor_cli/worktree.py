@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -89,6 +90,31 @@ def derive_worktree_names(
     while f"{dir_name}-{counter}" in existing_dir_names:
         counter += 1
     return f"{dir_name}-{counter}", f"{branch_name}-{counter}"
+
+
+def task_worktree_refusal(
+    store: SQLiteWorkspaceStore, workdir: str | Path, runner: CommandRunner | None = None
+) -> str | None:
+    # Why workdir is not a worktree Hibernaut made for one of its tasks, or None when it is. Such a worktree has a
+    # ready workspace record at exactly this path, an hb-* directory on an hb/* branch outside the primary checkout,
+    # and git registers it as that branch's worktree where hb created it (Orca's or hb's worktree root).
+    path = Path(os.path.realpath(workdir))
+    records = [r for r in store.list_all() if r.status == "ready" and Path(os.path.realpath(r.workdir)) == path]
+    if not records:
+        return f"{path} is not the worktree of a Hibernaut task (no ready workspace record)"
+    record = records[0]
+    primary = Path(os.path.realpath(record.repo_checkout))
+    if path == primary or primary in path.parents or not path.name.startswith("hb-") or not record.branch.startswith("hb/"):
+        return f"{path} is not a managed hb-* worktree of {primary} (branch {record.branch!r})"
+    listed = (runner or _default_runner)(["git", "worktree", "list", "--porcelain", "-z"], primary)
+    if listed.returncode != 0:
+        return f"cannot list the worktrees of {primary}: {listed.stderr.strip()}"
+    for entry in listed.stdout.split("\0\0"):
+        fields = dict(field.split(" ", 1) for field in entry.split("\0") if " " in field)
+        if fields.get("branch") == f"refs/heads/{record.branch}" and "worktree" in fields:
+            if Path(os.path.realpath(fields["worktree"])) == path:
+                return None
+    return f"git in {primary} does not list {path} as the worktree of {record.branch!r}"
 
 
 class OrcaWorktreeManager:
