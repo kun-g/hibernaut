@@ -118,7 +118,18 @@ class SQLiteLedgerStore:
                 self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.execute("PRAGMA foreign_keys=ON")
-            self._conn.executescript(_DDL)
+            # A complete schema needs no writer lock. Begin inside executescript, which
+            # would otherwise commit a transaction started by the caller.
+            try:
+                with self._conn:
+                    self._conn.executescript("BEGIN;\n" + _DDL)
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_BUSY_SNAPSHOT):
+                    raise
+                # A missing object needs a write; another writer can prevent the read
+                # snapshot from upgrading. Retry the rolled-back batch with the lock first.
+                with self._conn:
+                    self._conn.executescript("BEGIN IMMEDIATE;\n" + _DDL)
 
     @property
     def db_path(self) -> str:
