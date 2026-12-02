@@ -31,16 +31,23 @@ class SuggestionStore:
             db.execute("DELETE FROM handled WHERE at <= ?", (now - timedelta(days=14).total_seconds(),))
             db.executemany("INSERT INTO handled (line, at) VALUES (?, ?)", [(line, now) for line in lines])
 
-    def take_report(self, day: str) -> list[str] | None:
-        # The handled lines for the report of day, once: None when that day's report was already taken.
+    def reported(self, day: str) -> bool:
+        with closing(sqlite3.connect(self._path)) as db:
+            return db.execute("SELECT 1 FROM reports WHERE day = ?", (day,)).fetchone() is not None
+
+    def handled_lines(self) -> tuple[int, list[str]]:
+        # (the last row read, the handled lines not yet in a delivered report); read only.
+        with closing(sqlite3.connect(self._path)) as db:
+            rows = db.execute("SELECT id, line FROM handled ORDER BY id").fetchall()
+        return (int(rows[-1][0]) if rows else 0), [str(row[1]) for row in rows]
+
+    def mark_reported(self, day: str, upto: int) -> None:
+        # Only once the report is in the Outbox: until then the day stays open and its lines stay for a resend.
+        # Lines logged after the report was read (above upto) wait for the next one.
         with closing(sqlite3.connect(self._path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            claimed = db.execute("INSERT INTO reports VALUES (?, ?) ON CONFLICT(day) DO NOTHING", (day, self._clock()))
-            if not claimed.rowcount:
-                return None
-            lines = [str(row[0]) for row in db.execute("SELECT line FROM handled ORDER BY id")]
-            db.execute("DELETE FROM handled")
-            return lines
+            db.execute("INSERT INTO reports VALUES (?, ?) ON CONFLICT(day) DO NOTHING", (day, self._clock()))
+            db.execute("DELETE FROM handled WHERE id <= ?", (upto,))
 
     def publish(self, suggestions: Sequence[tuple[str, str]]) -> None:
         if not suggestions:

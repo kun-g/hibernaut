@@ -25,7 +25,7 @@ from agent_runtime.adapters.executor_cli.orca import (
     session_gate,
     terminal_title,
 )
-from agent_runtime.adapters.executor_cli.look_around_report import LookAroundReporter
+from agent_runtime.adapters.executor_cli.look_around_report import LookAroundReporter, MorningReport
 from agent_runtime.adapters.executor_cli.look_around_triage import TriageResult
 from agent_runtime.adapters.executor_cli.process import ProcessTimeout, is_approval
 from agent_runtime.adapters.executor_cli.role_skills import builtin_skill
@@ -344,6 +344,8 @@ class StewardExecutor:
         self._scope = scope
         self._group = group
         self._release = release
+        # event_id -> the morning report its look-around returned, until the Outbox has it.
+        self._reports: dict[str, MorningReport] = {}
 
     @property
     def executor_id(self) -> str:
@@ -386,7 +388,17 @@ class StewardExecutor:
             scope.publish_suggestions(suggestions)
         if scope.report is None or caps.is_interrupted():
             return None
-        return await asyncio.to_thread(scope.report.report, triage)
+        report = await asyncio.to_thread(scope.report.report, triage)
+        if report is None:
+            return None
+        self._reports[event.event_id] = report
+        return report.text
+
+    def report_delivered(self, event: Event) -> None:
+        report = self._reports.pop(event.event_id, None)
+        scope = self._scope
+        if report is not None and scope is not None and scope.report is not None:
+            scope.report.delivered(report)
 
     async def advise(self, event: Event, caps: RunCapabilities) -> tuple[str, str, str]:
         directory = self._directory(event.inbox_id)

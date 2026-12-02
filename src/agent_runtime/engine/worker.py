@@ -1731,6 +1731,12 @@ class AgentWorker:
             returned=returned,
             task_held=held is not None and bool(held_fields), consultation=consultation,
         )
+        if inspection and isinstance(outcome, Emit) and isinstance(executor, LookAroundPort):
+            # Only now is the report in the Outbox; a Run lost before this point leaves it due again.
+            try:
+                await asyncio.to_thread(executor.report_delivered, batch[0])
+            except Exception:  # noqa: BLE001
+                logging.getLogger(__name__).warning("Look-around report not confirmed; it is sent again", exc_info=True)
         all_done_ids = batch_ids + [evt.event_id for evt in folded_events]
         if final_session_id is not None and final_session_id != active_session.session_id:
             self._inbox.bind_session(all_done_ids, final_session_id)

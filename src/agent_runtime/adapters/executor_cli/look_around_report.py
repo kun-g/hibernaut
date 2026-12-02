@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, time
 
 from agent_runtime.adapters.executor_cli.look_around_triage import ForDecision, TriageResult
@@ -23,10 +24,18 @@ def render_report(day: str, handled: Sequence[str], decisions: Sequence[ForDecis
     return "\n".join(lines)
 
 
+@dataclass(frozen=True, slots=True)
+class MorningReport:
+    day: str
+    text: str
+    # The last handled row it lists.
+    upto: int
+
+
 class LookAroundReporter:
-    # The morning report of the look-around: due from `at` (a time of day with its UTC offset) on, taken once per day
-    # in that offset by the first look-around at or after it. What the look-around handled meanwhile is kept until
-    # then, so the report covers every round since the last one.
+    # The morning report of the look-around: due from `at` (a time of day with its UTC offset) on, once per day in
+    # that offset. report() only reads; the day counts as reported, and its handled lines go, only with delivered(),
+    # after the report is in the Outbox. A report lost before that is made again by the next look-around.
     def __init__(self, store: SuggestionStore, at: time, *, clock: Callable[[], datetime] = _now) -> None:
         if at.tzinfo is None:
             raise ValueError("the report time needs a UTC offset")
@@ -38,13 +47,16 @@ class LookAroundReporter:
         if result.handled:
             self._store.log_handled([h.line() for h in result.handled])
 
-    def report(self, result: TriageResult) -> str | None:
+    def report(self, result: TriageResult) -> MorningReport | None:
         now = self._clock().astimezone(self._at.tzinfo)
         if now.time() < self._at.replace(tzinfo=None):
             return None
         day = now.date().isoformat()
-        handled = self._store.take_report(day)
-        if handled is None:
+        if self._store.reported(day):
             return None
+        upto, handled = self._store.handled_lines()
         suggestions = [f"{s['title']}：{s['detail']}" for s in self._store.active()]
-        return render_report(day, handled, result.decisions, [*result.notes, *suggestions])
+        return MorningReport(day, render_report(day, handled, result.decisions, [*result.notes, *suggestions]), upto)
+
+    def delivered(self, report: MorningReport) -> None:
+        self._store.mark_reported(report.day, report.upto)
