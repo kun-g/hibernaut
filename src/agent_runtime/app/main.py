@@ -86,6 +86,7 @@ from agent_runtime.adapters.executor_whitebox import (
     RuleBasedDemoLLM,
     WhiteboxExecutor,
 )
+from agent_runtime.adapters.autonomous_node import AutonomousNodeDaemon
 from agent_runtime.adapters.memory_bridge import (
     DEFAULT_GC_INTERVAL_SECONDS,
     MemoryControlPlane,
@@ -1566,6 +1567,7 @@ def build_daemon_from_config(
             return built
 
         executors_by_project: dict[str, dict[str, ExecutorPort]] = {}
+        host_autonomous_executors: dict[str, dict[str, ExecutorPort]] = {}
         wt_mgr_by_project: dict[str, OrcaWorktreeManager] = {}
         for proj in config.projects.values():
             wt_mgr = OrcaWorktreeManager(
@@ -1597,11 +1599,46 @@ def build_daemon_from_config(
                 for exec_name in config.runner.executors:
                     executors_by_project[proj.name][exec_name] = daemon.runner.bridge(
                         exec_name, proj, host_slots=limiter)
-            executors_by_project[proj.name].update(_role_executors(
+            role_execs = _role_executors(
                 wt_mgr,
                 None if proj.terminal_backend == "orca" else f"project '{proj.name}' has terminal_backend = \"none\"",
                 proj,
-            ))
+            )
+            executors_by_project[proj.name].update(role_execs)
+            if daemon.runner is not None and config.runner.autonomous.roles:
+                local_auto: dict[str, ExecutorPort] = {}
+                for role_name in config.runner.autonomous.roles:
+                    if role_name in role_execs:
+                        local_auto[role_name] = role_execs[role_name]
+                        role_cfg = config.roles.get(role_name)
+                        bridge = daemon.runner.autonomous_bridge(
+                            role_name,
+                            proj,
+                            interactive=bool(role_cfg.interactive) if role_cfg is not None else False,
+                        )
+                        if bridge is not None:
+                            executors_by_project[proj.name][role_name] = bridge
+                if local_auto:
+                    host_autonomous_executors[proj.name] = local_auto
+
+        if (
+            daemon.runner is not None
+            and config.runner.autonomous.roles
+            and config.runner.autonomous.include_host_node
+            and host_autonomous_executors
+        ):
+            host_runner_id = config.runner.runner_id if config.runner.runner_id != "local" else "host"
+            host_surface = "orca" if any(p.terminal_backend == "orca" for p in config.projects.values()) else "none"
+            daemon.runner.attach_host_autonomous_node(
+                AutonomousNodeDaemon(
+                    runner_id=host_runner_id,
+                    max_concurrent=config.runner.max_concurrent or config.runtime.max_concurrency,
+                    executors_by_project=host_autonomous_executors,
+                    worktree_backend=config.runner.worktree_backend,
+                    interactive_surface=host_surface,
+                    state_dir=(Path(config.runner.state_dir) if config.runner.state_dir else None),
+                )
+            )
 
         default_mgr = OrcaWorktreeManager(
             workspace_store=daemon.workspaces,

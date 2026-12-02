@@ -1,0 +1,28 @@
+# Example configuration for a v2.0 Autonomous Execution Node (Mac Mini / MBP).
+# Start with:
+#   python -m agent_runtime.app.autonomous_node --config autonomous-node.toml --check
+#   python -m agent_runtime.app.autonomous_node --config autonomous-node.toml
+
+[runner]
+runner_id = "mm5-auto"
+max_concurrent = 2
+worktree_backend = "orca"        # "orca" or "git"
+interactive_surface = "orca"     # "orca" or "none"
+state_dir = "./state/mm5-auto"
+
+[runner.labels]
+machine = "mac-mini"
+role = "autonomous-sde"
+
+[relay]
+# Direct TLS over Tailscale/private network, or ws://127.0.0.1:<port>/ws/runner over SSH tunnel.
+url = "wss://100.64.0.10:8780/ws/runner"
+token_file = "./secrets/mm5-auto.token"
+ca_file = "./secrets/relay-ca.pem"
+
+[hibernaut]
+# Local hibernaut.toml defining [projects.*], [executors.*], reviewers, and [projects.*.delivery].
+config_path = "./hibernaut.toml"
+# Optional filters; omit or leave empty to expose all configured projects / SDE roles.
+projects = []
+roles = []

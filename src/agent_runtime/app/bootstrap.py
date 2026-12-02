@@ -38,6 +38,8 @@ from agent_runtime.adapters.storage_sqlite import (
     SQLiteTimerAdapter,
 )
 from agent_runtime.adapters.executor_cli.remote_dev import RemoteDevelopment
+from agent_runtime.adapters.autonomous_bridge import AutonomousRunnerBridge
+from agent_runtime.adapters.autonomous_node import AutonomousNodeDaemon
 from agent_runtime.adapters.runner_bridge import HostSlots, RunnerExecutorBridge
 from agent_runtime.app.config import (
     CollaborationConfig,
@@ -205,6 +207,25 @@ class RunnerHandle:
                                  timeout_seconds=sde.timeout_seconds, node_wait_seconds=self._link.node_wait_seconds,
                                  bash=sde.bash)
 
+    def autonomous_bridge(
+        self, executor_id: str, project: ProjectConfig, *, interactive: bool = False,
+    ) -> AutonomousRunnerBridge | None:
+        if not self._nodes or executor_id not in self._link.autonomous.roles:
+            return None
+        auto = self._link.autonomous
+        return AutonomousRunnerBridge(
+            runner=self._port,
+            executor_id=executor_id,
+            project_key=project.name,
+            timeout_seconds=auto.timeout_seconds,
+            node_wait_seconds=self._link.node_wait_seconds,
+            node_wait_retry_seconds=auto.node_wait_retry_seconds,
+            interactive=interactive,
+        )
+
+    def attach_host_autonomous_node(self, daemon: AutonomousNodeDaemon) -> None:
+        pass
+
     def apply(self, config: HibernautConfig) -> None:
         pass
 
@@ -291,6 +312,7 @@ class RelayRunnerHandle(RunnerHandle):
         )
         self._address: tuple[str, int] | None = None
         self._bind_retry: asyncio.Task[None] | None = None
+        self._host_autonomous: AutonomousNodeDaemon | None = None
         self._fallback_daemon = _fallback_daemon(config) if link.fallback_command else None
         fallback = (
             InProcessRunnerClient(self._fallback_daemon, caller_id=RUNNER_CALLER_ID, bound_namespace=RUNNER_NAMESPACE)
@@ -298,6 +320,13 @@ class RelayRunnerHandle(RunnerHandle):
             else None
         )
         super().__init__(link, self._hub, fallback, nodes=True)
+
+    def attach_host_autonomous_node(self, daemon: AutonomousNodeDaemon) -> None:
+        if self._host_autonomous is not None:
+            self._hub.unregister_local_node(self._host_autonomous.capabilities_sync().runner_id)
+            self._host_autonomous.close()
+        self._host_autonomous = daemon
+        self._hub.register_local_node(daemon)
 
     def apply(self, config: HibernautConfig) -> None:
         if self._fallback_daemon is not None:
@@ -352,6 +381,10 @@ class RelayRunnerHandle(RunnerHandle):
         self._address = None
         await self._hub.stop()
         self._affinity.close()
+        if self._host_autonomous is not None:
+            self._hub.unregister_local_node(self._host_autonomous.capabilities_sync().runner_id)
+            self._host_autonomous.close()
+            self._host_autonomous = None
         if self._fallback_daemon is not None:
             self._fallback_daemon.close()
 

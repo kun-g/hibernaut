@@ -1,0 +1,340 @@
+# Serialization for v2.0 Autonomous Runner Nodes (Control Hub <-> Autonomous Execution Node).
+# Keeps Runner protocol business-agnostic (src/runner never imports agent_runtime) by carrying
+# Events, SessionRef, RunOutcome (Emit / Suspend / Silent), and Suspend checkpoints as JSON dicts.
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Final, cast
+
+from agent_runtime.core.models import (
+    DeliveryOutcome,
+    DeliveryState,
+    Emit,
+    EmitStatus,
+    Event,
+    EventStatus,
+    MergeHold,
+    RunOutcome,
+    RunTelemetry,
+    SessionRef,
+    SessionStatus,
+    Silent,
+    Suspend,
+)
+
+AUTONOMOUS_ENVELOPE_KEY: Final = "autonomous_envelope"
+AUTONOMOUS_OUTCOME_KEY: Final = "autonomous_outcome"
+AUTONOMOUS_CHECKPOINT_KIND: Final = "autonomous_checkpoint"
+
+
+@dataclass(frozen=True, slots=True)
+class AutonomousCheckpoint:
+    # Stored in Hub SQLite SessionRef.checkpoint when an autonomous node suspends (N1-A) or is offline.
+    # Preserves the exact runner_id so resumed turns return strictly to the original node with its inner checkpoint.
+    work_key: str
+    runner_id: str | None = None
+    inner_checkpoint: str | None = None
+    inner_executor_session_id: str | None = None
+    pending_request_id: str | None = None
+    waiting_node: bool = False
+    pending_events: tuple[Event, ...] = ()
+
+    def dump(self) -> str:
+        return json.dumps(
+            {
+                "kind": AUTONOMOUS_CHECKPOINT_KIND,
+                "work_key": self.work_key,
+                "runner_id": self.runner_id,
+                "inner_checkpoint": self.inner_checkpoint,
+                "inner_executor_session_id": self.inner_executor_session_id,
+                "pending_request_id": self.pending_request_id,
+                "waiting_node": self.waiting_node,
+                "pending_events": [serialize_event(e) for e in self.pending_events],
+            },
+            ensure_ascii=False,
+        )
+
+    @classmethod
+    def load(cls, raw: str | None) -> AutonomousCheckpoint | None:
+        if not raw:
+            return None
+        try:
+            parsed: object = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        data = cast(dict[str, Any], parsed)
+        if data.get("kind") != AUTONOMOUS_CHECKPOINT_KIND:
+            return None
+        work_key = data.get("work_key")
+        if not isinstance(work_key, str) or not work_key:
+            return None
+        runner_id = data.get("runner_id")
+        inner_cp = data.get("inner_checkpoint")
+        inner_sid = data.get("inner_executor_session_id")
+        req_id = data.get("pending_request_id")
+        pending: list[Mapping[str, Any]] = data.get("pending_events", [])
+        return cls(
+            work_key=work_key,
+            runner_id=runner_id if isinstance(runner_id, str) and runner_id else None,
+            inner_checkpoint=inner_cp if isinstance(inner_cp, str) else None,
+            inner_executor_session_id=inner_sid if isinstance(inner_sid, str) and inner_sid else None,
+            pending_request_id=req_id if isinstance(req_id, str) and req_id else None,
+            waiting_node=bool(data.get("waiting_node", False)),
+            pending_events=tuple(deserialize_event(e) for e in pending),
+        )
+
+
+def serialize_event(event: Event) -> dict[str, Any]:
+    return {
+        "event_id": event.event_id,
+        "inbox_id": event.inbox_id,
+        "source": event.source,
+        "external_id": event.external_id,
+        "payload": dict(event.payload),
+        "occurred_at": event.occurred_at,
+        "session_id": event.session_id,
+        "correlation_key": event.correlation_key,
+        "status": event.status,
+        "seq": event.seq,
+    }
+
+
+def deserialize_event(raw: Mapping[str, Any]) -> Event:
+    payload = raw.get("payload")
+    seq_raw = raw.get("seq")
+    return Event(
+        event_id=str(raw["event_id"]),
+        inbox_id=str(raw["inbox_id"]),
+        source=str(raw["source"]),
+        external_id=str(raw["external_id"]),
+        payload=dict(cast(Mapping[str, Any], payload)) if isinstance(payload, Mapping) else {},
+        occurred_at=str(raw["occurred_at"]),
+        session_id=str(raw["session_id"]) if isinstance(raw.get("session_id"), str) else None,
+        correlation_key=str(raw["correlation_key"]) if isinstance(raw.get("correlation_key"), str) else None,
+        status=cast(EventStatus, str(raw.get("status", "processing"))),
+        seq=int(seq_raw) if isinstance(seq_raw, int) and not isinstance(seq_raw, bool) else None,
+    )
+
+
+def serialize_session(
+    session: SessionRef | None,
+    *,
+    inner_checkpoint: str | None = None,
+    inner_executor_session_id: str | None = None,
+    pending_request_id: str | None = None,
+    work_key: str | None = None,
+) -> dict[str, Any] | None:
+    if session is None:
+        return None
+    return {
+        "session_id": session.session_id,
+        "inbox_id": session.inbox_id,
+        "correlation_key": session.correlation_key,
+        "executor_id": session.executor_id,
+        "executor_session_id": (
+            inner_executor_session_id if inner_executor_session_id is not None else session.executor_session_id
+        ),
+        "status": session.status,
+        "work_key": work_key if work_key is not None else session.work_key,
+        "checkpoint": inner_checkpoint if inner_checkpoint is not None else session.checkpoint,
+        "pending_request_id": (
+            pending_request_id if pending_request_id is not None else session.pending_request_id
+        ),
+        "updated_at": session.updated_at,
+        "parent_session_id": session.parent_session_id,
+    }
+
+
+def deserialize_session(raw: Mapping[str, Any] | None) -> SessionRef | None:
+    if raw is None:
+        return None
+    return SessionRef(
+        session_id=str(raw["session_id"]),
+        inbox_id=str(raw["inbox_id"]),
+        correlation_key=str(raw["correlation_key"]) if isinstance(raw.get("correlation_key"), str) else None,
+        executor_id=str(raw["executor_id"]) if isinstance(raw.get("executor_id"), str) else None,
+        executor_session_id=(
+            str(raw["executor_session_id"]) if isinstance(raw.get("executor_session_id"), str) else None
+        ),
+        status=cast(SessionStatus, str(raw.get("status", "active"))),
+        work_key=str(raw["work_key"]) if isinstance(raw.get("work_key"), str) else None,
+        checkpoint=str(raw["checkpoint"]) if isinstance(raw.get("checkpoint"), str) else None,
+        pending_request_id=(
+            str(raw["pending_request_id"]) if isinstance(raw.get("pending_request_id"), str) else None
+        ),
+        updated_at=str(raw["updated_at"]),
+        parent_session_id=(
+            str(raw["parent_session_id"]) if isinstance(raw.get("parent_session_id"), str) else None
+        ),
+    )
+
+
+def _serialize_telemetry(telemetry: RunTelemetry | None) -> dict[str, Any] | None:
+    if telemetry is None:
+        return None
+    return {
+        "stdout": telemetry.stdout,
+        "stderr": telemetry.stderr,
+        "exit_code": telemetry.exit_code,
+        "error_kind": telemetry.error_kind,
+        "runner_id": telemetry.runner_id,
+        "runner_log": telemetry.runner_log,
+    }
+
+
+def _deserialize_telemetry(raw: object, *, runner_id: str | None = None) -> RunTelemetry | None:
+    if not isinstance(raw, Mapping):
+        return RunTelemetry(runner_id=runner_id) if runner_id else None
+    data = cast(Mapping[str, Any], raw)
+    exit_raw = data.get("exit_code")
+    rec_runner = data.get("runner_id")
+    return RunTelemetry(
+        stdout=str(data.get("stdout", "")),
+        stderr=str(data.get("stderr", "")),
+        exit_code=exit_raw if isinstance(exit_raw, int) and not isinstance(exit_raw, bool) else None,
+        error_kind=str(data["error_kind"]) if isinstance(data.get("error_kind"), str) else None,
+        runner_id=runner_id or (rec_runner if isinstance(rec_runner, str) else None),
+        runner_log=str(data["runner_log"]) if isinstance(data.get("runner_log"), str) else None,
+    )
+
+
+def _serialize_delivery(delivery: DeliveryOutcome | None) -> dict[str, Any] | None:
+    if delivery is None:
+        return None
+    return {
+        "state": delivery.state,
+        "pr_url": delivery.pr_url,
+        "auto_merge": delivery.auto_merge,
+        "hold": delivery.hold,
+        "hold_detail": delivery.hold_detail,
+    }
+
+
+def _deserialize_delivery(raw: object) -> DeliveryOutcome | None:
+    if not isinstance(raw, Mapping):
+        return None
+    data = cast(Mapping[str, Any], raw)
+    return DeliveryOutcome(
+        state=cast(DeliveryState, str(data["state"])),
+        pr_url=str(data.get("pr_url", "")),
+        auto_merge=bool(data.get("auto_merge", False)),
+        hold=cast(MergeHold, str(data.get("hold", ""))),
+        hold_detail=str(data.get("hold_detail", "")),
+    )
+
+
+def serialize_outcome(outcome: RunOutcome) -> dict[str, Any]:
+    if isinstance(outcome, Emit):
+        return {
+            "kind": "emit",
+            "messages": list(outcome.messages),
+            "session_id": outcome.session_id,
+            "executor_session_id": outcome.executor_session_id,
+            "status": outcome.status,
+            "close_session": outcome.close_session,
+            "delivery": _serialize_delivery(outcome.delivery),
+            "telemetry": _serialize_telemetry(outcome.telemetry),
+            "chat_reply": outcome.chat_reply,
+        }
+    if isinstance(outcome, Suspend):
+        return {
+            "kind": "suspend",
+            "request_id": outcome.request_id,
+            "prompt": outcome.prompt,
+            "session_checkpoint": outcome.session_checkpoint,
+            "session_id": outcome.session_id,
+            "executor_session_id": outcome.executor_session_id,
+            "telemetry": _serialize_telemetry(outcome.telemetry),
+            "resume_after_seconds": outcome.resume_after_seconds,
+            "question_brief": outcome.question_brief,
+            "digest": outcome.digest,
+        }
+    return {
+        "kind": "silent",
+        "executor_session_id": outcome.executor_session_id,
+        "telemetry": _serialize_telemetry(outcome.telemetry),
+    }
+
+
+def deserialize_outcome(raw: Mapping[str, Any], *, runner_id: str | None = None) -> RunOutcome:
+    kind = str(raw.get("kind", ""))
+    telemetry = _deserialize_telemetry(raw.get("telemetry"), runner_id=runner_id)
+    if kind == "emit":
+        msgs_raw = raw.get("messages", [])
+        messages = tuple(str(m) for m in cast(Sequence[object], msgs_raw)) if isinstance(msgs_raw, list) else ()
+        return Emit(
+            messages=messages,
+            session_id=str(raw["session_id"]) if isinstance(raw.get("session_id"), str) else None,
+            executor_session_id=(
+                str(raw["executor_session_id"]) if isinstance(raw.get("executor_session_id"), str) else None
+            ),
+            status=cast(EmitStatus, str(raw.get("status", "done"))),
+            close_session=bool(raw.get("close_session", False)),
+            delivery=_deserialize_delivery(raw.get("delivery")),
+            telemetry=telemetry,
+            chat_reply=str(raw.get("chat_reply", "")),
+        )
+    if kind == "suspend":
+        resume_raw = raw.get("resume_after_seconds")
+        return Suspend(
+            request_id=str(raw["request_id"]),
+            prompt=str(raw.get("prompt", "")),
+            session_checkpoint=str(raw.get("session_checkpoint", "")),
+            session_id=str(raw["session_id"]) if isinstance(raw.get("session_id"), str) else None,
+            executor_session_id=(
+                str(raw["executor_session_id"]) if isinstance(raw.get("executor_session_id"), str) else None
+            ),
+            telemetry=telemetry,
+            resume_after_seconds=(
+                int(resume_raw) if isinstance(resume_raw, int) and not isinstance(resume_raw, bool) else None
+            ),
+            question_brief=str(raw["question_brief"]) if isinstance(raw.get("question_brief"), str) else None,
+            digest=bool(raw.get("digest", False)),
+        )
+    if kind == "silent":
+        return Silent(
+            executor_session_id=(
+                str(raw["executor_session_id"]) if isinstance(raw.get("executor_session_id"), str) else None
+            ),
+            telemetry=telemetry,
+        )
+    raise ValueError(f"unknown autonomous outcome kind: {kind!r}")
+
+
+def pack_envelope(
+    *,
+    events: Sequence[Event],
+    session: SessionRef | None,
+    work_key: str,
+    inner_checkpoint: str | None = None,
+    inner_executor_session_id: str | None = None,
+    pending_request_id: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "events": [serialize_event(e) for e in events],
+        "session": serialize_session(
+            session,
+            inner_checkpoint=inner_checkpoint,
+            inner_executor_session_id=inner_executor_session_id,
+            pending_request_id=pending_request_id,
+            work_key=work_key,
+        ),
+        "work_key": work_key,
+    }
+
+
+def unpack_envelope(raw: Mapping[str, Any]) -> tuple[list[Event], SessionRef | None, str]:
+    events_raw = raw.get("events", [])
+    if not isinstance(events_raw, list) or not events_raw:
+        raise ValueError("autonomous_envelope.events must be a non-empty list")
+    events = [deserialize_event(cast(Mapping[str, Any], item)) for item in cast(list[object], events_raw)]
+    session_raw = raw.get("session")
+    session = deserialize_session(cast(Mapping[str, Any], session_raw)) if isinstance(session_raw, Mapping) else None
+    work_key = str(raw.get("work_key", ""))
+    if not work_key:
+        raise ValueError("autonomous_envelope.work_key must be non-empty")
+    return events, session, work_key

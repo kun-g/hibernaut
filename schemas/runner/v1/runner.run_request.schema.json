@@ -44,6 +44,7 @@
         "expires_at": { "type": "string", "format": "date-time" }
       }
     },
+    "autonomous": { "type": "boolean", "default": false },
     "authorize_tools": { "type": "boolean" },
     "metadata": { "type": "object" }
   }

@@ -8,6 +8,8 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
+
 import ccpeer
 from ccpeer import Receiver, ReceiverConfig
 from ccpeer.__main__ import build_parser
@@ -47,6 +49,13 @@ def test_the_fingerprint_follows_the_source_files(tmp_path: Path) -> None:
     assert code_fingerprint(pkg) != before
 
 
+@pytest.fixture
+def process_start(monkeypatch):
+    # Process identity is stable throughout these reload tests. On macOS its real lookup spawns ps.
+    monkeypatch.setattr("ccpeer.receiver._proc_start", lambda _pid: "fixed-start")
+
+
+@pytest.mark.usefixtures("process_start")
 def test_a_code_change_ends_run_with_the_restart_code(tmp_path: Path) -> None:
     socks = short_socket_dir()
     try:
@@ -72,6 +81,7 @@ def test_a_code_change_ends_run_with_the_restart_code(tmp_path: Path) -> None:
         shutil.rmtree(socks, ignore_errors=True)
 
 
+@pytest.mark.usefixtures("process_start")
 def test_unchanged_code_keeps_the_receiver_serving(tmp_path: Path) -> None:
     socks = short_socket_dir()
     try:

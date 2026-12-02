@@ -309,4 +309,6 @@ class RunnerRouter:
             return False
         if req.authorize_tools and not executor.tool_authorization:
             return False
+        if req.autonomous != executor.autonomous:
+            return False
         return True

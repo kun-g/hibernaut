@@ -4,18 +4,23 @@ import asyncio
 import logging
 import ssl
 import urllib.parse
-from typing import Any, cast
+from typing import Any, Protocol, cast
 from collections.abc import Mapping
 
-from runner.daemon import RunnerDaemon
 from runner.protocol import (
     InterruptRequest,
+    InterruptResult,
     ReclaimRequest,
+    ReclaimResult,
     RunRequest,
+    RunResult,
+    RunnerCapabilities,
+    ToolAuthorizer,
     ToolCall,
     ToolDecision,
     utc_now_iso,
 )
+
 from runner.transport.ws_protocol import (
     CLOSE_NORMAL,
     CLOSE_SUPERSEDED,
@@ -27,6 +32,34 @@ from runner.transport.ws_protocol import (
     send_json,
 )
 
+
+class WorktreeKeysPort(Protocol):
+    def list_ready_work_keys(self) -> list[dict[str, str]]: ...
+
+
+class RelayDaemonPort(Protocol):
+    @property
+    def worktrees(self) -> WorktreeKeysPort: ...
+
+    def capabilities_sync(self) -> RunnerCapabilities: ...
+
+    def knows_run(self, run_id: str) -> bool: ...
+
+    async def run(
+        self,
+        req: RunRequest,
+        *,
+        caller_id: str,
+        authorizer: ToolAuthorizer | None = None,
+    ) -> RunResult: ...
+
+    async def interrupt(self, req: InterruptRequest, *, caller_id: str) -> InterruptResult: ...
+
+    def query_run(self, run_id: str, *, caller_id: str) -> RunResult | None: ...
+
+    async def reclaim_workspace(self, req: ReclaimRequest, *, caller_id: str) -> ReclaimResult: ...
+
+
 _log = logging.getLogger(__name__)
 
 
@@ -34,7 +67,7 @@ class RunnerRelayAgent:
     def __init__(
         self,
         *,
-        daemon: RunnerDaemon,
+        daemon: RelayDaemonPort,
         hub_url: str,
         token: str,
         reconnect_delays: tuple[float, ...] = (0.2, 0.5, 1.0, 2.0, 5.0),

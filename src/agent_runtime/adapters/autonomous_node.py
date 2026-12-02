@@ -1,0 +1,553 @@
+# Autonomous Execution Node daemon (v2.0: N0 + N1-A + N2-A + N3-A).
+# Implements RelayDaemonPort so RunnerRelayAgent connects this node to the Control Hub over reverse WS.
+# Inside the node, full Agents (SDEExecutor + Reviewer + PRDelivery + Orca/headless) execute locally;
+# tool/PR permissions relay to Hub PermissionPort; on Suspend the node frees its slot immediately and
+# returns the checkpoint to Hub for persistence.
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, cast
+
+from agent_runtime.adapters.autonomous_protocol import (
+    AUTONOMOUS_ENVELOPE_KEY,
+    AUTONOMOUS_OUTCOME_KEY,
+    serialize_outcome,
+    unpack_envelope,
+)
+from agent_runtime.core.models import (
+    Event,
+    ForwardRefused,
+    PermissionDecision,
+    RunOutcome,
+    TimerKind,
+    TimerSpec,
+    new_id,
+)
+from agent_runtime.core.ports import ExecutorPort, MemoryPort, PermissionPort, RunCapabilities, TimerPort
+from runner.protocol import (
+    ErrorKind,
+    ExecutorCapability,
+    InteractiveSurfaceKind,
+    InterruptRequest,
+    InterruptResult,
+    ReclaimRequest,
+    ReclaimResult,
+    RunIdentity,
+    RunRequest,
+    RunResult,
+    RunnerCapabilities,
+    SlotSnapshot,
+    ToolAuthorizer,
+    ToolCall,
+    ToolDecision,
+    WorktreeBackendKind,
+    run_identity,
+    utc_now_iso,
+)
+
+ReclaimHandler = Callable[[ReclaimRequest], ReclaimResult]
+
+
+class AutonomousWorktreeRegistry:
+    # Persists active work_keys on this autonomous node so hello() reconciles affinity with the Hub after reconnect.
+    def __init__(self, db_path: Path | None = None) -> None:
+        self._lock = threading.RLock()
+        self._conn: sqlite3.Connection | None = None
+        self._mem: set[tuple[str, str, str, str]] = set()
+        if db_path is not None:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS autonomous_worktrees (
+                    namespace TEXT NOT NULL,
+                    project_key TEXT NOT NULL,
+                    owner_scope TEXT NOT NULL,
+                    work_key TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (namespace, project_key, owner_scope, work_key)
+                )
+                """
+            )
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+    def register(self, *, namespace: str, project_key: str, owner_scope: str, work_key: str) -> None:
+        with self._lock:
+            self._mem.add((namespace, project_key, owner_scope, work_key))
+            if self._conn is not None:
+                self._conn.execute(
+                    """
+                    INSERT INTO autonomous_worktrees (namespace, project_key, owner_scope, work_key, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(namespace, project_key, owner_scope, work_key)
+                    DO UPDATE SET updated_at = excluded.updated_at
+                    """,
+                    (namespace, project_key, owner_scope, work_key, utc_now_iso()),
+                )
+                self._conn.commit()
+
+    def remove(self, *, namespace: str, project_key: str, owner_scope: str, work_key: str) -> None:
+        with self._lock:
+            self._mem.discard((namespace, project_key, owner_scope, work_key))
+            if self._conn is not None:
+                self._conn.execute(
+                    """
+                    DELETE FROM autonomous_worktrees
+                    WHERE namespace = ? AND project_key = ? AND owner_scope = ? AND work_key = ?
+                    """,
+                    (namespace, project_key, owner_scope, work_key),
+                )
+                self._conn.commit()
+
+    def list_ready_work_keys(self) -> list[dict[str, str]]:
+        with self._lock:
+            if self._conn is not None:
+                rows = self._conn.execute(
+                    "SELECT namespace, project_key, owner_scope, work_key FROM autonomous_worktrees"
+                ).fetchall()
+                keys = [(str(r[0]), str(r[1]), str(r[2]), str(r[3])) for r in rows]
+            else:
+                keys = sorted(self._mem)
+        return [
+            {"namespace": ns, "project_key": pk, "owner_scope": os_, "work_key": wk}
+            for ns, pk, os_, wk in keys
+        ]
+
+
+class _NoopMemory(MemoryPort):
+    def load_baseline(self) -> dict[str, str]:
+        return {}
+
+    def read_on_demand(self, path: str) -> str:
+        return ""
+
+    def write(self, path: str, content: str) -> None:
+        pass
+
+
+class _NoopTimers(TimerPort):
+    def schedule(
+        self,
+        kind: TimerKind,
+        due_at: str,
+        payload: dict[str, Any],
+        recurrence_seconds: int | None = None,
+        *,
+        inbox_id: str = "default",
+        session_id: str | None = None,
+    ) -> str:
+        return new_id("tmr")
+
+    def fire_configured(self, timer: TimerSpec, event: Event, next_due_at: str) -> bool:
+        return False
+
+    def fetch_due(self, now_iso: str) -> list[TimerSpec]:
+        return []
+
+    def mark_triggered(self, timer_id: str, next_due_at: str | None = None) -> None:
+        pass
+
+
+class _RelayPermissionProxy:
+    # Bridges synchronous PermissionPort.check(...) inside the node's execution thread to the Hub's async
+    # ToolAuthorizer over the reverse WebSocket on relay_loop (different thread => zero deadlock).
+    def __init__(
+        self,
+        *,
+        run_id: str,
+        authorizer: ToolAuthorizer | None,
+        relay_loop: asyncio.AbstractEventLoop,
+        timeout_seconds: float = 30.0,
+    ) -> None:
+        self._run_id = run_id
+        self._authorizer = authorizer
+        self._relay_loop = relay_loop
+        self._timeout = timeout_seconds
+
+    def check(self, tool_name: str, args: dict[str, Any]) -> PermissionDecision:
+        if self._authorizer is None:
+            return PermissionDecision(action="block", reason="no hub tool authorizer attached")
+        call = ToolCall(
+            run_id=self._run_id,
+            call_id=new_id("call"),
+            tool_name=tool_name,
+            args=dict(args),
+        )
+        auth = self._authorizer
+
+        async def _ask() -> ToolDecision:
+            return await auth(call)
+
+        fut = asyncio.run_coroutine_threadsafe(_ask(), self._relay_loop)
+        try:
+            decision = fut.result(timeout=self._timeout)
+        except Exception as exc:  # noqa: BLE001
+            fut.cancel()
+            return PermissionDecision(action="block", reason=f"hub permission relay failed: {exc}")
+        return PermissionDecision(action=decision.action, reason=decision.reason)
+
+
+class _NodeRunCapabilities:
+    def __init__(
+        self,
+        *,
+        permissions: PermissionPort,
+        interrupted: threading.Event,
+        memory: MemoryPort | None = None,
+    ) -> None:
+        self._permissions = permissions
+        self._interrupted = interrupted
+        self._memory: MemoryPort = memory or _NoopMemory()
+        self._timers: TimerPort = _NoopTimers()
+
+    @property
+    def memory(self) -> MemoryPort:
+        return self._memory
+
+    @property
+    def timers(self) -> TimerPort:
+        return self._timers
+
+    @property
+    def permissions(self) -> PermissionPort:
+        return self._permissions
+
+    def poll_folded_events(self) -> list[Event]:
+        return []
+
+    def is_interrupted(self) -> bool:
+        return self._interrupted.is_set()
+
+    def forward_to_inbox(
+        self,
+        target_inbox: str,
+        text: str,
+        *,
+        title: str = "",
+        tags: Sequence[str] = (),
+        target_agent: str | None = None,
+        return_to: str | None = None,
+        continues: str | None = None,
+        approved_request_id: str | None = None,
+    ) -> Event:
+        raise ForwardRefused("autonomous node does not forward inboxes directly; return to hub", action="block")
+
+
+@dataclass(slots=True)
+class _ActiveAutonomousRun:
+    future: asyncio.Future[RunResult]
+    interrupted: threading.Event
+    cancel_fn: Callable[[], None] | None = None
+
+    def cancel(self) -> None:
+        if not self.interrupted.is_set():
+            self.interrupted.set()
+            cancel = self.cancel_fn
+            if cancel is not None:
+                cancel()
+
+
+class AutonomousNodeDaemon:
+    def __init__(
+        self,
+        *,
+        runner_id: str,
+        max_concurrent: int,
+        executors_by_project: Mapping[str, Mapping[str, ExecutorPort]],
+        namespaces: Sequence[str] = ("hb",),
+        worktree_backend: WorktreeBackendKind = "git",
+        interactive_surface: InteractiveSurfaceKind = "none",
+        labels: Mapping[str, str] | None = None,
+        state_dir: Path | None = None,
+        memory_by_project: Mapping[str, MemoryPort] | None = None,
+        reclaim_handler: ReclaimHandler | None = None,
+        permission_timeout_seconds: float = 30.0,
+    ) -> None:
+        if max_concurrent < 1:
+            raise ValueError("max_concurrent must be >= 1")
+        self._runner_id = runner_id
+        self._max_concurrent = max_concurrent
+        self._executors: dict[str, dict[str, ExecutorPort]] = {
+            pk: dict(ex_map) for pk, ex_map in executors_by_project.items()
+        }
+        self._namespaces = tuple(namespaces)
+        self._worktree_backend: WorktreeBackendKind = worktree_backend
+        self._interactive_surface: InteractiveSurfaceKind = interactive_surface
+        self._labels = {"node_mode": "autonomous", **(dict(labels) if labels else {})}
+        self._memory_by_project = dict(memory_by_project) if memory_by_project else {}
+        self._reclaim_handler = reclaim_handler
+        self._permission_timeout = permission_timeout_seconds
+        self._worktrees = AutonomousWorktreeRegistry(
+            db_path=(state_dir / "autonomous_workspaces.db") if state_dir is not None else None
+        )
+        self._active_slots = 0
+        self._active_runs: dict[str, _ActiveAutonomousRun] = {}
+        self._completed_runs: dict[str, RunResult] = {}
+        self._run_identities: dict[str, RunIdentity] = {}
+
+    @property
+    def worktrees(self) -> AutonomousWorktreeRegistry:
+        return self._worktrees
+
+    def close(self) -> None:
+        self._worktrees.close()
+
+    def _executor_capabilities(self) -> tuple[ExecutorCapability, ...]:
+        names: set[str] = set()
+        for ex_map in self._executors.values():
+            names.update(ex_map.keys())
+        return tuple(
+            ExecutorCapability(
+                executor_id=name,
+                driver="custom",
+                supports_resume=True,
+                supports_stream_json=False,
+                interactive_surface=self._interactive_surface,
+                tool_authorization=True,
+                autonomous=True,
+            )
+            for name in sorted(names)
+        )
+
+    def capabilities_sync(self) -> RunnerCapabilities:
+        avail = max(0, self._max_concurrent - self._active_slots)
+        return RunnerCapabilities(
+            runner_id=self._runner_id,
+            namespaces=self._namespaces,
+            projects=tuple(sorted(self._executors.keys())),
+            worktree_backend=self._worktree_backend,
+            interactive_surface=self._interactive_surface,
+            executors=self._executor_capabilities(),
+            slots=SlotSnapshot(
+                max_concurrent=self._max_concurrent,
+                active_runs=self._active_slots,
+                available=avail,
+            ),
+            labels=dict(self._labels),
+        )
+
+    def knows_run(self, run_id: str) -> bool:
+        return run_id in self._active_runs or run_id in self._completed_runs
+
+    def query_run(self, run_id: str, *, caller_id: str = "hibernaut") -> RunResult | None:
+        known = self._run_identities.get(run_id)
+        return self._completed_runs.get(run_id) if known and known[0] == caller_id else None
+
+    async def interrupt(self, req: InterruptRequest, *, caller_id: str = "hibernaut") -> InterruptResult:
+        known = self._run_identities.get(req.run_id)
+        if known is None or known[0] != caller_id:
+            return InterruptResult(run_id=req.run_id, accepted=False, state="not_found")
+        active = self._active_runs.get(req.run_id)
+        if active is not None:
+            active.cancel()
+            return InterruptResult(run_id=req.run_id, accepted=True, state="cancelling")
+        if req.run_id in self._completed_runs:
+            return InterruptResult(run_id=req.run_id, accepted=False, state="already_finished")
+        return InterruptResult(run_id=req.run_id, accepted=False, state="not_found")
+
+    async def reclaim_workspace(self, req: ReclaimRequest, *, caller_id: str = "hibernaut") -> ReclaimResult:
+        self._worktrees.remove(
+            namespace=req.namespace,
+            project_key=req.project_key,
+            owner_scope=req.owner_scope,
+            work_key=req.work_key,
+        )
+        if self._reclaim_handler is not None:
+            try:
+                return await asyncio.to_thread(self._reclaim_handler, req)
+            except Exception as exc:  # noqa: BLE001
+                return ReclaimResult(reclaimed=False, status="error", reason=str(exc))
+        return ReclaimResult(reclaimed=True, status="reclaimed", reason="autonomous workspace released")
+
+    async def run(
+        self,
+        req: RunRequest,
+        *,
+        caller_id: str = "hibernaut",
+        authorizer: ToolAuthorizer | None = None,
+    ) -> RunResult:
+        started_at = utc_now_iso()
+        started_mono = time.monotonic()
+        ident = run_identity(req, caller_id)
+
+        if req.run_id in self._completed_runs:
+            if self._run_identities.get(req.run_id) != ident:
+                return self._refused(req, started_at, started_mono, "run_id reused with different request")
+            return self._completed_runs[req.run_id]
+
+        if req.run_id in self._active_runs:
+            if self._run_identities.get(req.run_id) != ident:
+                return self._refused(req, started_at, started_mono, "run_id reused with different request")
+            return await asyncio.shield(self._active_runs[req.run_id].future)
+
+        if not req.autonomous:
+            return self._refused(req, started_at, started_mono, "autonomous node only accepts autonomous=True requests")
+        if req.namespace not in self._namespaces:
+            return self._refused(req, started_at, started_mono, f"unknown namespace {req.namespace!r}")
+        proj_execs = self._executors.get(req.project_key)
+        if proj_execs is None or req.executor_id not in proj_execs:
+            return self._refused(
+                req,
+                started_at,
+                started_mono,
+                f"executor {req.executor_id!r} not configured for project {req.project_key!r}",
+            )
+        if self._active_slots >= self._max_concurrent:
+            return self._refused(req, started_at, started_mono, "slots_full", error_kind="rate_limit")
+
+        env_raw = req.metadata.get(AUTONOMOUS_ENVELOPE_KEY)
+        if not isinstance(env_raw, Mapping):
+            return self._refused(req, started_at, started_mono, "missing autonomous_envelope in metadata")
+        try:
+            events, session, work_key = unpack_envelope(cast(Mapping[str, Any], env_raw))
+        except (KeyError, TypeError, ValueError) as exc:
+            return self._refused(req, started_at, started_mono, f"invalid autonomous_envelope: {exc}")
+
+        if work_key != req.work_key or any(e.inbox_id != req.owner_scope for e in events) or (
+            session is not None and (session.inbox_id != req.owner_scope or session.work_key != work_key)
+        ):
+            return self._refused(req, started_at, started_mono, "envelope does not match routed workspace")
+
+        executor = proj_execs[req.executor_id]
+        relay_loop = asyncio.get_running_loop()
+        interrupted = threading.Event()
+        fut: asyncio.Future[RunResult] = relay_loop.create_future()
+        active = _ActiveAutonomousRun(future=fut, interrupted=interrupted)
+        self._worktrees.register(
+            namespace=req.namespace,
+            project_key=req.project_key,
+            owner_scope=req.owner_scope,
+            work_key=work_key,
+        )
+        self._active_runs[req.run_id] = active
+        self._run_identities[req.run_id] = ident
+        self._active_slots += 1
+
+        perm_proxy = _RelayPermissionProxy(
+            run_id=req.run_id,
+            authorizer=authorizer,
+            relay_loop=relay_loop,
+            timeout_seconds=self._permission_timeout,
+        )
+        caps: RunCapabilities = _NodeRunCapabilities(
+            permissions=perm_proxy,
+            interrupted=interrupted,
+            memory=self._memory_by_project.get(req.project_key),
+        )
+
+        async def _execute() -> RunOutcome:
+            loop = asyncio.get_running_loop()
+            task = asyncio.create_task(executor.execute(events, session, caps))
+            def cancel() -> None:
+                loop.call_soon_threadsafe(task.cancel)
+
+            active.cancel_fn = cancel
+            try:
+                if interrupted.is_set():
+                    task.cancel()
+                return await asyncio.wait_for(task, timeout=req.timeout_seconds)
+            finally:
+                active.cancel_fn = None
+
+        def _run_in_thread() -> RunOutcome:
+            return asyncio.run(_execute())
+
+        result: RunResult
+        worker = relay_loop.run_in_executor(None, _run_in_thread)
+        try:
+            outcome = await asyncio.shield(worker)
+            duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
+            result = RunResult(
+                run_id=req.run_id,
+                runner_id=self._runner_id,
+                status="succeeded",
+                executor_id=req.executor_id,
+                started_at=started_at,
+                ended_at=utc_now_iso(),
+                duration_ms=duration_ms,
+                structured_output={AUTONOMOUS_OUTCOME_KEY: serialize_outcome(outcome)},
+            )
+        except asyncio.CancelledError:
+            # A disconnected relay cancels its submit task. Drain the executor before advertising a free slot.
+            active.cancel()
+            while not worker.done():
+                try:
+                    await asyncio.wait({worker})
+                except asyncio.CancelledError:
+                    continue
+            if not worker.cancelled():
+                worker.exception()
+            duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
+            result = RunResult(
+                run_id=req.run_id,
+                runner_id=self._runner_id,
+                status="interrupted",
+                executor_id=req.executor_id,
+                started_at=started_at,
+                ended_at=utc_now_iso(),
+                duration_ms=duration_ms,
+                error_summary="autonomous run interrupted",
+            )
+        except TimeoutError:
+            duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
+            result = RunResult(
+                run_id=req.run_id,
+                runner_id=self._runner_id,
+                status="timed_out",
+                executor_id=req.executor_id,
+                started_at=started_at,
+                ended_at=utc_now_iso(),
+                duration_ms=duration_ms,
+                error_kind="timeout",
+                error_summary=f"autonomous run timed out after {req.timeout_seconds}s",
+            )
+        except Exception as exc:  # noqa: BLE001
+            duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
+            result = RunResult(
+                run_id=req.run_id,
+                runner_id=self._runner_id,
+                status="failed",
+                executor_id=req.executor_id,
+                started_at=started_at,
+                ended_at=utc_now_iso(),
+                duration_ms=duration_ms,
+                error_kind="crash",
+                error_summary=f"{type(exc).__name__}: {exc}",
+            )
+        finally:
+            # N1-A: Always release the node slot immediately on Emit, Suspend, Silent, or failure.
+            self._active_slots = max(0, self._active_slots - 1)
+            self._active_runs.pop(req.run_id, None)
+
+        self._completed_runs[req.run_id] = result
+        if not fut.done():
+            fut.set_result(result)
+        return result
+
+    def _refused(self, req: RunRequest, started_at: str, started_mono: float, reason: str,
+                 *, error_kind: ErrorKind = "config_error") -> RunResult:
+        return RunResult(
+            run_id=req.run_id,
+            runner_id=self._runner_id,
+            status="refused",
+            executor_id=req.executor_id,
+            started_at=started_at,
+            ended_at=utc_now_iso(),
+            duration_ms=max(0, int((time.monotonic() - started_mono) * 1000)),
+            error_kind=error_kind,
+            error_summary=reason,
+        )

@@ -497,6 +497,17 @@ class RunnerSDEConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class RunnerAutonomousConfig:
+    # v2.0 Autonomous Execution Nodes (N0 + N1-A + N2-A + N3-A): full Agent roles (SDE + Reviewer + PRDelivery + Orca)
+    # run end-to-end inside equalized Runner nodes; Hub handles ingress, affinity, Suspend checkpoints, and Ledger.
+    roles: tuple[str, ...] = ()
+    timeout_seconds: float = 3600.0
+    node_wait_retry_seconds: int = 300
+    # N3-A: when True, this host also joins its own Relay Hub as an equalized autonomous peer node.
+    include_host_node: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class RunnerLinkConfig:
     enabled: bool = False
     mode: RunnerMode = "in_process"
@@ -534,6 +545,7 @@ class RunnerLinkConfig:
     fallback_command: str = ""
     fallback_model: str = ""
     sde: RunnerSDEConfig = field(default_factory=RunnerSDEConfig)
+    autonomous: RunnerAutonomousConfig = field(default_factory=RunnerAutonomousConfig)
 
 
 _RUNNER_KEYS = frozenset(f.name for f in dataclasses.fields(RunnerLinkConfig))
@@ -1259,13 +1271,21 @@ def parse_runner_link(
             raise ValueError("runner.fallback_model must be a model name")
 
     sde = _runner_sde(item.get("sde"))
+    autonomous = _runner_autonomous(item.get("autonomous"))
     if sde.roles and not (enabled and mode == "relay"):
         raise ValueError('runner.sde.roles needs runner.enabled = true and mode = "relay": writable nodes connect '
                          "through the relay hub")
+    if autonomous.roles and not (enabled and mode == "relay"):
+        raise ValueError('runner.autonomous.roles needs runner.enabled = true and mode = "relay": autonomous nodes '
+                         "connect through the relay hub")
+    if overlap := sorted(set(sde.roles) & set(autonomous.roles)):
+        raise ValueError(
+            f"roles {', '.join(overlap)} cannot appear in both runner.sde.roles and runner.autonomous.roles"
+        )
     gateable = [n for n, t in templates.items() if n in agents and tool_hook_style(agents[n], t) is not None]
     executors = names("executors") if "executors" in item else tuple(gateable)
     if enabled:
-        if not executors and not sde.roles:
+        if not executors and not sde.roles and not autonomous.roles:
             raise ValueError("runner.executors names no CLI executor to run (claude, grok and cursor-agent have a tool hook)")
         for name in executors:
             if name not in templates or name not in agents:
@@ -1301,6 +1321,7 @@ def parse_runner_link(
         fallback_command=fallback_command,
         fallback_model=fallback_model,
         sde=sde,
+        autonomous=autonomous,
     )
 
 
@@ -1338,6 +1359,41 @@ def _validate_runner_sde(runner: RunnerLinkConfig, roles: Mapping[str, RoleConfi
             # Nodes run headless for now, and interactive work never falls back to a background run.
             raise ValueError(f"runner.sde.roles: '{name}' is interactive; development on a runner node is headless, "
                              f"so set interactive = false on executors.{name}")
+
+
+def _runner_autonomous(raw: Any) -> RunnerAutonomousConfig:
+    defaults = RunnerAutonomousConfig()
+    if raw is None:
+        return defaults
+    if not isinstance(raw, dict):
+        raise ValueError("[runner.autonomous] must be a table")
+    item = cast(dict[str, Any], raw)
+    if extra := sorted(set(item) - {f.name for f in dataclasses.fields(RunnerAutonomousConfig)}):
+        raise ValueError(f"[runner.autonomous] has unknown keys: {', '.join(extra)}")
+    roles = item.get("roles", [])
+    if not isinstance(roles, list) or not all(isinstance(r, str) and r.strip() for r in cast(list[object], roles)):
+        raise ValueError("runner.autonomous.roles must be a list of role executor names")
+    timeout = item.get("timeout_seconds", defaults.timeout_seconds)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("runner.autonomous.timeout_seconds must be a positive number")
+    retry = item.get("node_wait_retry_seconds", defaults.node_wait_retry_seconds)
+    if isinstance(retry, bool) or not isinstance(retry, int) or retry <= 0:
+        raise ValueError("runner.autonomous.node_wait_retry_seconds must be a positive integer")
+    include_host = item.get("include_host_node", defaults.include_host_node)
+    if not isinstance(include_host, bool):
+        raise ValueError("runner.autonomous.include_host_node must be a boolean")
+    return RunnerAutonomousConfig(
+        roles=tuple(dict.fromkeys(str(r).strip() for r in cast(list[object], roles))),
+        timeout_seconds=float(timeout),
+        node_wait_retry_seconds=retry,
+        include_host_node=include_host,
+    )
+
+
+def _validate_runner_autonomous(runner: RunnerLinkConfig, roles: Mapping[str, RoleConfig]) -> None:
+    for name in runner.autonomous.roles:
+        if name not in roles:
+            raise ValueError(f"runner.autonomous.roles: '{name}' is not a declared role executor")
 
 
 def _ip_address(value: str, where: str) -> str:
@@ -2030,6 +2086,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
 
     runner = parse_runner_link(raw.get("runner"), agents=agents, templates=executors, base_dir=base_dir)
     _validate_runner_sde(runner, roles)
+    _validate_runner_autonomous(runner, roles)
     for name in remote_executors(runner):
         # The pool cannot know the nodes' free slots when it admits a Run: this bounds how many wait for a node or a
         # fallback to this host.
