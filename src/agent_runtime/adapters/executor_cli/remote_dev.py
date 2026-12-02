@@ -23,6 +23,7 @@ from agent_runtime.adapters.runner_bridge import (
 )
 from agent_runtime.core.models import PermissionDecision, RunCancelled, new_id
 from agent_runtime.core.ports import PermissionPort, RunCapabilities
+from runner.workspace_guard import STRUCTURED_OUTPUT_TOOL
 from runner.protocol import (
     RETURN_BUNDLE_KEY,
     SESSION_RUNNER_KEY,
@@ -89,6 +90,27 @@ class ToolAccess:
     rejected: Mapping[str, str] = field(default_factory=lambda: dict[str, str]())
 
 
+class _AsLocalSDE:
+    # The tools a local SDE's CLI runs without asking (its --allowedTools) run so on the node too, and the ones it
+    # denies are blocked; a block from the policy still blocks (docs/requirements/writable-sde.md R9: no limit the
+    # local SDE does not have).
+    def __init__(self, inner: PermissionPort, allowed: frozenset[str], denied: frozenset[str]) -> None:
+        self._inner = inner
+        self._allowed = allowed
+        self._denied = denied
+
+    def check(self, tool_name: str, args: dict[str, Any]) -> PermissionDecision:
+        if tool_name in self._denied:
+            return PermissionDecision(action="block", reason=f"{tool_name} is denied to an SDE developer")
+        report = tool_name == STRUCTURED_OUTPUT_TOOL
+        # StructuredOutput is the CLI's report for --json-schema: it acts on nothing, and without it the turn
+        # returns no report. Only its name is judged: a report quoting a command (rm -rf in test evidence) is text.
+        decision = self._inner.check(tool_name, {} if report else args)
+        if decision.action == "defer" and (tool_name in self._allowed or report):
+            return PermissionDecision(action="allow", reason=f"{tool_name} runs without asking, as on this host")
+        return decision
+
+
 class _BashWaits:
     # runner.sde.bash = "defer": every Bash call a policy would allow goes to a person; a block still blocks.
     def __init__(self, inner: PermissionPort) -> None:
@@ -129,9 +151,10 @@ class RemoteDevelopment:
     def executor_id(self) -> str:
         return self._executor_id
 
-    def policy(self, permissions: PermissionPort) -> ToolPolicy:
-        return ToolPolicy(permissions=_BashWaits(permissions) if self._bash == "defer" else permissions,
-                          spent=self._spent)
+    def policy(self, permissions: PermissionPort, *, allowed: Sequence[str] = (),
+               denied: Sequence[str] = ()) -> ToolPolicy:
+        local = _AsLocalSDE(permissions, frozenset(allowed), frozenset(denied))
+        return ToolPolicy(permissions=_BashWaits(local) if self._bash == "defer" else local, spent=self._spent)
 
     async def develop(
         self,
@@ -140,6 +163,8 @@ class RemoteDevelopment:
         work_key: str,
         name_hint: str | None,
         track_branch: str,
+        allowed_tools: Sequence[str] = (),
+        denied_tools: Sequence[str] = (),
         prompt: str,
         system: str,
         schema: Mapping[str, Any],
@@ -148,7 +173,7 @@ class RemoteDevelopment:
         access: ToolAccess | None = None,
     ) -> RemoteTurn:
         owner, bare = _owned_session(native)
-        policy = self.policy(caps.permissions)
+        policy = self.policy(caps.permissions, allowed=allowed_tools, denied=denied_tools)
         if access is not None:
             policy.grants.extend(access.grants)
             policy.rejected.update(access.rejected)

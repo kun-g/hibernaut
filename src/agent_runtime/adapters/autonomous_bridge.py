@@ -17,6 +17,8 @@ from agent_runtime.adapters.autonomous_protocol import (
     deserialize_outcome,
     pack_envelope,
 )
+from agent_runtime.adapters.executor_cli.remote_dev import RemoteDevelopment
+from agent_runtime.adapters.executor_cli.sde import SDEExecutor, sde_reply_route, sde_work_key
 from agent_runtime.adapters.runner_bridge import (
     ToolPolicy,
     follow_run,
@@ -35,16 +37,15 @@ from agent_runtime.core.models import (
     is_timed_resume,
     new_id,
 )
-from agent_runtime.core.ports import RunCapabilities
+from agent_runtime.core.ports import RunCapabilities, SessionStorePort
 from runner.protocol import (
     PINNED_RUNNER_KEY,
     ReclaimRequest,
     RunRequest,
-    RunResult,
     RunnerPort,
 )
 from runner.registry import AffinityBusyError, NoEligibleRunnerError, NodeAffinityOfflineError
-from runner.transport.relay_hub import RunnerConnectionLostError
+from runner.transport.relay_hub import RunnerConnectionLostError, RunnerRelayHub
 
 _DEFAULT_NAMESPACE = "hb"
 _DEFAULT_NODE_WAIT_RETRY_SECONDS = 300
@@ -68,21 +69,16 @@ def _tag_runner_suffix(session_id: str | None, runner_id: str) -> str | None:
     return f"{session_id}@{runner_id}"
 
 
-def _derive_work_key(
-    events: Sequence[Event],
-    session: SessionRef | None,
-    checkpoint: AutonomousCheckpoint | None,
-) -> str:
-    if checkpoint is not None and checkpoint.work_key:
-        return checkpoint.work_key
-    if session is not None and session.work_key:
-        return session.work_key
-    first = events[0]
-    if session is not None and session.correlation_key:
-        return f"{first.inbox_id}:{session.correlation_key}"
-    if first.correlation_key:
-        return f"{first.inbox_id}:{first.correlation_key}"
-    return f"{first.inbox_id}:{first.event_id}"
+def receipt_hold(event: Event, sessions: SessionStorePort) -> str | None:
+    # Only the retry wake reconciles a lost receipt. Preserve newer messages in the Inbox for the next turn.
+    if is_timed_resume(event):
+        return None
+    session = sessions.get(event.session_id) if event.session_id else (
+        sessions.find_by_correlation_key(event.inbox_id, event.correlation_key) if event.correlation_key else None
+    )
+    if session and session.status == "suspended" and (session.pending_request_id or "").startswith("node_receipt_"):
+        return "waiting for the original node's execution receipt"
+    return None
 
 
 class AutonomousRunnerBridge:
@@ -98,6 +94,8 @@ class AutonomousRunnerBridge:
         interactive: bool = False,
         interrupt_poll_interval: float = 0.05,
         namespace: str = _DEFAULT_NAMESPACE,
+        legacy: SDEExecutor | None = None,
+        thin: RemoteDevelopment | None = None,
     ) -> None:
         self._runner = runner
         self._executor_id = executor_id
@@ -108,6 +106,8 @@ class AutonomousRunnerBridge:
         self._interactive = interactive
         self._poll = interrupt_poll_interval
         self._namespace = namespace
+        self._legacy = legacy
+        self._thin = thin
         self._spent: set[str] = set()
 
     @property
@@ -125,7 +125,16 @@ class AutonomousRunnerBridge:
 
         inbox_id = events[0].inbox_id
         checkpoint = AutonomousCheckpoint.load(session.checkpoint if session is not None else None)
-        work_key = _derive_work_key(events, session, checkpoint)
+        if session and checkpoint is None and (session.checkpoint or session.executor_session_id):
+            native = session.executor_session_id or ""
+            if not session.checkpoint and native.startswith("autonomous:"):
+                session = replace(session, executor_session_id=native.removeprefix("autonomous:"))
+            elif self._legacy is not None:
+                return await self._legacy.previous_owner(session, self._thin).execute(events, session, caps)
+            else:
+                return Emit(messages=("Original SDE session owner unavailable",), status="failed",
+                            session_id=session.session_id)
+        work_key = checkpoint.work_key if checkpoint else sde_work_key(events, session)
 
         pinned_runner: str | None = None
         inner_checkpoint: str | None = None
@@ -160,12 +169,17 @@ class AutonomousRunnerBridge:
             session=session,
             work_key=work_key,
         )
-        metadata: dict[str, Any] = {AUTONOMOUS_ENVELOPE_KEY: envelope}
+        metadata: dict[str, Any] = {
+            AUTONOMOUS_ENVELOPE_KEY: envelope,
+            "notice_context": {**sde_reply_route(forward_events, session), "executor_id": self._executor_id,
+                               "session_id": session.session_id if session else None},
+        }
         if pinned_runner:
             metadata[PINNED_RUNNER_KEY] = pinned_runner
 
+        uncertain = checkpoint.uncertain_run_id if checkpoint else None
         req = RunRequest(
-            run_id=new_id("run"),
+            run_id=uncertain or new_id("run"),
             namespace=self._namespace,
             project_key=self._project_key,
             owner_scope=inbox_id,
@@ -184,25 +198,20 @@ class AutonomousRunnerBridge:
         policy = ToolPolicy(permissions=caps.permissions, spent=self._spent)
 
         stop = asyncio.Event()
-        task: asyncio.Task[RunResult] = asyncio.create_task(
-            submit_waiting(
-                self._runner,
-                req,
-                policy.authorize,
-                stop,
-                self._node_wait,
-            )
-        )
+        interrupted = False
         try:
-            interrupted = await follow_run(
-                (self._runner,),
-                task,
-                req.run_id,
-                caps,
-                stop,
-                self._poll,
-            )
-            res: RunResult = task.result()
+            if uncertain:
+                if not pinned_runner or not isinstance(self._runner, RunnerRelayHub):
+                    raise ValueError("missing relay owner for an unconfirmed autonomous run")
+                res = await self._runner.recover_run(pinned_runner, uncertain)
+                if res is None:
+                    return Emit(messages=(f"{pinned_runner} has no receipt for {uncertain}. Check its workspace "
+                                          "before submitting another task.",), status="failed",
+                                session_id=session.session_id if session else None)
+            else:
+                task = asyncio.create_task(submit_waiting(self._runner, req, policy.authorize, stop, self._node_wait))
+                interrupted = await follow_run((self._runner,), task, req.run_id, caps, stop, self._poll)
+                res = task.result()
         except (NodeAffinityOfflineError, AffinityBusyError, NoEligibleRunnerError, RunnerConnectionLostError) as exc:
             # Node offline or busy: wait via timer without firing an approval card or counting as failure.
             wait_runner = pinned_runner
@@ -210,17 +219,19 @@ class AutonomousRunnerBridge:
                 wait_runner = exc.runner_id
             elif isinstance(exc, RunnerConnectionLostError):
                 wait_runner = exc.runner_id
+                uncertain = exc.run_id
             wait_cp = AutonomousCheckpoint(
                 work_key=work_key,
                 runner_id=wait_runner,
                 inner_checkpoint=inner_checkpoint,
                 inner_executor_session_id=inner_exec_sid,
                 pending_request_id=pending_req_id,
+                uncertain_run_id=uncertain,
                 waiting_node=True,
                 pending_events=tuple(forward_events),
             )
             return Suspend(
-                request_id=new_id("node_wait"),
+                request_id=new_id("node_receipt" if uncertain else "node_wait"),
                 prompt="",
                 session_checkpoint=wait_cp.dump(),
                 session_id=session.session_id if session is not None else None,
@@ -228,7 +239,7 @@ class AutonomousRunnerBridge:
                 resume_after_seconds=self._node_wait_retry,
             )
 
-        if interrupted or res.status == "interrupted":
+        if interrupted or (res.status == "interrupted" and not uncertain):
             raise RunCancelled(res.error_summary or "autonomous run interrupted", telemetry=run_telemetry(res))
 
         so = res.structured_output
@@ -262,6 +273,8 @@ class AutonomousRunnerBridge:
                 telemetry=outcome.telemetry or RunTelemetry(runner_id=res.runner_id),
             )
 
+        native = _tag_runner_suffix(outcome.executor_session_id, res.runner_id)
+        owned_native = f"autonomous:{native}" if native else None
         if isinstance(outcome, Emit):
             should_reclaim = outcome.close_session or (
                 outcome.delivery is not None and outcome.delivery.state in ("merged", "abandoned")
@@ -280,12 +293,12 @@ class AutonomousRunnerBridge:
                     pass
             return replace(
                 outcome,
-                executor_session_id=_tag_runner_suffix(outcome.executor_session_id, res.runner_id),
+                executor_session_id=owned_native,
                 telemetry=outcome.telemetry or RunTelemetry(runner_id=res.runner_id),
             )
 
         return replace(
             outcome,
-            executor_session_id=_tag_runner_suffix(outcome.executor_session_id, res.runner_id),
+            executor_session_id=owned_native,
             telemetry=outcome.telemetry or RunTelemetry(runner_id=res.runner_id),
         )

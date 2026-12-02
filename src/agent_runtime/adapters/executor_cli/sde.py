@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import json
 import logging
@@ -405,6 +406,7 @@ class _State:
     # Development on a writable Runner node: the node of the last turn, whether it left uncommitted changes there,
     # the tool call a person is asked about (tool_name, args, reason, grants) and the answers for the next turn.
     runner_id: str = ""
+    thin_development: bool = False
     remote_dirty: bool = False
     # The node HEAD this host last took in; the node reclaims its worktree once the merged head holds it.
     node_head: str = ""
@@ -620,6 +622,20 @@ class SDEExecutor:
     def profile(self) -> ClaudeCodeProfile:
         return self._profile
 
+    def previous_owner(self, session: SessionRef, thin: RemoteDevelopment | None) -> SDEExecutor:
+        state = _State.load(session.checkpoint)
+        remote = is_remote_session(session.executor_session_id) or (
+            state is not None and (state.thin_development or state.runner_id or state.stage in ("tool_pending", "node_wait"))
+        )
+        if not remote:
+            return self
+        if thin is None:
+            raise ValueError("original writable Runner backend unavailable for this SDE session")
+        executor = copy.copy(self)
+        executor._remote = thin
+        executor._terminal = None
+        return executor
+
     async def execute(
         self,
         events: Sequence[Event],
@@ -746,7 +762,7 @@ class SDEExecutor:
         if resumed is not None:
             state = resumed
             state.inbox_id = state.inbox_id or events[0].inbox_id
-            state.reply = state.reply or _reply_route(events, session)
+            state.reply = state.reply or sde_reply_route(events, session)
             state.resume_log += notes
             answer = _approval([e for e in events if e.source not in (ADVICE_SOURCE, PR_WAKE_SOURCE)
                                 and not is_timed_resume(e)], pending_id)
@@ -921,12 +937,7 @@ class SDEExecutor:
             raise ReviewAborted("payload needs the task requirements in 'requirements' or 'text'")
         inbox_id = events[0].inbox_id
         explicit = last_text(targets, "explicit_workdir")
-        work_key = (
-            relayed_work_key(targets, session)
-            or events[0].correlation_key
-            or (session.correlation_key if session is not None else None)
-            or f"task:{inbox_id}:{events[0].event_id}"
-        )
+        work_key = sde_work_key(events, session)
         configured = self._checkouts.get(inbox_id)
         checkout = Path(configured).resolve() if configured is not None else None
         if explicit is None and checkout is None:
@@ -941,8 +952,8 @@ class SDEExecutor:
         if not workdir.is_dir():
             raise ReviewAborted(f"workdir {workdir} does not exist")
         state = _State(stage="develop", workdir=str(workdir), base_ref=last_text(targets, "base_ref") or "",
-                       requirements=requirements, work_key=work_key, inbox_id=inbox_id, title=last_text(targets, "title") or "",
-                       issue=source_issue(targets, work_key), reply=_reply_route(events, session))
+                       requirements=requirements, work_key=work_key, inbox_id=inbox_id, thin_development=self._remote is not None, title=last_text(targets, "title") or "",
+                       issue=source_issue(targets, work_key), reply=sde_reply_route(events, session))
         try:
             await asyncio.to_thread(self._pin, state, Selection.from_events(targets))
         except ValueError as exc:
@@ -1127,7 +1138,8 @@ class SDEExecutor:
         try:
             turn = await remote.develop(owner_scope=state.inbox_id or "-", work_key=self._work_key(state),
                                         name_hint=name_hint(branch), track_branch=branch, prompt=prompt,
-                                        system=system, schema=schema,
+                                        system=system, schema=schema, allowed_tools=_DEV_TOOLS,
+                                        denied_tools=SUBAGENT_TOOLS,
                                         native=native, caps=caps, access=access)
         except NodeUnavailable as away:
             # An answer the turn never reached is used when the node is back; one it may have used is spent.
@@ -1850,8 +1862,18 @@ def _first_line(text: str) -> str:
     return next((ln.strip("# ").strip() for ln in text.splitlines() if ln.strip()), "")
 
 
-def _reply_route(events: Sequence[Event], session: SessionRef | None) -> dict[str, str]:
+def sde_work_key(events: Sequence[Event], session: SessionRef | None) -> str:
+    first = events[0]
+    return (relayed_work_key(target_events(events), session) or (session.work_key if session else None)
+            or first.correlation_key or (session.correlation_key if session else None)
+            or f"task:{first.inbox_id}:{first.event_id}")
+
+
+def sde_reply_route(events: Sequence[Event], session: SessionRef | None) -> dict[str, str]:
     # The route the worker gives the task's results.
+    state = _State.load(session.checkpoint) if session else None
+    if state is not None and state.reply:
+        return dict(state.reply)
     spec = session.forward if session is not None else None
     key = (spec.origin_key if spec is not None else None) or (session.correlation_key if session is not None else None)
     found = {"correlation_key": key or events[0].correlation_key}

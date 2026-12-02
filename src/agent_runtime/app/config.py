@@ -1394,6 +1394,8 @@ def _validate_runner_autonomous(runner: RunnerLinkConfig, roles: Mapping[str, Ro
     for name in runner.autonomous.roles:
         if name not in roles:
             raise ValueError(f"runner.autonomous.roles: '{name}' is not a declared role executor")
+        if roles[name].sde is None:
+            raise ValueError(f"runner.autonomous.roles: '{name}' must be an SDE executor")
 
 
 def _ip_address(value: str, where: str) -> str:

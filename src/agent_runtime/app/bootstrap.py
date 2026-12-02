@@ -38,6 +38,7 @@ from agent_runtime.adapters.storage_sqlite import (
     SQLiteTimerAdapter,
 )
 from agent_runtime.adapters.executor_cli.remote_dev import RemoteDevelopment
+from agent_runtime.adapters.executor_cli.sde import SDEExecutor
 from agent_runtime.adapters.autonomous_bridge import AutonomousRunnerBridge
 from agent_runtime.adapters.autonomous_node import AutonomousNodeDaemon
 from agent_runtime.adapters.runner_bridge import HostSlots, RunnerExecutorBridge
@@ -194,9 +195,9 @@ class RunnerHandle:
             host_slots=host_slots if self._fallback is not None else None,
         )
 
-    def remote_development(self, project: ProjectConfig) -> RemoteDevelopment | None:
+    def remote_development(self, project: ProjectConfig, *, resume: bool = False) -> RemoteDevelopment | None:
         # The development turns of the SDE roles in [runner.sde]: on writable relay nodes, never on this host.
-        if not self._nodes or not self._link.sde.roles:
+        if not self._nodes or (not resume and not self._link.sde.roles):
             return None
         if project.delivery is None or not project.delivery.open_pr:
             # Nodes push hb/* and never open a PR themselves: only a project whose delivery pushes and opens PRs
@@ -208,7 +209,7 @@ class RunnerHandle:
                                  bash=sde.bash)
 
     def autonomous_bridge(
-        self, executor_id: str, project: ProjectConfig, *, interactive: bool = False,
+        self, executor_id: str, project: ProjectConfig, *, interactive: bool = False, legacy: SDEExecutor | None = None,
     ) -> AutonomousRunnerBridge | None:
         if not self._nodes or executor_id not in self._link.autonomous.roles:
             return None
@@ -217,11 +218,17 @@ class RunnerHandle:
             runner=self._port,
             executor_id=executor_id,
             project_key=project.name,
+            legacy=legacy,
+            thin=self.remote_development(project, resume=True),
             timeout_seconds=auto.timeout_seconds,
             node_wait_seconds=self._link.node_wait_seconds,
             node_wait_retry_seconds=auto.node_wait_retry_seconds,
             interactive=interactive,
         )
+
+    def attach_notice_outbox(self, outbox: SQLiteOutboxAdapter) -> None:
+        if isinstance(self._port, RunnerRelayHub):
+            self._port.notice_sink = outbox.receive_reviewer_notice
 
     def attach_host_autonomous_node(self, daemon: AutonomousNodeDaemon) -> None:
         pass
@@ -323,8 +330,10 @@ class RelayRunnerHandle(RunnerHandle):
 
     def attach_host_autonomous_node(self, daemon: AutonomousNodeDaemon) -> None:
         if self._host_autonomous is not None:
-            self._hub.unregister_local_node(self._host_autonomous.capabilities_sync().runner_id)
-            self._host_autonomous.close()
+            self._host_autonomous.reconfigure_from(daemon)
+            daemon.close()
+            self._hub.refresh_local_node(self._host_autonomous.capabilities_sync().runner_id)
+            return
         self._host_autonomous = daemon
         self._hub.register_local_node(daemon)
 

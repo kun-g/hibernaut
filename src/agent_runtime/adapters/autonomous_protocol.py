@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, cast
 
+from agent_runtime.adapters.session_json import forward_from_json, forward_to_json, task_link_from_json, task_link_to_json
 from agent_runtime.core.models import (
     DeliveryOutcome,
     DeliveryState,
@@ -38,6 +39,7 @@ class AutonomousCheckpoint:
     inner_checkpoint: str | None = None
     inner_executor_session_id: str | None = None
     pending_request_id: str | None = None
+    uncertain_run_id: str | None = None
     waiting_node: bool = False
     pending_events: tuple[Event, ...] = ()
 
@@ -50,6 +52,7 @@ class AutonomousCheckpoint:
                 "inner_checkpoint": self.inner_checkpoint,
                 "inner_executor_session_id": self.inner_executor_session_id,
                 "pending_request_id": self.pending_request_id,
+                "uncertain_run_id": self.uncertain_run_id,
                 "waiting_node": self.waiting_node,
                 "pending_events": [serialize_event(e) for e in self.pending_events],
             },
@@ -83,6 +86,7 @@ class AutonomousCheckpoint:
             inner_checkpoint=inner_cp if isinstance(inner_cp, str) else None,
             inner_executor_session_id=inner_sid if isinstance(inner_sid, str) and inner_sid else None,
             pending_request_id=req_id if isinstance(req_id, str) and req_id else None,
+            uncertain_run_id=data.get("uncertain_run_id"),
             waiting_node=bool(data.get("waiting_node", False)),
             pending_events=tuple(deserialize_event(e) for e in pending),
         )
@@ -146,6 +150,8 @@ def serialize_session(
         ),
         "updated_at": session.updated_at,
         "parent_session_id": session.parent_session_id,
+        "task_link": task_link_to_json(session.task_link),
+        "forward": forward_to_json(session.forward),
     }
 
 
@@ -167,6 +173,8 @@ def deserialize_session(raw: Mapping[str, Any] | None) -> SessionRef | None:
             str(raw["pending_request_id"]) if isinstance(raw.get("pending_request_id"), str) else None
         ),
         updated_at=str(raw["updated_at"]),
+        task_link=task_link_from_json(raw.get("task_link")),
+        forward=forward_from_json(raw.get("forward"), str(raw["inbox_id"])),
         parent_session_id=(
             str(raw["parent_session_id"]) if isinstance(raw.get("parent_session_id"), str) else None
         ),

@@ -63,6 +63,12 @@ class RelayDaemonPort(Protocol):
 _log = logging.getLogger(__name__)
 
 
+class RelayNoticeSource(Protocol):
+    def pending(self) -> list[dict[str, Any]]: ...
+
+    def acknowledged(self, notice_id: str) -> None: ...
+
+
 class RunnerRelayAgent:
     def __init__(
         self,
@@ -74,6 +80,7 @@ class RunnerRelayAgent:
         handshake_timeout_seconds: float = 10.0,
         min_silence_seconds: float = 60.0,
         ssl_context: ssl.SSLContext | None = None,
+        notices: RelayNoticeSource | None = None,
     ) -> None:
         # wss only. None trusts the system's CAs; a node pins its hub's private CA instead.
         self._ssl_context = ssl_context
@@ -81,6 +88,7 @@ class RunnerRelayAgent:
         # for good. The silence allowed is three of the hub's heartbeats, and never less than min_silence_seconds.
         self._handshake_timeout = handshake_timeout_seconds
         self._min_silence = min_silence_seconds
+        self._notices = notices
         self._daemon = daemon
         self._hub_url = hub_url
         self._token = token
@@ -185,6 +193,11 @@ class RunnerRelayAgent:
             finally:
                 pending_decisions.pop(call.call_id, None)
 
+        async def send_notices() -> None:
+            if self._notices is not None:
+                for item in self._notices.pending():
+                    await _send({**item, "type": "run.notice", "conn_epoch": self._conn_epoch})
+
         bg_tasks: set[asyncio.Task[None]] = set()
         try:
             await asyncio.wait_for(
@@ -210,6 +223,7 @@ class RunnerRelayAgent:
             self._connected_event.set()
             _log.info("relay connected (conn_epoch %s)", self._conn_epoch)
 
+            await send_notices()
             while not self._stop_event.is_set():
                 frame = await asyncio.wait_for(
                     recv_json(reader, writer, expect_masked=False, send_masked=True), timeout=silence
@@ -226,6 +240,9 @@ class RunnerRelayAgent:
                             "ts": utc_now_iso(),
                         }
                     )
+                    await send_notices()
+                elif ftype == "notice.ack" and self._notices is not None:
+                    self._notices.acknowledged(str(frame["notice_id"]))
                 elif ftype == "run.submit":
                     req = RunRequest.from_dict(cast(Mapping[str, Any], frame["request"]))
                     caller_id = str(frame.get("caller_id", "hibernaut"))
@@ -260,6 +277,7 @@ class RunnerRelayAgent:
                         )
                         _log.info("run %s ended: %s in %d ms", r.run_id, res.status, res.duration_ms)
                         try:
+                            await send_notices()
                             await _send(
                                 {
                                     "type": "run.completed",

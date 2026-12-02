@@ -19,6 +19,12 @@ from tests.support.ccpeer_support import short_socket_dir
 PACKAGE = Path(ccpeer.__file__).parent
 
 
+@pytest.fixture(autouse=True)
+def no_ps(monkeypatch: pytest.MonkeyPatch) -> None:
+    # On macOS the receiver reads its start time with `ps`, a subprocess a unit test may not start; it is optional.
+    monkeypatch.setattr("ccpeer.receiver._proc_start", lambda pid: None)
+
+
 def package_copy(root: Path) -> Path:
     pkg = root / "ccpeer"
     pkg.mkdir()

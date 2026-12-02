@@ -100,3 +100,38 @@ class FakeAutonomousSDE:
                 auto_merge=True,
             ),
         )
+
+
+def autonomous_request(run_id="run_first"):
+    from agent_runtime.adapters.autonomous_protocol import AUTONOMOUS_ENVELOPE_KEY, pack_envelope
+    from runner.protocol import RunRequest
+
+    event = Event(inbox_id="demo:main", source="test", external_id="1", payload={})
+    return RunRequest(run_id=run_id, namespace="hb", project_key="demo", owner_scope=event.inbox_id,
+                      work_key="w", executor_id="sde", readonly=False, autonomous=True, prompt="",
+                      metadata={AUTONOMOUS_ENVELOPE_KEY: pack_envelope(events=[event], session=None, work_key="w")})
+
+
+def isolated_sde(root):
+    from agent_runtime.app.autonomous_node import _build_node_executors
+    from agent_runtime.app.config import parse_config
+    from tests.support.sde_executor import make_base_repo
+    from tests.unit.runner_autonomous.hub_config.test_hub_config import _base_hb_raw
+
+    root.mkdir()
+    checkout = make_base_repo(root)
+    raw = _base_hb_raw()
+    raw["projects"]["demo"].update(inbox_id=["demo:main", "demo:task-[0-9]+"], checkout=str(checkout),
+                                   worktree_backend="git", terminal_backend="none")
+    raw["executors"]["sde"]["interactive"] = False
+    executors, db = _build_node_executors(parse_config(raw), state_dir=root / "state", project_filter=(), role_filter=())
+    return executors["demo"]["sde"], db
+
+
+class HubMemoryCaps(FakeHubCaps):
+    @property
+    def memory(self):
+        return self
+
+    def load_baseline(self):
+        return {}

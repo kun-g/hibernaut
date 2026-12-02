@@ -6,10 +6,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -51,6 +53,8 @@ from runner.protocol import (
     utc_now_iso,
 )
 
+notice_run_id: ContextVar[str] = ContextVar("autonomous_notice_run", default="")
+
 ReclaimHandler = Callable[[ReclaimRequest], ReclaimResult]
 
 
@@ -77,6 +81,10 @@ class AutonomousWorktreeRegistry:
                 )
                 """
             )
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS autonomous_receipts (run_id TEXT PRIMARY KEY, identity TEXT NOT NULL, "
+                "result TEXT NOT NULL)"
+            )
             self._conn.commit()
 
     def close(self) -> None:
@@ -84,6 +92,20 @@ class AutonomousWorktreeRegistry:
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
+
+    def receipt(self, run_id: str) -> tuple[RunIdentity, RunResult] | None:
+        if self._conn is None:
+            return None
+        with self._lock:
+            row = self._conn.execute("SELECT identity, result FROM autonomous_receipts WHERE run_id=?", (run_id,)).fetchone()
+        return ((cast(RunIdentity, tuple(json.loads(row[0]))), RunResult.from_dict(json.loads(row[1])))
+                if row else None)
+
+    def save_receipt(self, identity: RunIdentity, result: RunResult) -> None:
+        if self._conn is not None:
+            with self._lock, self._conn:
+                self._conn.execute("INSERT OR REPLACE INTO autonomous_receipts VALUES (?, ?, ?)",
+                                   (result.run_id, json.dumps(identity), json.dumps(result.to_dict())))
 
     def register(self, *, namespace: str, project_key: str, owner_scope: str, work_key: str) -> None:
         with self._lock:
@@ -294,6 +316,7 @@ class AutonomousNodeDaemon:
         self._worktrees = AutonomousWorktreeRegistry(
             db_path=(state_dir / "autonomous_workspaces.db") if state_dir is not None else None
         )
+        self._busy_workspaces: set[tuple[str, str, str, str]] = set()
         self._active_slots = 0
         self._active_runs: dict[str, _ActiveAutonomousRun] = {}
         self._completed_runs: dict[str, RunResult] = {}
@@ -305,6 +328,16 @@ class AutonomousNodeDaemon:
 
     def close(self) -> None:
         self._worktrees.close()
+
+    def reconfigure_from(self, next_node: AutonomousNodeDaemon) -> None:
+        # Each active run has already captured its executor. Keep its lease, result and cancellation state.
+        if self._runner_id != next_node._runner_id:
+            raise ValueError("changing host runner_id requires a restart")
+        self._executors = next_node._executors
+        self._max_concurrent = next_node._max_concurrent
+        self._interactive_surface = next_node._interactive_surface
+        self._worktree_backend = next_node._worktree_backend
+        self._memory_by_project = next_node._memory_by_project
 
     def _executor_capabilities(self) -> tuple[ExecutorCapability, ...]:
         names: set[str] = set()
@@ -345,7 +378,10 @@ class AutonomousNodeDaemon:
 
     def query_run(self, run_id: str, *, caller_id: str = "hibernaut") -> RunResult | None:
         known = self._run_identities.get(run_id)
-        return self._completed_runs.get(run_id) if known and known[0] == caller_id else None
+        if known is not None:
+            return self._completed_runs.get(run_id) if known[0] == caller_id else None
+        receipt = self._worktrees.receipt(run_id)
+        return receipt[1] if receipt and receipt[0][0] == caller_id else None
 
     async def interrupt(self, req: InterruptRequest, *, caller_id: str = "hibernaut") -> InterruptResult:
         known = self._run_identities.get(req.run_id)
@@ -360,18 +396,26 @@ class AutonomousNodeDaemon:
         return InterruptResult(run_id=req.run_id, accepted=False, state="not_found")
 
     async def reclaim_workspace(self, req: ReclaimRequest, *, caller_id: str = "hibernaut") -> ReclaimResult:
-        self._worktrees.remove(
-            namespace=req.namespace,
-            project_key=req.project_key,
-            owner_scope=req.owner_scope,
-            work_key=req.work_key,
-        )
-        if self._reclaim_handler is not None:
+        key = (req.namespace, req.project_key, req.owner_scope, req.work_key)
+        if key in self._busy_workspaces:
+            return ReclaimResult(reclaimed=False, status="blocked", reason="workspace is in use", blockers=("run_active",))
+        self._busy_workspaces.add(key)
+
+        async def reclaim() -> ReclaimResult:
             try:
-                return await asyncio.to_thread(self._reclaim_handler, req)
-            except Exception as exc:  # noqa: BLE001
+                result = (await asyncio.to_thread(self._reclaim_handler, req) if self._reclaim_handler is not None
+                          else ReclaimResult(reclaimed=True, status="reclaimed", reason="autonomous workspace released"))
+                if result.reclaimed:
+                    self._worktrees.remove(namespace=req.namespace, project_key=req.project_key,
+                                           owner_scope=req.owner_scope, work_key=req.work_key)
+                return result
+            except Exception as exc:
                 return ReclaimResult(reclaimed=False, status="error", reason=str(exc))
-        return ReclaimResult(reclaimed=True, status="reclaimed", reason="autonomous workspace released")
+            finally:
+                self._busy_workspaces.remove(key)
+
+        # The physical reclaim continues if its RPC disconnects. Only its completion releases the workspace.
+        return await asyncio.shield(reclaim())
 
     async def run(
         self,
@@ -394,6 +438,12 @@ class AutonomousNodeDaemon:
                 return self._refused(req, started_at, started_mono, "run_id reused with different request")
             return await asyncio.shield(self._active_runs[req.run_id].future)
 
+        receipt = self._worktrees.receipt(req.run_id)
+        if receipt is not None:
+            if receipt[0] != ident:
+                return self._refused(req, started_at, started_mono, "run_id reused with different request")
+            return receipt[1]
+
         if not req.autonomous:
             return self._refused(req, started_at, started_mono, "autonomous node only accepts autonomous=True requests")
         if req.namespace not in self._namespaces:
@@ -406,6 +456,9 @@ class AutonomousNodeDaemon:
                 started_mono,
                 f"executor {req.executor_id!r} not configured for project {req.project_key!r}",
             )
+        key = (req.namespace, req.project_key, req.owner_scope, req.work_key)
+        if key in self._busy_workspaces:
+            return self._refused(req, started_at, started_mono, f"workspace_busy: {req.work_key}", error_kind="rate_limit")
         if self._active_slots >= self._max_concurrent:
             return self._refused(req, started_at, started_mono, "slots_full", error_kind="rate_limit")
 
@@ -433,6 +486,11 @@ class AutonomousNodeDaemon:
             owner_scope=req.owner_scope,
             work_key=work_key,
         )
+        # A crash during execution leaves an uncertain receipt. Even a repeated submit must not launch again.
+        self._worktrees.save_receipt(ident, RunResult(run_id=req.run_id, runner_id=self._runner_id, status="failed",
+            executor_id=req.executor_id, started_at=started_at, ended_at=started_at, duration_ms=0,
+            error_summary="node stopped before recording completion; inspect workspace before retrying"))
+        self._busy_workspaces.add(key)
         self._active_runs[req.run_id] = active
         self._run_identities[req.run_id] = ident
         self._active_slots += 1
@@ -450,6 +508,7 @@ class AutonomousNodeDaemon:
         )
 
         async def _execute() -> RunOutcome:
+            notice_run_id.set(req.run_id)
             loop = asyncio.get_running_loop()
             task = asyncio.create_task(executor.execute(events, session, caps))
             def cancel() -> None:
@@ -532,7 +591,9 @@ class AutonomousNodeDaemon:
             # N1-A: Always release the node slot immediately on Emit, Suspend, Silent, or failure.
             self._active_slots = max(0, self._active_slots - 1)
             self._active_runs.pop(req.run_id, None)
+            self._busy_workspaces.remove(key)
 
+        self._worktrees.save_receipt(ident, result)
         self._completed_runs[req.run_id] = result
         if not fut.done():
             fut.set_result(result)

@@ -20,19 +20,19 @@ from pathlib import Path
 from typing import Any, Final, cast
 from urllib.parse import urlsplit
 
-from agent_runtime.adapters.autonomous_node import AutonomousNodeDaemon
+from agent_runtime.adapters.autonomous_node import AutonomousNodeDaemon, notice_run_id
 from agent_runtime.adapters.delivery.pr_delivery import PRDelivery
 from agent_runtime.adapters.executor_cli.cli_reviewer import CLIReviewer
 from agent_runtime.adapters.executor_cli.executor import DEFAULT_CLI_TEMPLATES
 from agent_runtime.adapters.executor_cli.orca import OrcaCommandTerminal, OrcaVisibleRunner, TerminalUnavailable
 from agent_runtime.adapters.executor_cli.reviewer import CODE_REVIEWER_ROLE, CoderReviewerExecutor, Reviewer
-from agent_runtime.adapters.executor_cli.reviewer_pool import ReviewerPool
+from agent_runtime.adapters.executor_cli.reviewer_pool import ReviewerPool, SwitchNotice
 from agent_runtime.adapters.executor_cli.sde import SDEExecutor
 from agent_runtime.adapters.executor_cli.worktree import OrcaWorktreeManager
 from agent_runtime.adapters.storage_sqlite.db import SQLiteDatabase
 from agent_runtime.adapters.storage_sqlite.deliveries import SQLiteDeliveryStore
 from agent_runtime.adapters.storage_sqlite.reviewers import SQLiteReviewerStore
-from agent_runtime.adapters.storage_sqlite.stores import SQLiteSessionStoreAdapter
+from agent_runtime.adapters.storage_sqlite.stores import SQLiteOutboxAdapter, SQLiteSessionStoreAdapter
 from agent_runtime.adapters.storage_sqlite.tasks import SQLiteTaskMetadataStore
 from agent_runtime.adapters.storage_sqlite.terminals import SQLiteTerminalBindingStore
 from agent_runtime.adapters.storage_sqlite.workspaces import SQLiteWorkspaceStore
@@ -172,6 +172,22 @@ def load_autonomous_node_config(path: Path) -> AutonomousNodeServiceConfig:
     return parse_autonomous_node_config(tomllib.loads(resolved.read_text(encoding="utf-8")), base_dir=resolved.parent)
 
 
+class NodeReviewNotices:
+    def __init__(self, db: SQLiteDatabase) -> None:
+        self._outbox = SQLiteOutboxAdapter(db)
+
+    def enqueue(self, notice: SwitchNotice, text: str) -> None:
+        self._outbox.enqueue(notice.inbox_id, text, metadata={**notice.metadata, "run_id": notice_run_id.get()})
+
+    def pending(self) -> list[dict[str, Any]]:
+        return [{"notice_id": msg.message_id, "run_id": msg.metadata["run_id"], "text": msg.content,
+                 "task_context": msg.metadata.get("task_context", {}), "session_id": msg.metadata.get("session_id")}
+                for msg in self._outbox.fetch_pending()]
+
+    def acknowledged(self, notice_id: str) -> None:
+        self._outbox.mark_sent(notice_id)
+
+
 def _build_node_executors(
     hb_config: HibernautConfig,
     *,
@@ -179,6 +195,9 @@ def _build_node_executors(
     project_filter: tuple[str, ...],
     role_filter: tuple[str, ...],
 ) -> tuple[dict[str, dict[str, ExecutorPort]], SQLiteDatabase]:
+    for name in role_filter:
+        if name not in hb_config.roles or hb_config.roles[name].sde is None:
+            raise ValueError(f"hibernaut.roles: '{name}' must be a configured SDE executor")
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     db = SQLiteDatabase(state_dir / "node_runtime.db")
     workspaces = SQLiteWorkspaceStore(db)
@@ -186,6 +205,7 @@ def _build_node_executors(
     tasks = SQLiteTaskMetadataStore(db)
     deliveries = SQLiteDeliveryStore(db)
     reviewers_store = SQLiteReviewerStore(db)
+    notices = NodeReviewNotices(db)
     terminals = SQLiteTerminalBindingStore(db)
 
     terminal_runner = OrcaVisibleRunner(bindings=terminals)
@@ -264,7 +284,7 @@ def _build_node_executors(
                             owner=name,
                             table=hb_config.availability.file,
                             cooldown_seconds=hb_config.availability.quota_cooldown_seconds,
-                            notify=lambda _owner, _msg: None,
+                            notify=notices.enqueue,
                         )
                         if role.sde.review
                         else None
@@ -317,6 +337,7 @@ async def serve(config: AutonomousNodeServiceConfig, token: str, stop: asyncio.E
         hub_url=config.relay_url,
         token=token,
         ssl_context=config.ssl_context(),
+        notices=NodeReviewNotices(db),
     )
     stopping = asyncio.ensure_future(stop.wait())
     try:

@@ -120,6 +120,7 @@ class RunnerRelayHub:
             frozenset(ipaddress.ip_address(p) for p in allowed_peers) if allowed_peers is not None else None
         )
         # Says why an authenticated node may not serve here, or None; asked for the hello and every heartbeat report.
+        self.notice_sink: Callable[[str, str, dict[str, Any], dict[str, Any]], None] | None = None
         self._admit = admit
         self._token = shared_token
         self._affinity = affinity
@@ -170,6 +171,10 @@ class RunnerRelayHub:
         self._local_daemons[caps.runner_id] = (epoch, daemon)
         self._registry.register(caps.runner_id, epoch, caps)
         self._affinity.reconcile_runner(caps.runner_id, daemon.worktrees.list_ready_work_keys())
+
+    def refresh_local_node(self, runner_id: str) -> None:
+        epoch, daemon = self._local_daemons[runner_id]
+        self._registry.calibrate_heartbeat(runner_id, epoch, daemon.capabilities_sync(), reconcile_slots=False)
 
     def unregister_local_node(self, runner_id: str) -> None:
         entry = self._local_daemons.pop(runner_id, None)
@@ -271,6 +276,8 @@ class RunnerRelayHub:
         finally:
             self._forget_run(req.run_id)
             self._registry.release_slot(runner_id)
+            if runner_id in self._local_daemons:
+                self.refresh_local_node(runner_id)
 
     async def _enter_dispatch_gate(self, req: RunRequest) -> _DispatchGate | None:
         # Writes to one workspace are dispatched one at a time, up to the node's acknowledgement: while a claim is
@@ -344,6 +351,7 @@ class RunnerRelayHub:
             self._run_epoch[req.run_id] = conn.conn_epoch
 
             try:
+                self._affinity.record_notice_route(req, runner_id)
                 await self._send(
                     conn,
                     {
@@ -357,12 +365,14 @@ class RunnerRelayHub:
                 # No ack deadline: once sent, the runner may already be executing, so giving up here would leave a
                 # run nobody waits for. A lost connection fails this future (_fail_runs_of).
                 ack = await ack_fut
-            except BaseException:
+            except BaseException as exc:
                 self._pending_ack.pop(req.run_id, None)
                 self._forget_run(req.run_id)
                 self._registry.release_slot(runner_id)
                 if res_fut.done():
                     res_fut.exception()  # a lost connection failed it together with ack_fut; nobody else awaits it
+                if isinstance(exc, OSError) and not isinstance(exc, RunnerConnectionLostError):
+                    raise RunnerConnectionLostError(runner_id, req.run_id, str(exc)) from exc
                 raise
 
             if not ack.get("accepted"):
@@ -435,6 +445,15 @@ class RunnerRelayHub:
             for pending in (self._pending_ack.pop(rid, None), self._pending_result.get(rid)):
                 if pending is not None and not pending.done():
                     pending.set_exception(err)
+
+    async def recover_run(self, runner_id: str, run_id: str) -> RunResult | None:
+        if runner_id not in self._local_daemons and runner_id not in self._conns:
+            raise RunnerConnectionLostError(runner_id, run_id, "is offline")
+        try:
+            result = await self.query_run(runner_id, run_id)
+            return result if result is not None and result.run_id == run_id else None
+        except (OSError, EOFError, WSConnectionClosed) as exc:
+            raise RunnerConnectionLostError(runner_id, run_id, str(exc)) from exc
 
     async def query_run(self, runner_id: str, run_id: str, *, caller_id: str = "hibernaut") -> RunResult | None:
         local_entry = self._local_daemons.get(runner_id)
@@ -600,7 +619,10 @@ class RunnerRelayHub:
                                         max_bytes=MAX_NODE_MESSAGE_BYTES)
                 if frame.get("conn_epoch") != epoch:
                     continue
-                self._dispatch_inbound(runner_id, epoch, frame)
+                if frame.get("type") == "run.notice" and self._conns.get(runner_id) is conn:
+                    await self._receive_notice(conn, frame)
+                else:
+                    self._dispatch_inbound(runner_id, epoch, frame)
         except (
             WSConnectionClosed, WSProtocolError, TimeoutError, KeyError, ValueError, OSError,
             # A peer that hangs up mid-frame or sends an endless header.
@@ -615,6 +637,16 @@ class RunnerRelayHub:
                     writer.close()
                 except OSError:
                     pass
+
+    async def _receive_notice(self, conn: _RunnerConn, frame: dict[str, Any]) -> None:
+        run_id, notice_id = str(frame.get("run_id", "")), str(frame.get("notice_id", ""))
+        route = self._affinity.notice_route(conn.runner_id, run_id)
+        if self.notice_sink is None or route is None or not notice_id:
+            return
+        owner, context = route
+        # The hub's original submission fixes the destination, even after reconnect or reclaim.
+        self.notice_sink(f"{run_id}/{notice_id}", owner, context, frame)
+        await self._send(conn, {"type": "notice.ack", "conn_epoch": conn.conn_epoch, "notice_id": notice_id})
 
     def _authenticate(
         self, token: str, runner_id: str, peer: ipaddress.IPv4Address | ipaddress.IPv6Address | None,

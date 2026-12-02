@@ -4,24 +4,21 @@ import json
 import sqlite3
 import time
 from collections.abc import Callable, Collection, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, UTC
 from typing import Any, cast
 
+from agent_runtime.adapters.session_json import forward_from_json, forward_to_json, task_link_from_json, task_link_to_json
 from agent_runtime.adapters.storage_sqlite.db import SQLiteDatabase
 from agent_runtime.core.models import (
     CONFIG_TIMER_PREFIX,
-    MAX_FORWARD_HOPS,
     ConfiguredTimer,
     Event,
     EventStatus,
-    ForwardSpec,
-    HeldReturn,
     OutboxMessage,
     OutboxStatus,
     SessionRef,
     SessionStatus,
-    TaskLink,
     TimerKind,
     TimerSpec,
     TimerStatus,
@@ -502,6 +499,22 @@ class SQLiteOutboxAdapter:
             )
         return msg
 
+    def receive_reviewer_notice(
+        self, receipt: str, inbox_id: str, context: dict[str, Any], frame: dict[str, Any]
+    ) -> None:
+        message_id = f"node_notice/{receipt}"
+        metadata = {key: context[key] for key in ("reply_channel", "reply_target", "correlation_key") if context.get(key)}
+        raw_task = frame.get("task_context")
+        task: dict[str, Any] = cast(dict[str, Any], raw_task) if isinstance(raw_task, dict) else {}
+        metadata.update(
+            kind="reviewer_switch", outcome_kind="emit", session_id=context.get("session_id") or frame.get("session_id"),
+            task_context={"executor_id": context["executor_id"], "title": str(task.get("title", ""))},
+        )
+        with self._db.transaction() as conn:
+            conn.execute("INSERT INTO outbox(message_id, inbox_id, created_at, content, status, attempts, metadata_json) "
+                         "VALUES (?, ?, ?, ?, 'pending', 0, ?) ON CONFLICT(message_id) DO NOTHING",
+                         (message_id, inbox_id, utc_now_iso(), str(frame["text"]), json.dumps(metadata, ensure_ascii=False)))
+
     def fetch_pending(self, limit: int = 20, *, now_iso: str | None = None) -> list[OutboxMessage]:
         rows = self._db.fetchall(
             """
@@ -609,110 +622,6 @@ class SQLiteLeaseLockAdapter:
             )
 
 
-def _task_link_to_json(link: TaskLink | None) -> str | None:
-    if link is None:
-        return None
-    return json.dumps({"task_id": link.task_id, "trace_id": link.trace_id, "hop_count": link.hop_count})
-
-
-def _task_link_from_json(raw: object) -> TaskLink | None:
-    if not raw:
-        return None
-    data = json.loads(str(raw))
-    if not isinstance(data, dict):
-        return None
-    fields = cast(dict[str, Any], data)
-    task_id, trace_id, hop_count = fields.get("task_id"), fields.get("trace_id"), fields.get("hop_count")
-    if not isinstance(task_id, str) or not task_id:
-        return None
-    return TaskLink(
-        task_id=task_id,
-        trace_id=trace_id if isinstance(trace_id, str) else None,
-        hop_count=hop_count if isinstance(hop_count, int) and not isinstance(hop_count, bool) else None,
-    )
-
-
-def _forward_to_json(spec: ForwardSpec | None) -> str | None:
-    return json.dumps(asdict(spec), ensure_ascii=False) if spec is not None else None
-
-
-def _forward_from_json(raw: object, inbox_id: str) -> ForwardSpec | None:
-    if not raw:
-        return None
-    # An unreadable record must not hand the session a fresh hop allowance.
-    spent = ForwardSpec(target_inbox=inbox_id, hop_count=MAX_FORWARD_HOPS)
-    try:
-        data = json.loads(str(raw))
-    except json.JSONDecodeError:
-        return spent
-    if not isinstance(data, dict):
-        return spent
-    item = cast(dict[str, Any], data)
-
-    def text(key: str) -> str | None:
-        value = item.get(key)
-        return value if isinstance(value, str) and value else None
-
-    def texts(key: str) -> tuple[str, ...]:
-        value = item.get(key)
-        return tuple(map(str, cast(list[object], value))) if isinstance(value, list) else ()
-
-    def pairs(key: str) -> tuple[tuple[str, str], ...]:
-        value = item.get(key)
-        rows = cast(list[object], value) if isinstance(value, list) else []
-        return tuple((str(cast(list[object], row)[0]), str(cast(list[object], row)[1])) for row in rows
-                     if isinstance(row, list) and len(cast(list[object], row)) == 2)
-
-    def count(key: str, fallback: int) -> int:
-        value = item.get(key)
-        return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else fallback
-
-    return ForwardSpec(
-        target_inbox=text("target_inbox") or inbox_id,
-        target_agent=text("target_agent"),
-        return_to=text("return_to"),
-        hop_count=count("hop_count", MAX_FORWARD_HOPS),
-        forwarded_from=text("forwarded_from"),
-        question_parents=texts("question_parents"), question_inbox=text("question_inbox"),
-        parent_session_id=text("parent_session_id"),
-        trace_id=text("trace_id") or "",
-        parent_event_id=text("parent_event_id") or "",
-        reply_channel=text("reply_channel"),
-        reply_target=text("reply_target"),
-        origin_key=text("origin_key"),
-        task_key=text("task_key"),
-        return_key=text("return_key"),
-        delegation_id=text("delegation_id"),
-        work_key=text("work_key"),
-        from_person=item.get("from_person") is True,
-        pending_returns=texts("pending_returns"),
-        cancelled_returns=texts("cancelled_returns"),
-        settled_returns=pairs("settled_returns"),
-        handed_on=item.get("handed_on") is True,
-        closed=item.get("closed") is True,
-        continued_in=text("continued_in"),
-        replayed=item.get("replayed") is True,
-        owed_failures=texts("owed_failures"),
-        held=_held_from_json(item.get("held")),
-    )
-
-
-def _held_from_json(raw: object) -> HeldReturn | None:
-    if not isinstance(raw, dict):
-        return None
-    item = cast(dict[str, Any], raw)
-    payload, fields = item.get("payload"), item.get("task_fields")
-    if not isinstance(payload, dict) or not item.get("external_id"):
-        return None
-    return HeldReturn(
-        agent_id=str(item.get("agent_id") or ""),
-        external_id=str(item["external_id"]),
-        payload=cast(dict[str, Any], payload),
-        reason=str(item.get("reason") or ""),
-        task_fields=cast(dict[str, Any], fields) if isinstance(fields, dict) else {},
-    )
-
-
 class SQLiteSessionStoreAdapter:
     def __init__(self, db: SQLiteDatabase, on_closed: Callable[[str], None] | None = None) -> None:
         self._db = db
@@ -737,8 +646,8 @@ class SQLiteSessionStoreAdapter:
             pending_request_id=row["pending_request_id"],
             updated_at=str(row["updated_at"]),
             parent_session_id=row["parent_session_id"],
-            task_link=_task_link_from_json(row["task_link"]),
-            forward=_forward_from_json(row["forward"], str(row["inbox_id"])),
+            task_link=task_link_from_json(row["task_link"]),
+            forward=forward_from_json(row["forward"], str(row["inbox_id"])),
         )
 
     def get(self, session_id: str) -> SessionRef | None:
@@ -925,8 +834,8 @@ class SQLiteSessionStoreAdapter:
                     session.pending_request_id,
                     session.updated_at,
                     session.parent_session_id,
-                    _task_link_to_json(session.task_link),
-                    _forward_to_json(session.forward),
+                    task_link_to_json(session.task_link),
+                    forward_to_json(session.forward),
                 ),
             )
         self._closed(*ended)

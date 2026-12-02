@@ -38,7 +38,7 @@
 
 ### 节点隔离（冲突 4）
 
-**R9（已删去）** 节点上的 `Bash` 与本机 SDE 一样由 `PermissionPort` 按策略判定，不加本机没有的限制；`[runner.sde] bash` 缺省为 `policy`。（事项 173，2026-12-02，Kun 定）
+**R9（已删去）** 节点上的开发轮与本机 SDE 用同一组工具，不加本机没有的限制：本机 SDE 不问就跑的工具（`Read`、`Grep`、`Glob`、`Edit`、`Write`、`MultiEdit`、`NotebookEdit`、`Bash`）在节点上也不问，本机拒的（subagent）在节点上也拒，策略判为 `block` 的仍拦；`[runner.sde] bash` 缺省为 `policy`。（事项 173，2026-12-02，Kun 定）
 
 ### Orca 终端（W4、冲突 5）
 

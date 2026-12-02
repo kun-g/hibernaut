@@ -32,6 +32,7 @@ node_wait_retry_seconds = 300
 include_host_node = true   # N3-A: 本机与远端节点三机平权
 ```
 
+- 自治角色须为 SDE。评审由 SDE 在节点内调用。切换时，已经挂起的主控会话继续使用主控工作区，有旧开发节点归属的会话继续使用该节点。
 - 同一个 role 不能同时出现在 `[runner.sde].roles` 与 `[runner.autonomous].roles`。
 - 与 `[runner.sde]` 不同，`[runner.autonomous].roles` 允许 `interactive = true`（节点原生运行 Orca 可见终端）。
 

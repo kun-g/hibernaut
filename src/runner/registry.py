@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from collections.abc import Mapping, Sequence
 
 from runner.protocol import PINNED_RUNNER_KEY, RETURN_BUNDLE_KEY, RunRequest, RunnerCapabilities, utc_now_iso
@@ -50,11 +52,28 @@ class WorkspaceAffinityStore:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_affinity_runner ON workspace_affinity(runner_id)"
         )
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS run_notice_routes (run_id TEXT PRIMARY KEY, runner_id TEXT NOT NULL, "
+            "owner_scope TEXT NOT NULL, context TEXT NOT NULL)"
+        )
         self._conn.commit()
 
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def record_notice_route(self, req: RunRequest, runner_id: str) -> None:
+        context = req.metadata.get("notice_context")
+        if req.autonomous and isinstance(context, dict):
+            with self._lock, self._conn:
+                self._conn.execute("INSERT OR REPLACE INTO run_notice_routes VALUES (?, ?, ?, ?)",
+                                   (req.run_id, runner_id, req.owner_scope, json.dumps(context)))
+
+    def notice_route(self, runner_id: str, run_id: str) -> tuple[str, dict[str, Any]] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT owner_scope, context FROM run_notice_routes WHERE runner_id=? AND run_id=?",
+                                     (runner_id, run_id)).fetchone()
+        return (str(row[0]), json.loads(row[1])) if row else None
 
     def bind(
         self,
@@ -196,13 +215,15 @@ class NodeRegistry:
                 online=True,
             )
 
-    def calibrate_heartbeat(self, runner_id: str, conn_epoch: int, caps: RunnerCapabilities) -> bool:
+    def calibrate_heartbeat(self, runner_id: str, conn_epoch: int, caps: RunnerCapabilities, *,
+                            reconcile_slots: bool = True) -> bool:
         with self._lock:
             rec = self._nodes.get(runner_id)
             if rec is None or rec.conn_epoch != conn_epoch:
                 return False
             rec.capabilities = caps
-            rec.reserved_slots = caps.slots.active_runs
+            if reconcile_slots:
+                rec.reserved_slots = caps.slots.active_runs
             rec.last_seen_mono = time.monotonic()
             rec.online = True
             return True
