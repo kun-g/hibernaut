@@ -37,7 +37,7 @@ python -m agent_runtime.app.main host-mcp serve "$P"
 
 `register` 新建 0700 目录、服务清单和 0600 本地 grant。已有目录会被保留。默认取登记当时的 `CODEX_HOME`，未设置时取 `~/.codex`。其他已授权的 Codex profile 可显式指定 `--codex-home /absolute/path`。请在可信目录下登记。若客户端已有 `hb_scys`，登记时用 `--name hb_scys_pilot` 选择空闲名称。隔离测试可将预期源指定为 `--origin http://127.0.0.1:PORT`。
 
-`serve` 在前台持有本机 Unix socket。首次获准调用时，它连接该 Codex home 的标准控制 socket，在其 daemon 内创建一个专用、临时、只读的线程。HB 在这个线程上直接调用 MCP。上游请求和 OAuth 刷新都由现有 Codex 执行。服务端对每个请求在 stderr 写一行 `connector-receipt <JSON>` 回执（格式见 `schemas/connectors/v1/receipt.schema.json`），只记服务、工具、参数与返回内容的 SHA-256、结果和拒绝原因，不记参数和返回内容。HB 重新核对生效的注册、源站和工具策略，专用线程关闭其他已配置的 MCP 和插件。上游要求确认、拒绝访问或不可达时，本次调用失败。遇到限流，返回并保存上游的 `retryAfterSeconds` 截止时间。连接中断时，HB 放弃该次调用，下次请求重新建立连接。正常退出会取消对专用线程的订阅，重启后建立新线程。
+`serve` 在前台持有本机 Unix socket。首次获准调用时，它连接该 Codex home 的标准控制 socket，在其 daemon 内创建一个专用、临时、只读的线程。HB 在这个线程上直接调用 MCP。上游请求和 OAuth 刷新都由现有 Codex 执行。服务端对每个请求在 stderr 写一行 `connector-receipt <JSON>` 回执（格式见 `schemas/connectors/v1/receipt.schema.json`），只记服务、工具、参数与返回内容的 SHA-256、结果和拒绝原因，不记参数和返回内容。HB 重新核对生效的注册、源站和工具策略，专用线程关闭其他已配置的 MCP 和插件。上游要求确认、拒绝访问或不可达时，本次调用失败。遇到限流，返回并保存上游的 `retryAfterSeconds` 截止时间。Codex daemon 自动更新时会重启，留下的控制连接已断：请求在发出工具调用之前就失败时，HB 重新连接一次，建新的专用线程，再走一遍核对和调用。工具调用已经发出后连接中断，HB 放弃该次调用、不重发，下次请求重新建立连接。daemon 没在运行时调用失败（`unavailable`），HB 不负责拉起 daemon。正常退出会取消对专用线程的订阅，重启后建立新线程。
 
 ## 手动客户端
 
