@@ -34,10 +34,13 @@ from agent_runtime.adapters.executor_cli.peer_handoff import (
     PeerHandoff,
     parse_result,
     resend_message,
+    stop_line,
+    stop_message,
     task_message,
 )
 from agent_runtime.adapters.executor_cli.process import ProcessTimeout
 from agent_runtime.adapters.executor_cli.run_state import TurnSlot, detached, parked
+from agent_runtime.adapters.storage_sqlite.peer_mailbox import StrayResult
 from agent_runtime.adapters.storage_sqlite.terminals import SQLiteTerminalBindingStore, TerminalBinding
 from agent_runtime.core.models import Emit, Event, RunOutcome, SessionRef, Silent, Suspend, new_id
 from agent_runtime.core.ports import RunCapabilities
@@ -480,7 +483,7 @@ class OrcaVisibleRunner:
     ) -> RoleReply:
         # The task goes to the session as a peer message and the result comes back through the receiver's inbox, so
         # nothing the session needs lives in a directory this process owns.
-        await asyncio.to_thread(peer.receiver)
+        reply_addr = (await asyncio.to_thread(peer.receiver)).address
         saved = slot.take(slot_label) if slot is not None else None
         if saved is not None and slot is not None:
             picked = await self._pick_up(peer, profile, saved, slot, workdir=workdir, schema=schema,
@@ -536,7 +539,7 @@ class OrcaVisibleRunner:
                 assert handle is not None and native is not None
                 since = time.time() - 1
                 body = task_message(prompt, task_id=task_id, attempt_id=attempt, reply_to=peer.name,
-                                    schema_name=schema_name, schema=schema)
+                                    reply_addr=reply_addr, schema_name=schema_name, schema=schema)
                 loop = asyncio.get_running_loop()
                 when = deadline.when()
                 record: dict[str, Any] = {
@@ -614,10 +617,11 @@ class OrcaVisibleRunner:
             target = await asyncio.to_thread(peer.find, native, workdir)
         if target is None:
             # The session is gone; a result it sent before ending is still in the receiver's inbox.
-            await asyncio.to_thread(peer.ingest)
+            await self._ingest(peer)
             for reply in await asyncio.to_thread(peer.replies_at, addresses, since):
                 data, _ = parse_result(reply.body, schema, task_id=task_id, attempt_id=attempt)
                 if data is not None:
+                    await asyncio.to_thread(peer.handled, reply.msg_id, "accepted")
                     slot.record(str(saved.get("label")), {**saved, "result": data})
                     return RoleReply(data=data, native_session_id=native, handle=handle)
             slot.note(f"Orca terminal {handle} ended without a result for attempt {attempt}, so the turn ran again")
@@ -690,11 +694,12 @@ class OrcaVisibleRunner:
         while True:
             if is_interrupted():
                 raise asyncio.CancelledError("visible run interrupted by a new event")
-            await asyncio.to_thread(peer.ingest)
+            await self._ingest(peer)
             for receipt in await asyncio.to_thread(peer.receipts, sent, target, since):
                 self._held(receipt.record, target, handle, inbox_id)
             for reply in await asyncio.to_thread(peer.replies, target, since):
                 data, error = parse_result(reply.body, schema, task_id=task_id, attempt_id=attempt)
+                await asyncio.to_thread(peer.handled, reply.msg_id, "accepted" if data is not None else "rejected")
                 if data is not None:
                     return data
                 resends += 1
@@ -705,7 +710,9 @@ class OrcaVisibleRunner:
                         f"session {target.name or target.session_id} sent {resends} result messages that were not "
                         f"accepted (limit {peer.config.max_resends} resends); the last: {error}"
                     )
-                notice = resend_message(error, task_id=task_id, attempt_id=attempt, reply_to=peer.name, tries_left=left)
+                reply_addr = (await asyncio.to_thread(peer.receiver)).address
+                notice = resend_message(error, task_id=task_id, attempt_id=attempt, reply_to=peer.name,
+                                        reply_addr=reply_addr, tries_left=left)
                 sent.append(await asyncio.to_thread(peer.send, target, notice))
             if gone:
                 raise ClaudeCodeError(f"Orca terminal {handle} exited before it returned its result")
@@ -730,6 +737,62 @@ class OrcaVisibleRunner:
                 self._notify(inbox_id, text)
             except Exception:
                 _log.exception("Could not write the held-message notice to the Outbox")
+
+    async def _ingest(self, peer: PeerHandoff) -> None:
+        # Every read of the receiver's inbox also takes the results of stopped tasks out of it, before any turn
+        # looks for its own replies.
+        await asyncio.to_thread(peer.ingest)
+        await self._report(peer)
+
+    async def report_strays(self) -> list[StrayResult]:
+        # Reads the receiver's inbox now and reports results that arrived for stopped tasks.
+        if self._peer is None:
+            return []
+        await asyncio.to_thread(self._peer.ingest)
+        return await self._report(self._peer)
+
+    async def _report(self, peer: PeerHandoff) -> list[StrayResult]:
+        strays = await asyncio.to_thread(peer.strays)
+        for stray in strays:
+            sender = stray.record.record.get("from_name") or stray.record.from_addr or "?"
+            text = (
+                f"[hibernaut] 收到已停止任务的结果，没有接收：任务 {stray.task_id}（attempt {stray.attempt_id}）"
+                f"在 {stray.stopped_at} 已停止（{stray.reason}），会话 {sender} 之后仍交回了结果（消息 "
+                f"{stray.record.msg_id}）。结果未处理；工作区里如有它的提交，需要时请重新派单。"
+            )
+            _log.warning("%s", text)
+            if self._notify is not None and stray.inbox_id:
+                try:
+                    self._notify(stray.inbox_id, text)
+                except Exception:
+                    _log.exception("Could not write the stray-result notice to the Outbox")
+        return strays
+
+    async def tell_stopped(self, session_id: str, reason: str, *, inbox_id: str | None) -> str:
+        # Tells the session still open in the terminal of a stopped or failed task to stop, and records the attempt
+        # so a result it sends anyway is reported. Returns a line for the task's result; "" when no terminal is live.
+        binding = self._bindings.get(session_id) if self._bindings is not None else None
+        if binding is None or not binding.handle:
+            return ""
+        peer = self._peer if binding.peer_socket else None
+        if peer is not None and binding.peer_attempt:
+            # Recorded before the notice goes out, so a result racing it is caught too.
+            await asyncio.to_thread(peer.mark_stopped, session_id, binding.peer_attempt, inbox_id, reason)
+        workdir = Path(binding.workdir)
+        if not await self._live(binding, ROLE_AGENT, workdir):
+            return ""
+        try:
+            if peer is not None:
+                target = await asyncio.to_thread(peer.find, binding.native_session_id or "", workdir)
+                if target is None:
+                    return f"Terminal: {binding.handle} has no reachable session to tell that the task stopped"
+                await asyncio.to_thread(peer.send, target, stop_message(
+                    reason, task_id=session_id, attempt_id=binding.peer_attempt, reply_to=peer.name))
+            else:
+                await self._send(binding, stop_line(reason), workdir)
+        except (ClaudeCodeError, ContinuationUnconfirmed, *_ORCA_ERRORS) as exc:
+            return f"Terminal: could not tell {binding.handle} that the task stopped: {type(exc).__name__} {exc}"
+        return f"Terminal: told the session in {binding.handle} that the task stopped; it is kept"
 
     async def _exit_session(self, binding: TerminalBinding, workdir: Path) -> bool:
         # Asks Claude Code to quit the way a person would, then waits for the terminal and its process to end.

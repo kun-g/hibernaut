@@ -143,6 +143,38 @@ CREATE TABLE IF NOT EXISTS peer_messages (
 CREATE INDEX IF NOT EXISTS idx_peer_messages_open
     ON peer_messages (receiver, kind, consumed_at, ts);
 
+-- Task attempts Hibernaut stopped and told their session about: a result that names one and that no turn accepted
+-- or answered is reported once (and marked consumed) instead of staying unread.
+CREATE TABLE IF NOT EXISTS peer_stopped (
+    receiver TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    inbox_id TEXT,
+    reason TEXT NOT NULL,
+    stopped_at TEXT NOT NULL,
+    PRIMARY KEY (receiver, task_id, attempt_id)
+);
+
+-- The task and attempt each user message names, read once from its body (NULL when it names none), whether or not a
+-- turn has consumed it: which messages belong to a stopped attempt is then a join, however late the stop comes.
+CREATE TABLE IF NOT EXISTS peer_result_ids (
+    msg_id TEXT PRIMARY KEY,
+    receiver TEXT NOT NULL,
+    task_id TEXT,
+    attempt_id TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_peer_result_ids_attempt
+    ON peer_result_ids (receiver, task_id, attempt_id);
+
+-- What became of a result message: accepted as a turn's result, answered with a resend, or reported as a stray.
+CREATE TABLE IF NOT EXISTS peer_handled (
+    msg_id TEXT PRIMARY KEY,
+    receiver TEXT NOT NULL,
+    how TEXT NOT NULL CHECK (how IN ('accepted', 'rejected', 'stray')),
+    handled_at TEXT NOT NULL
+);
+
 -- Per-task facts that outlive one session and are read by other executors (keyed like workspaces).
 CREATE TABLE IF NOT EXISTS task_metadata (
     work_key TEXT PRIMARY KEY,

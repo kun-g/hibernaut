@@ -9,7 +9,14 @@ from collections.abc import Sequence
 from ccpeer.errors import PeerError
 from ccpeer.inbox import Cursor, Inbox
 from ccpeer.protocol import DEFAULT_MODE, PEER_MODES
-from ccpeer.receiver import config_from, receiver_info, run, state_dir
+from ccpeer.receiver import (
+    DEFAULT_CODE_CHECK_SEC,
+    EXIT_CODE_CHANGED,
+    config_from,
+    receiver_info,
+    run,
+    state_dir,
+)
 from ccpeer.sender import send
 from ccpeer.sessions import discover
 
@@ -48,6 +55,9 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument("--socket-dir", default=None, metavar="DIR", help="default /tmp/cc-socks")
     sv.add_argument("--heartbeat", type=float, default=60.0, metavar="SEC",
                     help="how often the registration is rewritten")
+    sv.add_argument("--code-check", type=float, default=DEFAULT_CODE_CHECK_SEC, metavar="SEC",
+                    help=f"exit with status {EXIT_CODE_CHANGED} when the ccpeer package changes on disk, checked "
+                         "this often, so the supervisor restarts the new code; 0 never checks")
 
     ib = sub.add_parser("inbox", help="print received records as JSONL; the next cursor goes to stderr")
     state(ib)
@@ -89,7 +99,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                               "bytes": result.bytes_sent}, ensure_ascii=False))
             return 0
         if args.cmd == "serve":
-            return run(config_from(args.name, args.config_dirs, args.state_dir, args.socket_dir, args.heartbeat))
+            return run(config_from(args.name, args.config_dirs, args.state_dir, args.socket_dir, args.heartbeat,
+                                   args.code_check))
         if args.cmd == "inbox":
             inbox = Inbox(state_dir(args.name, args.state_dir))
             log = inbox.control if args.control else inbox.messages

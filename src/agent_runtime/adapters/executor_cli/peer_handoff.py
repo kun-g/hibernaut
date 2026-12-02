@@ -15,7 +15,7 @@ from ccpeer import CursorError, Inbox, PeerError, ReceiverInfo, Session
 
 from agent_runtime.adapters.executor_cli.claude_code import ClaudeCodeError
 from agent_runtime.adapters.executor_cli.handoff_mcp import schema_errors
-from agent_runtime.adapters.storage_sqlite.peer_mailbox import PeerRecord, SQLitePeerMailbox
+from agent_runtime.adapters.storage_sqlite.peer_mailbox import PeerRecord, SQLitePeerMailbox, StrayResult
 
 TASK_HEADER = "hibernaut-task"
 RESULT_IDS = ("task_id", "attempt_id")
@@ -46,29 +46,70 @@ def same_address(a: str | None, b: str | None) -> bool:
     return a is not None and b is not None and urllib.parse.unquote(a) == urllib.parse.unquote(b)
 
 
-def task_message(prompt: str, *, task_id: str, attempt_id: str, reply_to: str, schema_name: str,
+def _reply_route(reply_to: str, reply_addr: str) -> str:
+    # By name first; the address reaches the same receiver when the name does not resolve (12-01: a receiver on old
+    # code did not answer to its name for hours).
+    return (
+        f"SendMessage to \"{reply_to}\" (if sending to that name fails, send to \"{reply_addr}\", its address; both "
+        "reach Hibernaut's receiver). The receiver is a program, not a Claude session, so a delivery note saying the "
+        "message is \"not yet read by its Claude\" is normal: it was delivered"
+    )
+
+
+def task_message(prompt: str, *, task_id: str, attempt_id: str, reply_to: str, reply_addr: str, schema_name: str,
                  schema: Mapping[str, Any]) -> str:
-    header = json.dumps({"task_id": task_id, "attempt_id": attempt_id, "reply_to": reply_to, "schema": schema_name},
-                        ensure_ascii=False)
+    header = json.dumps({"task_id": task_id, "attempt_id": attempt_id, "reply_to": reply_to, "reply_addr": reply_addr,
+                         "schema": schema_name}, ensure_ascii=False)
     shape = {"task_id": task_id, "attempt_id": attempt_id, "...": "the result fields"}
     return (
         f"{TASK_HEADER} {header}\n\n{prompt}\n\n## Result handoff\n"
         "A person may watch this terminal and answer questions here; keep progress visible. As the final action, "
-        f"send your result with SendMessage to \"{reply_to}\": the message is exactly one JSON object and nothing "
-        f"else, {json.dumps(shape, ensure_ascii=False)}, carrying task_id \"{task_id}\", attempt_id \"{attempt_id}\" "
-        "and the fields of this JSON Schema. That message is the only way the result is read; if Hibernaut answers "
-        "that it is malformed, fix it and send it again.\n"
+        f"send your result with {_reply_route(reply_to, reply_addr)}. The message is exactly one JSON object and "
+        f"nothing else, {json.dumps(shape, ensure_ascii=False)}, carrying task_id \"{task_id}\", attempt_id "
+        f"\"{attempt_id}\" and the fields of this JSON Schema. That message is the only way the result is read; if "
+        "Hibernaut answers that it is malformed, fix it and send it again. If Hibernaut tells you the task stopped, "
+        "stop and send no result.\n"
         f"Result schema ({schema_name}):\n```json\n{json.dumps(schema, ensure_ascii=False)}\n```"
     )
 
 
-def resend_message(error: str, *, task_id: str, attempt_id: str, reply_to: str, tries_left: int) -> str:
+def resend_message(error: str, *, task_id: str, attempt_id: str, reply_to: str, reply_addr: str, tries_left: int) -> str:
+    header = json.dumps({"task_id": task_id, "attempt_id": attempt_id, "reply_to": reply_to, "reply_addr": reply_addr})
     return (
-        f"{TASK_HEADER} {json.dumps({'task_id': task_id, 'attempt_id': attempt_id, 'reply_to': reply_to})}\n\n"
-        f"Your result message was not accepted: {error}. Send it again with SendMessage to \"{reply_to}\" as exactly "
-        f"one JSON object with task_id \"{task_id}\", attempt_id \"{attempt_id}\" and the result fields; "
+        f"{TASK_HEADER} {header}\n\n"
+        f"Your result message was not accepted: {error}. Send it again with {_reply_route(reply_to, reply_addr)}. "
+        f"Send exactly one JSON object with task_id \"{task_id}\", attempt_id \"{attempt_id}\" and the result fields; "
         f"{tries_left} more malformed repl{'y' if tries_left == 1 else 'ies'} fail this turn."
     )
+
+
+def stop_line(reason: str) -> str:
+    return f"任务已停止：{' '.join(reason.split())}。不要继续这个任务，也不要交结果；Hibernaut 不再接收它。之后若收到新的任务消息，按新消息做。"
+
+
+def stop_message(reason: str, *, task_id: str, attempt_id: str | None, reply_to: str) -> str:
+    header = json.dumps({"task_id": task_id, "attempt_id": attempt_id, "reply_to": reply_to, "stopped": True},
+                        ensure_ascii=False)
+    return f"{TASK_HEADER} {header}\n\n{stop_line(reason)}"
+
+
+def result_ids(body: str) -> tuple[str, str] | None:
+    # The task and attempt a result message names, whether or not it is otherwise valid.
+    text = body.strip()
+    fenced = _FENCE_RE.match(text)
+    if fenced is not None:
+        text = fenced.group(1).strip()
+    try:
+        raw: object = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    data = cast(dict[str, Any], raw)
+    task_id, attempt_id = data.get("task_id"), data.get("attempt_id")
+    if isinstance(task_id, str) and isinstance(attempt_id, str):
+        return task_id, attempt_id
+    return None
 
 
 def parse_result(body: str, schema: Mapping[str, Any], *, task_id: str, attempt_id: str) -> tuple[dict[str, Any] | None, str]:
@@ -137,6 +178,16 @@ class PeerHandoff:
                     page = jsonl.read(0)
                 if page.records or page.cursor != offset:
                     self.mailbox.store(log, page.records, page.cursor)
+
+    def mark_stopped(self, task_id: str, attempt_id: str, inbox_id: str | None, reason: str) -> None:
+        self.mailbox.mark_stopped(task_id, attempt_id, inbox_id, reason)
+
+    def handled(self, msg_id: str, how: str) -> None:
+        self.mailbox.mark_handled(msg_id, how)
+
+    def strays(self) -> list[StrayResult]:
+        # Results that arrived for attempts Hibernaut stopped; call after ingest().
+        return self.mailbox.take_strays(result_ids)
 
     def replies(self, session: Session, since: float) -> list[PeerRecord]:
         return self.mailbox.take("user", _addresses(session), since)

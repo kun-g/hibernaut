@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from agent_runtime.adapters.storage_sqlite.db import SQLiteDatabase
@@ -17,6 +18,20 @@ class PeerRecord:
     body: str
     ts: float
     record: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class StrayResult:
+    record: PeerRecord
+    task_id: str
+    attempt_id: str
+    inbox_id: str | None
+    reason: str
+    stopped_at: str
+
+
+# Stopped attempts older than this are forgotten; a session told to stop does not answer weeks later.
+_STOPPED_KEEP = timedelta(days=30)
 
 
 class SQLitePeerMailbox:
@@ -77,6 +92,64 @@ class SQLitePeerMailbox:
                        ts=float(r["ts"]), record=cast(dict[str, Any], json.loads(r["record_json"])))
             for r in rows
         ]
+
+    def mark_stopped(self, task_id: str, attempt_id: str, inbox_id: str | None, reason: str) -> None:
+        now = datetime.now(UTC)
+        with self._db.transaction() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO peer_stopped (receiver, task_id, attempt_id, inbox_id, reason, stopped_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (self.receiver, task_id, attempt_id, inbox_id, reason, now.isoformat()),
+            )
+            # peer_handled is kept, like peer_messages: a forgotten 'accepted' would turn that result into a stray.
+            conn.execute("DELETE FROM peer_stopped WHERE receiver = ? AND stopped_at < ?",
+                         (self.receiver, (now - _STOPPED_KEEP).isoformat()))
+
+    def mark_handled(self, msg_id: str, how: str) -> None:
+        # how: 'accepted' (a turn's result) or 'rejected' (answered with a resend); either way it is no stray.
+        with self._db.transaction() as conn:
+            conn.execute("INSERT OR IGNORE INTO peer_handled (msg_id, receiver, how, handled_at) VALUES (?, ?, ?, ?)",
+                         (msg_id, self.receiver, how, utc_now_iso()))
+
+    def take_strays(self, ids_of: Callable[[str], tuple[str, str] | None]) -> list[StrayResult]:
+        # User messages that name a stopped attempt (ids_of reads task_id and attempt_id from a body) and that no turn
+        # accepted or answered, consumed or not (a turn's take() marks its whole batch and accepts only one), oldest
+        # first. Each body is read once into peer_result_ids, so the match is a join that a later stop or a later
+        # consumer cannot get ahead of. Each stray is returned once, marked consumed and recorded as handled. One
+        # transaction: if anything fails, nothing of it counts and the next call starts over.
+        with self._db.transaction() as conn:
+            unread = conn.execute(
+                "SELECT msg_id, body FROM peer_messages m WHERE receiver = ? AND kind = 'user' "
+                "AND NOT EXISTS (SELECT 1 FROM peer_result_ids i WHERE i.msg_id = m.msg_id)", (self.receiver,),
+            ).fetchall()
+            for r in unread:
+                ids = ids_of(str(r["body"]))
+                conn.execute("INSERT OR IGNORE INTO peer_result_ids (msg_id, receiver, task_id, attempt_id) VALUES (?, ?, ?, ?)",
+                             (r["msg_id"], self.receiver, *(ids if ids is not None else (None, None))))
+            rows = conn.execute(
+                "SELECT m.msg_id, m.kind, m.from_addr, m.body, m.record_json, m.ts, i.task_id, i.attempt_id, "
+                "s.inbox_id, s.reason, s.stopped_at "
+                "FROM peer_result_ids i "
+                "JOIN peer_stopped s ON s.receiver = i.receiver AND s.task_id = i.task_id AND s.attempt_id = i.attempt_id "
+                "JOIN peer_messages m ON m.msg_id = i.msg_id "
+                "WHERE i.receiver = ? AND NOT EXISTS (SELECT 1 FROM peer_handled h WHERE h.msg_id = i.msg_id) "
+                "ORDER BY m.ts, m.rowid",
+                (self.receiver,),
+            ).fetchall()
+            found: list[StrayResult] = []
+            now = utc_now_iso()
+            for r in rows:
+                conn.execute("UPDATE peer_messages SET consumed_at = COALESCE(consumed_at, ?) WHERE msg_id = ?",
+                             (now, r["msg_id"]))
+                conn.execute("INSERT OR IGNORE INTO peer_handled (msg_id, receiver, how, handled_at) VALUES (?, ?, 'stray', ?)",
+                             (r["msg_id"], self.receiver, now))
+                record = PeerRecord(msg_id=str(r["msg_id"]), kind=str(r["kind"]), from_addr=r["from_addr"],
+                                    body=str(r["body"]), ts=float(r["ts"]),
+                                    record=cast(dict[str, Any], json.loads(r["record_json"])))
+                found.append(StrayResult(record=record, task_id=str(r["task_id"]), attempt_id=str(r["attempt_id"]),
+                                         inbox_id=r["inbox_id"], reason=str(r["reason"]),
+                                         stopped_at=str(r["stopped_at"])))
+        return found
 
     def take_controls(self, orig_msg_ids: Collection[str], from_addrs: Collection[str], since: float) -> list[PeerRecord]:
         # Control receipts (`held` and the like) about messages Hibernaut sent, or from the conversation's session.

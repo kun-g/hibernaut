@@ -1,5 +1,6 @@
 # ccpeer receiver "hibernaut": SDE and reviewer sessions in Orca terminals hand their results back to it (handoff =
 # "peer"). Same PID namespace as those sessions, so the pidDomain both sides compute agrees (方案 B L1).
+# It exits with status 3 when an update changes src/ccpeer/ in @CHECKOUT@; Restart=always starts the new code.
 [Unit]
 Description=ccpeer receiver for Hibernaut
 # No After=default.target: WantedBy=default.target already orders default.target after this unit, and the reverse
