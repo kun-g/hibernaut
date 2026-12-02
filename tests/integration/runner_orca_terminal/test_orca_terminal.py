@@ -4,8 +4,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import sys
 from pathlib import Path
+from typing import Any
 
+import pytest
+
+from runner import orca_terminal
 from runner.protocol import InterruptRequest, RunResult
 from tests.support.writable_sde import (
     COMMIT_SCRIPT,
@@ -60,6 +65,16 @@ def test_an_orca_that_will_not_open_the_terminal_refuses_the_run(tmp_path: Path)
     assert not list(tmp_path.glob("logs-my-mbp/*/*.log")), "nothing ran headless instead"
 
 
+def test_a_terminal_already_gone_after_create_refuses_the_run(tmp_path: Path) -> None:
+    orca = FakeOrca(torn_down=True)
+    result = _run(tmp_path, orca)
+
+    assert (result.status, result.error_kind) == ("refused", "config_error")
+    assert "not listed" in (result.error_summary or "")
+    assert orca.called("list") and orca.called("close")
+    assert not list(tmp_path.glob("logs-my-mbp/*/*.log")), "nothing ran headless instead"
+
+
 def test_a_terminal_that_goes_away_under_the_cli_fails_the_run(tmp_path: Path) -> None:
     orca = FakeOrca(vanish=True)
     result = _run(tmp_path, orca, script=SLOW_SCRIPT)
@@ -88,3 +103,23 @@ def test_an_interrupt_closes_the_terminal_and_its_cli(tmp_path: Path) -> None:
         daemon.close()
     assert result.status == "interrupted"
     assert orca.called("close") and all(p.returncode is not None for p in orca.procs.values())
+
+
+def test_orca_commands_run_in_a_session_of_their_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The orca CLI ending must not signal anything of the node's session; it gets the node's filtered environment.
+    seen: list[dict[str, Any]] = []
+
+    async def fake_exec(*args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs)
+        return await real_exec(sys.executable, "-c", "print('{}')", **kwargs)
+
+    real_exec = asyncio.create_subprocess_exec
+    monkeypatch.setattr(orca_terminal.shutil, "which", lambda _: "/usr/local/bin/orca")
+    monkeypatch.setattr(orca_terminal.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setenv("HB_NODE_SECRET", "x")
+    rc, out, _ = asyncio.run(orca_terminal.SubprocessOrcaRunner().run(("terminal", "list"), cwd=tmp_path))
+
+    assert (rc, out.strip()) == (0, "{}")
+    (kwargs,) = seen
+    assert kwargs["start_new_session"] is True
+    assert "HB_NODE_SECRET" not in kwargs["env"]

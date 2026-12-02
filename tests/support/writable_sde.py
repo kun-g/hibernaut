@@ -64,10 +64,13 @@ def _reply(result: dict[str, Any]) -> str:
 
 class FakeOrca:
     # The orca CLI as the node calls it (`--json` replies). `terminal create` runs the command in a shell the way a
-    # terminal would, with the terminal's own environment; `close` hangs it up. vanish: `list` never shows a terminal.
-    def __init__(self, *, fail_create: bool = False, vanish: bool = False) -> None:
+    # terminal would, with the terminal's own environment; `close` hangs it up. vanish: the terminal is gone from `list`
+    # after the first listing; torn_down: `create` answers with a handle but no terminal is left to run the command.
+    def __init__(self, *, fail_create: bool = False, vanish: bool = False, torn_down: bool = False) -> None:
         self.fail_create = fail_create
         self.vanish = vanish
+        self.torn_down = torn_down
+        self.lists = 0
         self.calls: list[tuple[str, ...]] = []
         self.procs: dict[str, asyncio.subprocess.Process] = {}
 
@@ -81,13 +84,17 @@ class FakeOrca:
             if self.fail_create:
                 return 1, "", "orca daemon not running"
             handle = f"term-{len(self.procs) + 1}"
+            if self.torn_down:
+                return 0, _reply({"terminal": {"handle": handle}}), ""
             self.procs[handle] = await asyncio.create_subprocess_shell(
                 call[call.index("--command") + 1], cwd=cwd, env={**os.environ, "HB_TERMINAL_SECRET": "s3cret"},
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, start_new_session=True,
             )
             return 0, _reply({"terminal": {"handle": handle}}), ""
         if call[:2] == ("terminal", "list"):
-            live = [] if self.vanish else [{"handle": h} for h, p in self.procs.items() if p.returncode is None]
+            self.lists += 1
+            gone = self.vanish and self.lists > 1
+            live = [] if gone else [{"handle": h} for h, p in self.procs.items() if p.returncode is None]
             return 0, _reply({"terminals": live}), ""
         if call[:2] == ("terminal", "close"):
             proc = self.procs.get(call[call.index("--terminal") + 1])

@@ -50,6 +50,31 @@ def test_git_files_in_the_worktree_are_not_written(worktree: Path, path: str) ->
     "gh pr merge 12",
     "gh   pr create --fill",
     "gh api -X PUT repos/o/r/pulls/1/merge",
+    # Anywhere in a list, pipeline or background job.
+    "true && git push origin HEAD:main",
+    "echo ok | git push origin hb/x",
+    "git push origin hb/x &",
+    "make test; git push",
+    "false || gh pr merge 3",
+    "pytest\ngit push",
+    "(cd sub && git push)",
+    "echo $(git push)",
+    "echo `git push`",
+    # However the program is named or wrapped.
+    "/usr/bin/git push",
+    "'git' push",
+    '"gh" pr merge 1',
+    "env FOO=1 git push",
+    "command git push",
+    "nohup git push &",
+    "xargs git push < refs",
+    'git -C "dir with space" push',
+    "git --git-dir=/x/.git --work-tree . push",
+    'sh -c "git push origin hb/x"',
+    "bash -lc 'gh pr create --fill'",
+    'eval "git push"',
+    # Shell this screen cannot read is refused, not let through.
+    'git push "unterminated',
 ])
 def test_bash_does_not_push_or_merge(worktree: Path, command: str) -> None:
     assert workspace_write_refusal(worktree, "Bash", {"command": command}) is not None
@@ -60,6 +85,9 @@ def test_bash_does_not_push_or_merge(worktree: Path, command: str) -> None:
     'git commit -m "push the retry into the queue"',
     "git log --oneline -5",
     "gh pr view 12",
+    "git status && git diff | head -50",
+    "echo push > notes.txt",
+    "git stash push -m wip",
 ])
 def test_ordinary_bash_is_left_to_the_permission_port(worktree: Path, command: str) -> None:
     assert workspace_write_refusal(worktree, "Bash", {"command": command, "description": "x"}) is None

@@ -52,9 +52,10 @@ class SubprocessOrcaRunner:
     async def run(self, args: Sequence[str], *, cwd: Path) -> tuple[int, str, str]:
         if shutil.which("orca") is None:
             raise OrcaTerminalError("orca is not installed on this node")
-        # The allowlist the CLI gets: the terminal Orca opens is not handed the node's own secrets.
+        # The allowlist the CLI gets: the terminal Orca opens is not handed the node's own secrets. A session of its own,
+        # so nothing the orca CLI does on its way out reaches the node's process group or the terminal it created.
         proc = await asyncio.create_subprocess_exec(
-            "orca", *args, "--json", cwd=str(cwd), env=build_child_env(os.environ),
+            "orca", *args, "--json", cwd=str(cwd), env=build_child_env(os.environ), start_new_session=True,
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         try:
@@ -149,6 +150,9 @@ class OrcaTerminalSession:
             command = shlex.join(["exec", sys.executable, "-I", str(wrapper_path), str(spec_path)])
             handle = await self._create(cwd, title, command)
             try:
+                # A handle Orca no longer lists is no terminal: refuse rather than report a run nobody can see.
+                if await self._listed(handle, cwd) is False and not exit_path.exists():
+                    raise OrcaTerminalError(f"Orca terminal {handle} is not listed after create")
                 status, timeout_kind, note = await self._wait(handle, cwd, exit_path, timeout_seconds, cancel_event)
             finally:
                 # Orca keeps the tab of a command that ended; an unfinished one is stopped by closing it.

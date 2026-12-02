@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 from pathlib import Path
 from typing import Any, Final
 from collections.abc import Mapping
@@ -77,14 +78,83 @@ _NEEDS_PATH: Final = frozenset({"Read", "Edit", "Write", "MultiEdit"})
 _WRITES: Final = frozenset({"Edit", "Write", "MultiEdit"})
 WORKSPACE_WRITE_TOOLS: Final = tuple(_WRITE_TOOL_ARGS)
 
-# A screen, not the gate: what it misses still meets the PermissionPort.
-_FORBIDDEN_BASH: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
-    # git, its global options (-C <dir>, -c k=v, --git-dir=…), then the push subcommand.
-    (re.compile(r"(?:^|[\s;&|(`$])git(?:\s+-\S+(?:\s+[^-\s]\S*)?)*\s+push\b"),
-     "git push (the node pushes the task branch itself)"),
-    (re.compile(r"(?:^|[\s;&|(`$])gh\s+pr\s+(?:merge|create)\b"), "gh pr merge / gh pr create"),
-    (re.compile(r"(?:^|[\s;&|(`$])gh\s+api\b"), "gh api"),
-)
+# A screen, not the gate: what it lets through still meets the PermissionPort. Every simple command of the line is
+# read (after ;, &&, ||, |, &, newlines, ( ), $( ), backticks and redirections), past variable assignments and wrappers
+# such as env or nohup, and into sh -c / eval scripts. A line it cannot read is refused.
+_WRAPPERS: Final = frozenset({"env", "command", "builtin", "exec", "nohup", "time", "nice", "timeout", "stdbuf",
+                              "xargs", "sudo", "doas"})
+_SHELLS: Final = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+# git global options whose value is the next word.
+_GIT_VALUE_OPTIONS: Final = frozenset({"-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path",
+                                       "--config-env", "--super-prefix"})
+_GH_VALUE_OPTIONS: Final = frozenset({"-R", "--repo", "--hostname"})
+_ASSIGNMENT: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_MAX_NESTING: Final = 3
+
+
+def _bash_refusal(script: str, depth: int = 0) -> str | None:
+    if depth > _MAX_NESTING:
+        return "Bash nested this deep is not read on writable runner nodes"
+    lexer = shlex.shlex(script.replace("\n", ";").replace("`", ";"), posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return "Bash this node cannot read (unbalanced quotes) is not run on writable runner nodes"
+    words: list[str] = []
+    for token in [*tokens, ";"]:
+        if token and all(c in "();<>|&" for c in token):
+            if refusal := _command_refusal(words, depth):
+                return refusal
+            words = []
+        else:
+            words.append(token)
+    return None
+
+
+def _command_refusal(words: list[str], depth: int) -> str | None:
+    i = 0
+    while i < len(words):
+        name = words[i].rsplit("/", 1)[-1].lower()
+        if _ASSIGNMENT.match(words[i]):
+            i += 1
+        elif name in _WRAPPERS:
+            i += 1
+            # The wrapper's own options and values (env -i, nice -n 5, timeout 30).
+            while i < len(words) and (words[i].startswith("-") or words[i].replace(".", "").isdigit()):
+                i += 1
+        else:
+            break
+    if i >= len(words):
+        return None
+    program, args = words[i].rsplit("/", 1)[-1].lower(), words[i + 1:]
+    if program in _SHELLS:
+        for j, arg in enumerate(args[:-1]):
+            if arg.startswith("-") and not arg.startswith("--") and "c" in arg:
+                return _bash_refusal(args[j + 1], depth + 1)
+        return None
+    if program == "eval":
+        return _bash_refusal(" ".join(args), depth + 1)
+    if program == "git" and _positional(args, _GIT_VALUE_OPTIONS)[:1] == ["push"]:
+        return "git push is not run on writable runner nodes (the node pushes the task branch itself)"
+    if program == "gh":
+        positional = _positional(args, _GH_VALUE_OPTIONS)
+        if positional[:2] in (["pr", "merge"], ["pr", "create"]) or positional[:1] == ["api"]:
+            return f"gh {' '.join(positional[:2])} is not run on writable runner nodes"
+    return None
+
+
+def _positional(args: list[str], value_options: frozenset[str]) -> list[str]:
+    out: list[str] = []
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg in value_options:
+            skip = True
+        elif not arg.startswith("-"):
+            out.append(arg.lower())
+    return out
 
 
 def workspace_write_refusal(workdir: Path, tool_name: str, args: Mapping[str, Any]) -> str | None:
@@ -97,11 +167,7 @@ def workspace_write_refusal(workdir: Path, tool_name: str, args: Mapping[str, An
         cmd = args.get("command")
         if not isinstance(cmd, str) or not cmd.strip():
             return "Bash command must be a non-empty string"
-        lowered = " ".join(cmd.lower().split())
-        for pattern, what in _FORBIDDEN_BASH:
-            if pattern.search(lowered):
-                return f"{what} is not run on writable runner nodes"
-        return None
+        return _bash_refusal(cmd)
     path_key = _WRITE_PATHS[tool_name]
     if (path_key in args or tool_name in _NEEDS_PATH) and not _inside(workdir, args.get(path_key)):
         return f"{path_key} must be a path inside the workspace"
