@@ -11,6 +11,17 @@ import pytest
 from agent_runtime.adapters.executor_cli.remote_dev import RemoteDevError, mirror, publish
 
 
+@pytest.fixture(autouse=True)
+def _no_global_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # As on CI and on a fresh node: no git identity outside the repository.
+    empty = tmp_path / "gitconfig"
+    empty.write_text("")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for name in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_CONFIG_COUNT"):
+        monkeypatch.delenv(name, raising=False)
+
+
 def _git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", "-c", "user.email=t@example.invalid", "-c", "user.name=t", *args], cwd=cwd,
                           check=True, capture_output=True, text=True).stdout.strip()
@@ -75,6 +86,20 @@ def test_delivery_commits_here_are_merged_with_the_node_work(tmp_path: Path) -> 
     assert _mirror(host, second, base).startswith("merged")
     assert (host / "two").exists() and (host / "VERSION").exists()
     assert _git(host, "merge-base", "--is-ancestor", second, "HEAD") == ""
+    # No identity anywhere: the merge commit names Hibernaut instead of failing.
+    assert _git(host, "log", "-1", "--format=%cn <%ce>") == "hibernaut <hibernaut@localhost>"
+
+
+def test_the_merge_commit_takes_the_repository_identity(tmp_path: Path) -> None:
+    node, host, base = _world(tmp_path)
+    subprocess.run(["git", "config", "user.name", "delivery-bot"], cwd=host, check=True)
+    subprocess.run(["git", "config", "user.email", "bot@example.invalid"], cwd=host, check=True)
+    _commit(node, "one")
+    _mirror(host, _push(node), base)
+    _commit(host, "VERSION", "1.1.0\n")
+    _commit(node, "two")
+    assert _mirror(host, _push(node), base).startswith("merged")
+    assert _git(host, "log", "-1", "--format=%an <%ae>") == "delivery-bot <bot@example.invalid>"
 
 
 def test_a_conflict_leaves_the_worktree_as_it_was(tmp_path: Path) -> None:

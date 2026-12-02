@@ -38,6 +38,13 @@ Hibernaut 的 SDE 角色列进 `[runner.sde] roles` 后，它的开发轮派到�
 
    在该账号里登录 CLI，确认 `claude -p 'hi'` 可用。令牌类环境变量不会传给 CLI。
 
+   节点上的提交由 CLI 自己 `git commit`，仓库要有提交身份（worktree 共用这份配置）：
+
+   ```bash
+   git -C hibernaut config user.name "hibernaut-node-mm5"
+   git -C hibernaut config user.email "<只能推 hb/* 的那个身份的邮箱>"
+   ```
+
 2. **Relay 令牌**：在 Hibernaut 主机生成（见下），经已有的安全通道放到节点，属主为该账号、权限 0600：`~/.config/hibernaut/runner-mm5.token`。不打印、不进日志。
 
 3. **配置与检查**（不连接 Relay，打印能力后退出；不合格时退出码 2）：

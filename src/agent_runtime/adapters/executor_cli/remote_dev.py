@@ -223,6 +223,15 @@ def name_hint(branch: str) -> str:
     return branch.removeprefix(f"{NAMESPACE}/")
 
 
+def _identity(workdir: Path) -> tuple[str, ...]:
+    # The merge commit this host makes: the repository's own identity where one is set, never the host's guess.
+    args: list[str] = []
+    for key, fallback in (("user.name", "hibernaut"), ("user.email", "hibernaut@localhost")):
+        if not _git(workdir, "config", "--get", key).stdout.strip():
+            args += ["-c", f"{key}={fallback}"]
+    return tuple(args)
+
+
 def _ancestor(workdir: Path, older: str, newer: str) -> bool:
     return _git(workdir, "merge-base", "--is-ancestor", older, newer).returncode == 0
 
@@ -286,7 +295,8 @@ def mirror(workdir: Path, *, remote: str, branch: str, head: str, base: str, run
         how = "moved"
     else:
         # The delivery step committed here (base merge, version) and the node has not seen it.
-        done = _git(workdir, "merge", "--no-edit", "--quiet", "-m", f"Merge {branch} from {runner_id}", head)
+        done = _git(workdir, *_identity(workdir), "merge", "--no-edit", "--quiet", "-m",
+                    f"Merge {branch} from {runner_id}", head)
         how = "merged"
         if done.returncode != 0:
             _git(workdir, "merge", "--abort")
