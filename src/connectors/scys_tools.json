@@ -1,0 +1,2608 @@
+{
+ "snapshot": "scys-mcp tools/list, 2026-12-02",
+ "tools": {
+  "activityList": {
+   "description": "【航海列表】按结构化条件浏览航海项目列表（官网航海列表页同款数据），支持期数/类型/方向/状态/开船时间窗筛选。【与 activitySearch 的区别】activitySearch = 纯关键词搜索（按匹配度排序，字段少）；本 tool = 结构化筛选 + 状态排序（即将开放→报名中→进行中→已结束，同状态按开船时间倒序），返回报名/开船/结束时间和状态，适合「浏览/筛选」类问题。 【何时用】「最近有哪些报名中的航海」「这期航海有什么」「AI 方向的航海列一下」「7 月开船的航海」；先 withTimeline=true 拿期数清单，再按 label 精确筛某一期。 【参数用法】platform（航行方向）：ai/overseas(出海)/media(自媒体)/ecommerce(电商)/xiaohongshu/douyin/wechat(视频号微信)/skill(技能成长)/other；startTime/endTime 是「开船时间」窗（秒级时间戳，北京时间，例：7 月开船 = 7月1日 00:00:00 秒戳 ~ 7月31日 23:59:59 秒戳）。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "endTime": {
+      "description": "开船时间窗止（秒级时间戳，闭区间），必须 >= startTime",
+      "type": "integer"
+     },
+     "keyword": {
+      "description": "关键词，匹配航海名称和目标描述，可不传",
+      "type": "string"
+     },
+     "label": {
+      "description": "期数标签精确匹配（如「2025年7月实战活动」），合法值从 withTimeline=true 的返回里拿",
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，从 1 开始，默认 1。pageIndex*pageSize < total 时还有下一页",
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，默认 20，上限 50",
+      "type": "integer"
+     },
+     "platform": {
+      "description": "航行方向英文 key：ai/overseas/media/ecommerce/xiaohongshu/douyin/wechat/skill/other，不传=全部",
+      "type": "string"
+     },
+     "startTime": {
+      "description": "开船时间窗起（秒级时间戳，闭区间），筛「某月开船」时传当月 1 日 0 点",
+      "type": "integer"
+     },
+     "status": {
+      "description": "状态：1=即将开放 2=报名中 3=进行中 4=已结束，不传=全部状态（包含已结束）",
+      "type": "integer"
+     },
+     "type": {
+      "description": "航海类型：normal=普通航海 / mini=Mini航海 / advanced=高阶航海 / super_ai=超级AI大航海，不传=全部",
+      "type": "string"
+     },
+     "withTimeline": {
+      "description": "true 时附带期数时间轴节点列表（label/count/maxGmtSail），想按期数浏览时先传 true 拿期数清单；统计共办过多少期 → timeline 节点数即期数",
+      "type": "boolean"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "浏览航海项目"
+  },
+  "activityManualDetail": {
+   "description": "【第 2 步·手册正文】按目录条目 ID 读取手册正文全文（新手册默认 Markdown 并带图片链接，长文自动分段）。【⚠️ 必须先调 activityManualToc】itemId 只能取自其返回 items[i].itemId；activityId 与 courseId 必须且只能传一个，且与那次目录查询传的同一个（目录按 courseId 查的就传 courseId；深海圈课程请用 getDeepseaCourseChapterContent），不能交叉（A 的 itemId 配 B 会报「条目不存在」）；只挑 hasContent=true 的条目读。要读新手册某「篇/章」的全文 → 按 parentId 找出该章下所有 level=3 且 hasContent=true 的节，逐节调用本 tool 拼接。 【选哪个】只想知道手册里有没有提到某关键词 → activityManualSearch 更省 token；想看目录结构 → activityManualToc。 【分段读取】正文可能几万字，默认单次最多返回 20000 字符：truncated=true 时表示没读完，把返回的 nextOffset 原样作为下次调用的 offset 继续读，直到 truncated=false；续读时 format 必须与上一段相同（两种格式的字符偏移不同）；不需要全文时读第一段通常已够回答。 【格式选择】format 不传/markdown=保留标题/列表/代码结构，图片以 ![图片](URL) 内联在正文对应位置；format=text=纯文本，图片只剩「[图片]」占位、没有链接，仅在确定不需要看图时使用。仅新手册（manualType=new）区分两种格式，旧手册正文本身是纯文本、两种格式相同。 【字段口径】contentFormat 是本次实际返回的格式；图片只出现在新手册 markdown 正文的 ![图片](URL) 里，私有图片 URL 是带签名的临时链接，约 24 小时有效，过期须重新调用本 tool 取新链接；手册正文图片常含操作截图、数据和关键步骤，问题涉及界面、步骤或数据时，请下载图片查看后再回答；旧手册（manualType=old）没有图片链接，图片处只有「[图片]」占位，需要看图时回目录取该条目的 hrefUrl 给用户去官网查看。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "activityId": {
+      "description": "必须且只能传一个：activityId / courseId；航海 ID，同目录查询所传",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "courseId": {
+      "description": "必须且只能传一个：activityId / courseId；课程 ID，同目录查询所传",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "format": {
+      "description": "正文格式：markdown（默认，保留结构 + 图片链接，仅新手册生效）/ text（纯文本，图片只剩占位无链接）",
+      "enum": [
+       "text",
+       "markdown"
+      ],
+      "type": "string"
+     },
+     "itemId": {
+      "description": "目录条目 ID，取自同一次 activityManualToc 的 items[i].itemId 且 hasContent=true",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "maxChars": {
+      "description": "本次最多返回字符数，默认 20000，上限 50000",
+      "maximum": 50000,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "offset": {
+      "description": "正文起始字符偏移，默认 0。续读时传上次返回的 nextOffset",
+      "minimum": 0,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "itemId"
+    ],
+    "type": "object"
+   },
+   "title": "阅读航海手册正文"
+  },
+  "activityManualSearch": {
+   "description": "【搜航海手册】航海手册 = 每个航海项目对应的详细执行教程/SOP/checklist，本 tool 在所有手册内容里按关键词搜（跨项目）。【何时用】用户想找「怎么做 XX」的具体步骤：「找下做小红书账号的教程」「电商起号 SOP」「AI 副业入门手册」；想从手册内容反查是哪个航海。 【选哪个】只想知道有哪些航海项目用 activitySearch；想看高手分享用 activityPilotSearch；已知某个航海要看整份目录用 activityManualToc；读某条正文用 activityManualDetail。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "keyword": {
+      "description": "搜索关键词（手册标题/正文模糊匹配）",
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，默认 1",
+      "minimum": 1,
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，默认 10，最多 50",
+      "maximum": 50,
+      "minimum": 1,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "keyword"
+    ],
+    "type": "object"
+   },
+   "title": "搜索航海手册"
+  },
+  "activityManualToc": {
+   "description": "【第 1 步·手册目录】按航海 ID 或课程 ID 列出手册完整目录（章节树或文章列表）。【何时用】用户想看某个航海/课程的手册结构/教程大纲，或准备读手册正文（activityManualDetail 的 itemId 必须先从本 tool 拿）；用户问「XX 航海的手册有哪些内容」「列一下 XX 航海手册目录」，或给了课程链接 /course/detail/{id} 时用。 【参数用法】activityId 与 courseId 必须且只能传一个：读航海手册传 activityId；知道课程链接 /course/detail/{id} 时传 courseId=该 id（课程没挂到任何航海也能读，此时返回 activityId 为空）；深海圈课程请用 searchDeepseaCourses / getDeepseaCourseDetail。 【选哪个】不知道航海 ID → 先用 activitySearch 按关键词搜航海，取返回 items[i].id 作为本 tool 的 activityId；想跨航海按关键词搜手册内容片段 → activityManualSearch（它只回高亮片段，不回目录也不回全文）。 【参数来源】activityId 来自 activitySearch 或 activityList 返回的 items[i].id（航海 ID），不能凭名字猜。 【下游协作】调 activityManualDetail 时传与本次相同的 activityId 或 courseId，itemId 只能取自本次 items[i].itemId，且只挑 hasContent=true 的（false 是目录分组或视频课，无正文）；读整「篇/章」→ 按 parentId 取其下 level=3 且 hasContent=true 的节逐个读。 【字段口径】manualType：new=章节树 / old=文章列表；level 仅 new：1=篇 2=章 3=节；contentType 仅 new：0=图文 1=小鹅通视频；hrefUrl 仅 old，正文取不到时给用户去官网看。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "activityId": {
+      "description": "必须且只能传一个：activityId / courseId；航海 ID，取自 activitySearch/activityList 的 items[i].id",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "courseId": {
+      "description": "必须且只能传一个：activityId / courseId；课程 ID，即课程链接 /course/detail/{id} 的 id",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "查看航海手册目录"
+  },
+  "activityPilotSearch": {
+   "description": "【搜高手领航】高手领航 = 航海项目内由「领航高手」（往期标杆学员/导师）分享的实战经验/答疑/直播内容，本 tool 按关键词跨高手内容搜。【何时用】用户想找具体高手的分享：「XX 老师讲过什么」「有人分享过抖音变现吗」「看下高手案例」；用 activitySearch 拿到航海后想看里面有哪些高手。 【选哪个】要找「教程类」内容 → activityManualSearch（手册是 SOP，领航是经验分享，性质不同）；想知道航海项目本身 → activitySearch。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "keyword": {
+      "description": "搜索关键词（领航标题/内容/高手名称模糊匹配）",
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，默认 1",
+      "minimum": 1,
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，默认 10，最多 50",
+      "maximum": 50,
+      "minimum": 1,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "keyword"
+    ],
+    "type": "object"
+   },
+   "title": "搜索高手领航"
+  },
+  "activitySearch": {
+   "description": "【搜航海项目】生财有术「航海」=按项目复盘+实战陪跑的运营产品（如「AI 项目航海」「短视频带货航海」），本 tool 按关键词搜航海项目列表。【何时用】用户问「有什么 AI 航海」「最近哪些项目可以参加」「搜下电商相关的航海」「有没有做 XX 方向的航海」（问的是项目本身，不是某人的分享）；想拿 activityId 后做后续操作（看手册 / 看高手领航）。 【选哪个】想看某航海的「手册内容」→ activityManualSearch；想看「高手领航」→ activityPilotSearch；这三者是不同产品维度。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "keyword": {
+      "description": "搜索关键词（航海项目名称/描述模糊匹配）",
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，默认 1",
+      "minimum": 1,
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，默认 10，最多 50",
+      "maximum": 50,
+      "minimum": 1,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "keyword"
+    ],
+    "type": "object"
+   },
+   "title": "搜索航海项目"
+  },
+  "activity__getPilotTranscript": {
+   "description": "读取一场新版航海「高手领航」直播的逐字稿全文（飞书妙记导出的文字记录），正文较长时分段返回：先不传 offset 读第一段，再用返回的 nextOffset 继续读，直到 nextOffset 为 -1。sessionId 和 activityId 来自 activity__searchPilotLives 的结果。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "activityId": {
+      "description": "航海（船）ID（activity__searchPilotLives 返回的 activityId）。",
+      "type": "integer"
+     },
+     "maxChars": {
+      "description": "这次最多读多少字，1～50000，默认 20000。",
+      "type": "integer"
+     },
+     "offset": {
+      "description": "从第几个字开始读（从 0 数），默认 0；续读时传上次返回的 nextOffset。超过逐字稿总字数时返回参数错误。",
+      "type": "integer"
+     },
+     "sessionId": {
+      "description": "直播场次 ID（activity__searchPilotLives 返回的 sessionId）。",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "sessionId",
+     "activityId"
+    ],
+    "type": "object"
+   },
+   "title": ""
+  },
+  "activity__searchPilotLives": {
+   "description": "检索新版航海「高手领航」直播（2026 年 11 月起在航海子应用排期的每条船每一场），返回分享主题、教练、开播时间、回放链接，以及是否已有逐字稿。可按关键词搜主题、教练名和逐字稿正文；要读逐字稿全文，用返回的 sessionId 和 activityId 调 activity__getPilotTranscript。旧版高手领航（2026 年 11 月以前）请用 activityPilotSearch。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "activityId": {
+      "description": "只看某一条船（航海 ID，正整数）。",
+      "type": "integer"
+     },
+     "keyword": {
+      "description": "关键词，匹配分享主题、教练名、航海名、期数和逐字稿正文，不区分大小写，最多 50 个字。",
+      "maxLength": 50,
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，1～1000，默认 1。",
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，1～20，默认 10。",
+      "type": "integer"
+     },
+     "periodLabel": {
+      "description": "只看某一期，例如「2026年11月实战活动」（航海期数原文）。",
+      "maxLength": 64,
+      "type": "string"
+     }
+    },
+    "type": "object"
+   },
+   "title": ""
+  },
+  "ai__listAiFeedItems": {
+   "description": "读取当前会员可访问的已发布 AI 情报列表，按发布时间从新到旧返回。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "limit": {
+      "description": "希望返回的情报数量，必须是 1～50 的整数；不传时默认 30。",
+      "type": "integer"
+     }
+    },
+    "type": "object"
+   },
+   "title": "查看人工智能情报"
+  },
+  "co-creation__getFeedback": {
+   "description": "查看公开产品建议，或当前用户自己的反馈详情和评论。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "commentsPage": {
+      "description": "讨论页码，1～10000，默认 1，每页 20 条。",
+      "type": "integer"
+     },
+     "feedbackId": {
+      "description": "反馈编号，使用列表或提交结果中的 id / feedbackId。",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "feedbackId"
+    ],
+    "type": "object"
+   },
+   "title": "查看反馈详情"
+  },
+  "co-creation__listFeedbacks": {
+   "description": "查看公开产品建议和当前用户自己的反馈。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "keyword": {
+      "description": "标题或正文关键词，最多 50 字。",
+      "maxLength": 50,
+      "type": "string"
+     },
+     "page": {
+      "description": "页码，1～10000，默认 1。",
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，1～50，默认 20。",
+      "type": "integer"
+     },
+     "status": {
+      "description": "反馈状态：0 待评估，1 处理中，2 已解决，3 暂不处理。",
+      "enum": [
+       0,
+       1,
+       2,
+       3
+      ],
+      "type": "integer"
+     },
+     "type": {
+      "description": "反馈类型：0 产品建议，1 功能异常，2 服务帮助。",
+      "enum": [
+       0,
+       1,
+       2
+      ],
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "浏览产品反馈"
+  },
+  "getDailyReport": {
+   "description": "【生财日报】取一期生财日报（今天看昨天的，周一默认周末合辑）：今日信号、今日精华、圈友在讨论、外部在关注、热门技能、新上架、群聊，并叠加当前用户的「我关注的」；09:00 前生成完毕。 【何时用】用户问「今天有什么值得看的」「昨天生财有什么新机会」「周末错过了什么」。 【选哪个】要某个话题的全部帖子，改用 searchTopic。 【字段口径】markdown 可直接给用户看；notice 有值时要转告用户。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "edition": {
+      "description": "版本，仅接受：DAILY（默认）/ WEEKEND（周末合辑，reportDate 传周六或周日）",
+      "type": "string"
+     },
+     "reportDate": {
+      "description": "数据日期 yyyy-MM-dd；不传取当前应看的一期；只能查最近 30 天、不含今天",
+      "type": "string"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "查看生财日报"
+  },
+  "getDeepseaContentDetail": {
+   "description": "【第 2 步·深海圈帖子详情】读取当前 token 用户有权访问的普通深海圈帖子全文和本人互动状态。 【必须先调 searchDeepseaPublicContent】communityId 与 contentId 必须取自同一个 contentType=3 的 items[i]，不能交叉组合；广播和问答暂不支持详情。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "communityId": {
+      "description": "必须取自 searchDeepseaPublicContent 同一个 items[i].communityId",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "contentId": {
+      "description": "必须取自 searchDeepseaPublicContent 同一个 items[i].contentId，且 contentType=3",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     }
+    },
+    "required": [
+     "communityId",
+     "contentId"
+    ],
+    "type": "object"
+   },
+   "title": "查看深海圈帖子"
+  },
+  "getDeepseaCourseChapterContent": {
+   "description": "【第 3 步·深海圈课程章节内容】读取社区课程三级章节正文；纯读取，不更新章节访问时间或学习进度。 【必须先调 getDeepseaCourseDetail】communityId/courseId 必须与课程详情同源，chapterId 必须取自该详情 chapters 中 level=3 的元素；篇、章等 level=1/2 目录节点不能读取正文。 【字段口径】contentText 只含文字，图片处仅留「[图片]」占位、不含图片本身；需要图片时读 content（飞书 Blocks 数组，子块在 children_blocks）中 block_type=27 的块，图片链接在其 file_url；block_type=23 是文件附件，file_url 同为下载链接；file_url 是带签名的临时链接，约 24 小时有效，过期须重新调用本 tool 取新链接；要看图时先下载 file_url 再查看。openAt/closeAt 为秒级时间戳。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "chapterId": {
+      "description": "必须取自 getDeepseaCourseDetail.chapters[i].chapterId，且该元素 level=3",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "communityId": {
+      "description": "必须与 getDeepseaCourseDetail 的 communityId 相同",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "courseId": {
+      "description": "必须与 getDeepseaCourseDetail 的 course.courseId 相同",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     }
+    },
+    "required": [
+     "communityId",
+     "courseId",
+     "chapterId"
+    ],
+    "type": "object"
+   },
+   "title": "阅读深海圈章节"
+  },
+  "getDeepseaCourseDetail": {
+   "description": "【第 2 步·深海圈课程详情】读取社区课程摘要、章节目录和当前用户进度；纯读取，不记录课程浏览。 【必须先调 searchDeepseaCourses】courseId 与 communityId 必须取自同一个 items[i]，communityId 必须位于该元素 communityIds。 【限制】目录最多返回 500 条、每层最多读取 5 页；truncated=true 表示目录未完整，不得声称已覆盖全部章节。只有 level=3 的 chapterId 可传给 getDeepseaCourseChapterContent。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "communityId": {
+      "description": "必须取自 searchDeepseaCourses 同一个 items[i].communityIds",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "courseId": {
+      "description": "必须取自 searchDeepseaCourses 同一个 items[i].courseId",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     }
+    },
+    "required": [
+     "communityId",
+     "courseId"
+    ],
+    "type": "object"
+   },
+   "title": "查看深海圈课程"
+  },
+  "getDocumentDetail": {
+   "description": "【文档详情】读取一个有权访问的生财文档标题、纯文本正文和互动统计。【何时用】上游搜索、课程、活动或用户提供了明确 documentId，需要阅读全文、摘要、问答或引用时使用。【上下游】documentId 必须来自业务返回或用户明确提供；正文超过 maxChars 时，按返回 nextOffset 再次调用直至 truncated=false。【参数】offset 默认0；maxChars 默认20000、上限50000，均按 Unicode 字符计数。 【权限】强制以当前 token 用户身份执行文档 accessLimit 校验；无权限不返回标题和正文；只返回纯文本，不返回内部元数据或未签名资源地址；外部用户默认可调用，能否读到以文档自身访问限制为准，未设限制的文档登录用户均可读。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "documentId": {
+      "description": "文档 ID；必须来自业务返回或用户明确提供，禁止按标题猜测",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "maxChars": {
+      "description": "单次最多返回的 Unicode 字符数，默认20000，上限50000",
+      "type": "integer"
+     },
+     "offset": {
+      "description": "正文 Unicode 字符偏移，默认0；续读时传上次返回的 nextOffset",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "documentId"
+    ],
+    "type": "object"
+   },
+   "title": "查看文档详情"
+  },
+  "getMyActivityProgress": {
+   "description": "【我的航海地图进度】读取当前 token 用户在指定航海中的地图和任务完成进度，纯查询，不会初始化地图或写库。 【参数来源】activityId 优先取 listMyActivities.items[i].activityId，也可取 activitySearch/activityList 返回的航海 ID，不要用名称猜 ID。 【结果为空时自检】本工具正常返回对象而非分页；先检查 status，NO_MAP_CONFIG 或 NOT_INITIALIZED 时任务数、关卡数或 levels 为空属于正常结果，再确认 activityId 是否来自正确航海。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "activityId": {
+      "description": "航海 ID。优先取 listMyActivities.items[i].activityId，不要用航海名称猜 ID",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     }
+    },
+    "required": [
+     "activityId"
+    ],
+    "type": "object"
+   },
+   "title": "查看我的航海进度"
+  },
+  "getMyBenefits": {
+   "description": "【我的权益】只查询当前 token 用户持有的权益，服务端固定为 token 用户，没有目标用户参数。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "benefitId": {
+      "description": "权益 ID，可选；必须大于0",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "benefitSource": {
+      "description": "权益来源：1=系统发放、2=他人赠送；不传表示全部",
+      "type": "integer"
+     },
+     "pageIndex": {
+      "description": "页码，从1开始；不传由下游按默认1处理；与 pageSize 组成的分页窗口最多10000条",
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数；不传由下游按默认20处理，最大50",
+      "type": "integer"
+     },
+     "usageStatus": {
+      "description": "使用情况：1=未使用、2=已使用；不传表示全部",
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "查看我的权益"
+  },
+  "getMyChatGroupMessages": {
+   "description": "【第 2 步·读群消息】分页读取 listMyChatGroups 返回的某个群的聊天消息。 【参数来源】groupKey 和 platform 必须取自 listMyChatGroups 同一条结果的 groupKey 和 platform，不能猜测或交叉组合；服务端会重新校验，无权访问会被拒绝。 【msgTimeFrom】秒级时间戳；不传或传 0 从最新消息往前分页；传大于 0 的值只返回该时间点及之后的消息，按时间升序，用于顺读某段时间。 【字段口径】发言人只给昵称 senderName；文字消息正文中的手机号、微信号已打码；名片、聊天记录、图片、文件等非文字消息 content 只给类型标签（如 [名片]），链接 / 小程序另给分享标题；不提供成员名单和发言人用户 ID。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "groupKey": {
+      "description": "群标识，取自 listMyChatGroups 某条结果的 groupKey",
+      "type": "string"
+     },
+     "msgTimeFrom": {
+      "description": "时间锚点，秒级时间戳；不传或传 0 从最新往前拉，传大于 0 的值只返回该时间点及之后的消息并按时间升序",
+      "type": "integer"
+     },
+     "pageIndex": {
+      "description": "页码，默认 1",
+      "minimum": 1,
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，默认 50，上限 100",
+      "maximum": 100,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "platform": {
+      "description": "平台：1=个微 2=企微，取自与 groupKey 同一条结果的 platform",
+      "enum": [
+       1,
+       2
+      ],
+      "type": "integer"
+     }
+    },
+    "required": [
+     "groupKey",
+     "platform"
+    ],
+    "type": "object"
+   },
+   "title": "查看我的群消息"
+  },
+  "getMyCustomerRecords": {
+   "description": "【我的动态分页】只查询当前 token 用户本人某一个来源和类别的浏览与互动记录，没有目标用户参数。固定近1年；仅 scope=DEEP_SEA 且 type=live（深海圈直播观看记录）例外，不限时间返回全部历史。【何时用】getMyInsight 的 customerRecords 某一类已被截断（每类最多50条），或只想按来源和类别逐页读自己的阅读、搜索、点赞、投锚、直播、发帖、评论、完成章节时使用。 【选哪个】想要本人全貌、跨类别概览时用 getMyInsight；本 tool 一次只能查一个 scope，不要把 OFFICIAL 与 DEEP_SEA 混在一次调用中； 【安全边界】与 getMyInsight 同一套白名单：GMV、运营标签等内部字段与帖子 ID 均不返回。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "pageIndex": {
+      "description": "页码，从1开始，默认1。hasMore=true 时加1继续请求",
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，默认50，最大50",
+      "type": "integer"
+     },
+     "scope": {
+      "description": "动态来源：OFFICIAL=官网／星球行为；DEEP_SEA=深海圈行为。每次只能传一个",
+      "type": "string"
+     },
+     "type": {
+      "description": "动态类别（publish/comment 在 OFFICIAL 指生财发帖评论、在 DEEP_SEA 指深海圈发帖评论）：OFFICIAL=read/search/like/publish/comment/coin/live；DEEP_SEA=read/search/like/coin/live/publish/comment/chapter_complete",
+      "type": "string"
+     }
+    },
+    "required": [
+     "scope",
+     "type"
+    ],
+    "type": "object"
+   },
+   "title": "查看我的互动记录"
+  },
+  "getMyInsight": {
+   "description": "【我的洞察】只查询当前 token 用户本人在生财的综合情况，本 tool 无入参。【何时用】用户问「我在生财的整体情况怎么样」「我参加过哪些航海和聚会」「我的深海圈学习进度如何」「我最近都看了些什么」「我这一年每天看了多少帖子」时使用。 【选哪个】只想看本人持有的权益时用 getMyBenefits。 【时间格式】所有对外时间字段均为北京时间字符串 yyyy-MM-dd HH:mm:ss，不返回秒级或毫秒级时间戳。 【数据完整性】各数组都有时间窗与条数上限，**数组长度不代表总数**，本 tool 不支持翻页：customerRecords 取近1年、每个类别最多50条；activitys 取近2年、parties 取近1年、deepsea 不限窗，三者各最多50条；dailyTopicViews 取近一年、稀疏返回。超出窗口或上限的历史不在返回里，不要据此断言「只参加过这些」。 【安全边界】只返回本人有权看到的内容，内部运营字段（AI 画像、CRM、销售归属、订单金额、手机号微信号明文、积分流水明细等）一律不返回。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {},
+    "required": [],
+    "type": "object"
+   },
+   "title": "查看我的生财概况"
+  },
+  "getMySettings": {
+   "description": "查看我在生财的个人设置，例如是否同意 SkillHub 运行上报。value 可能为 unset，表示尚未表态。unset 不在 options 中且不可写入，前端此时不选中任何选项。requiresConfirmation 为 true 表示需要确认，已有值代表历史选择。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "group": {
+      "description": "设置分组，例如 skillhub。省略时查看全部已登记设置",
+      "type": "string"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "查看我的个人设置"
+  },
+  "getNavigatorContentDetail": {
+   "description": "【Navigator 内容详情】按内容类型和 ID 读取单条大会、嘉宾分享、夜话、课程或先锋人物详情。【权限前置】除 navigator:read 外，Token 绑定用户还必须是 status=1 且未过期的有效航海家。 【何时用】先用 searchNavigatorContent 找到目标，再查看完整内容、视频/文档链接或大会下的嘉宾与夜话时调用。 【参数来源】contentType 和 contentId 必须取自 searchNavigatorContent 同一个 items[i]，不能交叉组合，也不要根据标题猜 ID。 【边界】大会详情中的嘉宾和夜话每类最多 1000 个；不存在或类型不支持会返回协议错误。本工具不使用 cursor。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "contentId": {
+      "description": "内容 ID；必须取自 searchNavigatorContent 同一条结果的 contentId",
+      "type": "string"
+     },
+     "contentType": {
+      "description": "内容类型；必须取自 searchNavigatorContent 同一条结果的 contentType",
+      "type": "string"
+     }
+    },
+    "required": [
+     "contentType",
+     "contentId"
+    ],
+    "type": "object"
+   },
+   "title": "查看航海家内容"
+  },
+  "getPartyDetail": {
+   "description": "【聚会详情】按 partyId（十进制正整数字符串）查询一个聚会的安全详情、成员汇总统计和反馈汇总。 【何时用】用户明确提供合法 partyId，或从 searchParties.items[i].partyId 找到目标聚会，需要查看地点、详情字段、汇总统计或反馈完成度时使用；partyId 必须是十进制正整数字符串，禁止按名称猜测。默认仅允许审核通过的聚会；获授权的内部 token 可按状态查询。 【选哪个】搜索或筛选聚会用 searchParties； 【安全边界】除组局官、嘉宾的 name/avatar/xqGroupNumber 外不返回任何成员名单、报名状态、签到状态、联系方式、群信息、表单或反馈原文。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "partyId": {
+      "description": "聚会 ID，必须是十进制正整数字符串；可由用户明确提供，或直接取 searchParties.items[i].partyId，禁止按名称猜测",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "partyStatuses": {
+      "description": "聚会状态列表，默认仅审核通过，获授权内部 token 可按指定状态查询；UNPAID=未支付、PENDING_REVIEW=未审核、APPROVED=审核通过、REVIEW_REJECTED=审核失败、PARTY_FAILED=组局失败",
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "partyId"
+    ],
+    "type": "object"
+   },
+   "title": "查看聚会详情"
+  },
+  "getProfileInfo": {
+   "description": "【个人主页聚合】查用户个人主页的「动态运营态」信息：粉丝数 / 关注数 / 互关数 / 获赞投锚总数 / 是否航海家 / 当前 token 用户是否已关注 TA 等（⚠️ 不含发帖数；想看发帖统计或具体帖子用 searchTopic + targetUserId）。【何时用】用户问「XX 的主页」「TA 多少粉丝」「他关注了多少人」「XX 是航海家吗」「我们互相关注吗」、做「用户画像」分析的起点。 【参数】unionUserId 与 xqGroupNumber 二选一，不能同时传；都不传则明确查询 token 绑定用户自己。两种查询方式都只需要 user:public-read。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "unionUserId": {
+      "description": "最多传一个（不可同时传）：unionUserId / xqGroupNumber；目标用户的生财用户 ID（unionUserId），与 xqGroupNumber 二选一；两者都不传则查 token 绑定用户自己",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "xqGroupNumber": {
+      "description": "最多传一个（不可同时传）：unionUserId / xqGroupNumber；目标用户的星球编号（xqGroupNumber），与 unionUserId 二选一；两者都不传则查 token 绑定用户自己",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "查看会员主页"
+  },
+  "getProjectToolDetail": {
+   "description": "【项目工具详情】按 toolId 获取一个已上架项目工具的完整安全详情。【何时用】从 searchProjectTools 选中目标工具后，需要查看完整场景、功能、链接、分类、作者和当前用户收藏状态时使用。【上下游】toolId 必须直接来自 searchProjectTools.items[i].toolId；返回 categories[i].categoryId 可回传 searchProjectTools.categoryId 发现同类工具。 【安全边界】仅返回已上架工具，不返回审核状态、排序权重、上传者或后台字段。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "toolId": {
+      "description": "项目工具 ID；必须直接取 searchProjectTools.items[i].toolId，禁止按名称猜测",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     }
+    },
+    "required": [
+     "toolId"
+    ],
+    "type": "object"
+   },
+   "title": "查看项目工具详情"
+  },
+  "getTrustedContentSection": {
+   "description": "【第 2 步·读公众号文章、推文、群聊精华的正文】读取 searchTrustedContent 某条结果某一段的正文。公众号文章与推文保留段落和换行，文中的图片以 markdown 图片链接 ![图N](地址) 放在原位置，可以直接给用户看；群聊精华为 markdown（保留标题层级、链接文字与地址、附件文件名）。【⚠️ 前置】必须先调 searchTrustedContent 拿 sourceType、itemId、sectionId，三者原样取自同一条结果，不能猜，也不能把 A 条目的 itemId 配 B 条目的 sectionId。 【分段读取】默认单次最多返回 20000 字符；truncated=true 时把 nextOffset 原样作为下次的 offset 继续读，直到 truncated=false。长文章分成多段，nextSectionId 非空时用它作为 sectionId 读下一段；用户要全文时要读到 nextSectionId 为空。 【语言】lang 只对公众号与推特生效：默认 zh，有中文译文时返回译文；要核对原文传 original；返回的 lang=original 表示给的是原文（本来就是中文或没有译文）。 【权限】群聊精华以当前 token 用户身份逐篇校验访问权限，无权限会直接报错，不返回标题和正文；公众号与推特只返回已收录博主的内容，博主只开放摘要时 isSummaryOnly=true、content 只有前 500 字，请引导用户看 originalUrl。 【引用】回答时附上 originalUrl 让用户查看原文；mediaHint 非空表示含图片或音视频，按提示说明（图片已在正文里，音视频内容未转写）。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "itemId": {
+      "description": "条目 ID（字符串形式的数字）；必须原样取自 searchTrustedContent 同一条结果的 items[i].itemId，不能猜",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "lang": {
+      "description": "正文语言，仅接受：zh、original；默认 zh（有译文读译文），只对 wechat_mp 和 twitter 生效",
+      "enum": [
+       "zh",
+       "original"
+      ],
+      "type": "string"
+     },
+     "maxChars": {
+      "description": "本次最多返回字符数，默认 20000，上限 50000",
+      "maximum": 50000,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "offset": {
+      "description": "正文起始字符偏移，默认 0；续读时传上次返回的 nextOffset",
+      "minimum": 0,
+      "type": "integer"
+     },
+     "sectionId": {
+      "description": "段 ID；必须原样取自同一条目的 items[i].sections[j].sectionId，不能跨条目拼",
+      "type": "string"
+     },
+     "sourceType": {
+      "description": "来源类型；必须原样取自 searchTrustedContent 同一条结果的 items[i].sourceType",
+      "enum": [
+       "navigator_chat_highlight",
+       "wechat_mp",
+       "twitter"
+      ],
+      "type": "string"
+     }
+    },
+    "required": [
+     "sourceType",
+     "itemId",
+     "sectionId"
+    ],
+    "type": "object"
+   },
+   "title": "阅读收录内容片段"
+  },
+  "getUserComments": {
+   "description": "【用户评论时间线】游标分页查目标用户发过的评论（按评论时间倒序，跨星球帖+官网帖合并）。【何时用】用户问「XX 在哪些帖下评论过」「列出 XX 的评论」「TA 评论过什么」「我之前的评论」；运营场景做用户行为分析；做评论审计/排查。 【选哪个】要找某帖下的评论 → pageTopicComment（按帖子聚合，本 tool 按用户聚合）；要看 AI 亦仁问答 → qaHistoryList / queryAiYiRenChat（那不是评论是问答）。 【游标翻页约束 ⚠️】三个 last* 参数要么同时为 null（首页），要么原样回传上一页**最后一条记录**的 sortTime/commentId/sourceType，三者必须来自同一条记录，混传会出乱序结果。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "keyword": {
+      "description": "搜索关键词（模糊匹配评论内容），可选",
+      "type": "string"
+     },
+     "lastCommentId": {
+      "description": "需同时传或都不传：lastSortTime / lastCommentId / lastSourceType；游标：上一页最后一条的评论ID，首页传 null",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "lastSortTime": {
+      "description": "需同时传或都不传：lastSortTime / lastCommentId / lastSourceType；游标：上一页最后一条的排序时间戳（秒级），首页传 null",
+      "type": "integer"
+     },
+     "lastSourceType": {
+      "description": "需同时传或都不传：lastSortTime / lastCommentId / lastSourceType；游标：上一页最后一条的来源类型（xq_topic / forum_topic），首页传 null",
+      "enum": [
+       "xq_topic",
+       "forum_topic"
+      ],
+      "type": "string"
+     },
+     "pageSize": {
+      "description": "每页条数，默认 10，最多 50",
+      "maximum": 50,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "targetUserId": {
+      "description": "最多传一个（不可同时传）：targetUserId / targetXqGroupNumber；目标用户 ID（union_user.id），可选；不传则查自己",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "targetXqGroupNumber": {
+      "description": "最多传一个（不可同时传）：targetUserId / targetXqGroupNumber；目标用户星球编号，可选；使用该参数还需要 user:identity-read，不传则查自己",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "查看会员评论"
+  },
+  "getUserRelationList": {
+   "description": "【关注/粉丝/互关列表】查目标用户的社交关系列表。【何时用】「XX 关注了谁」→ follow；「XX 的粉丝」→ follower；「互相关注/互关」→ mutual。 【参数来源】查别人传 userSearch.items[i].unionUserId。 【选哪个】要看主页统计数字（粉丝数/关注数总计）→ getProfileInfo（更轻量，不拉列表）；想知道「我关注的人最近发了什么」（关注流 / feed）→ 用 searchTopic(isMyFollowedUser=true)，本 tool 只给关注名单。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "listType": {
+      "description": "列表类型必填：follow（TA 关注的人）/ follower（关注 TA 的粉丝）/ mutual（互相关注）",
+      "enum": [
+       "follow",
+       "follower",
+       "mutual"
+      ],
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，默认 1",
+      "minimum": 1,
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，默认 10，最多 50",
+      "maximum": 50,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "targetUserId": {
+      "description": "最多传一个（不可同时传）：targetUserId / targetXqGroupNumber；目标用户 ID（union_user.id），可选；不传查 token 绑定用户自己",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "targetXqGroupNumber": {
+      "description": "最多传一个（不可同时传）：targetUserId / targetXqGroupNumber；目标用户星球编号，可选；使用该参数还需要 user:identity-read，不传查 token 绑定用户自己",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     }
+    },
+    "required": [
+     "listType"
+    ],
+    "type": "object"
+   },
+   "title": "查看关注与粉丝"
+  },
+  "koc__getMaterials": {
+   "description": "种草素材库查询：查生财种草官中心的公开种草素材（公众号、朋友圈、小红书、即刻、B站文案）、单条素材全文与配图、官方配图库，以及本周主推文案和活动卡片。只读。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "category": {
+      "description": "配图分类名称，仅 images 可用；不传查全部分类，可选值见 images 结果里的 categories。",
+      "maxLength": 20,
+      "minLength": 1,
+      "type": "string"
+     },
+     "featuredOnly": {
+      "description": "为 true 时只看精选素材，仅 creatives 可用。",
+      "type": "boolean"
+     },
+     "id": {
+      "description": "素材 ID，取自 creatives 结果里的 id，仅 creative 可用且必填。",
+      "maxLength": 64,
+      "minLength": 1,
+      "type": "string"
+     },
+     "keyword": {
+      "description": "关键词，匹配作者、标题和文案（不区分大小写），仅 creatives 可用。",
+      "maxLength": 50,
+      "minLength": 1,
+      "type": "string"
+     },
+     "page": {
+      "description": "页码，从 1 开始，默认 1；creatives 和 images 可用。",
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，1～20，默认 10；creatives 和 images 可用。",
+      "type": "integer"
+     },
+     "platform": {
+      "description": "素材平台：wechat=公众号，moments=朋友圈，xhs=小红书，jike=即刻，bili=B站。creatives 可选，不传查全部平台；creative 必填。",
+      "enum": [
+       "moments",
+       "wechat",
+       "xhs",
+       "jike",
+       "bili"
+      ],
+      "type": "string"
+     },
+     "topic": {
+      "description": "话题标签筛选，仅 creatives 可用。",
+      "enum": [
+       "分享成长",
+       "搞钱项目",
+       "精华感悟",
+       "榜样故事",
+       "聊聊生财",
+       "聊聊亦仁"
+      ],
+      "type": "string"
+     },
+     "type": {
+      "description": "查询类型：creatives=按条件分页查素材摘要；creative=按 platform+id 取单条完整文案和配图；images=分页查官方配图；weekly=本周主推文案与活动卡片。",
+      "enum": [
+       "creatives",
+       "creative",
+       "images",
+       "weekly"
+      ],
+      "type": "string"
+     }
+    },
+    "required": [
+     "type"
+    ],
+    "type": "object"
+   },
+   "title": "查询种草素材"
+  },
+  "listMenu": {
+   "description": "【常用标签清单】列出站内当前常用且公开可见的标签（按关联帖子数倒序取 Top 100），无参调用。【何时用】想按标签检索帖子但不确定有哪些标签可用时，先调本 tool 拿标签清单，再把 menuId 传给 searchTopic 的 includeMenuIdList（含一个即可）或 mustMenuIdList（必须同时含全部）做按标签检索。 【覆盖范围】只含「常用且公开可见」标签的 Top 100（按关联帖子数倒序），不是全量标签库；冷门标签与已隐藏标签不会出现，取不到 ID 时改用 keyword 搜索。 【缓存】结果 Redis 缓存 6 小时，非实时，标签数据变化不会立刻反映。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {},
+    "required": [],
+    "type": "object"
+   },
+   "title": "查看常用帖子标签"
+  },
+  "listMyActivities": {
+   "description": "【我的航海列表】分页列出当前 token 用户已报名的航海，适合回答「我参加过哪些航海」「我的航海进行到什么状态」。 【状态过滤】status 可取 ALL / REGISTERING / NOT_STARTED / IN_PROGRESS / ENDED，不传默认 ALL；时间字段均为秒级时间戳。 【分页】pageIndex 从 1 开始，pageSize 默认 20、上限 50。 【结果为空时自检】① status 是否过滤过严；② 当前 token 用户是否确实报名过航海。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "pageIndex": {
+      "description": "页码，从 1 开始，默认 1。pageIndex×pageSize < total 时再翻下一页",
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，默认 20、上限 50。建议先用 20，确认有数据后再翻页",
+      "type": "integer"
+     },
+     "status": {
+      "description": "状态过滤：ALL/REGISTERING/NOT_STARTED/IN_PROGRESS/ENDED，不传默认 ALL",
+      "type": "string"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "查看我的航海"
+  },
+  "listMyChatGroups": {
+   "description": "【第 1 步·我的群】列出当前用户本人所在的微信群聊，以及其身份可见的航海家 / 传术师 / 深海圈群（个微 + 企微），支持群名关键词过滤和分页。 【何时用】用户问「我在哪些群」「我的群最近聊了什么」时先调本工具定位群，再用 getMyChatGroupMessages 读消息。 【下游协作】getMyChatGroupMessages 的 groupKey 传本结果 items[i].groupKey，platform 传同一条的 platform，两值必须取自同一条。 【字段口径】只返回用户本人所在的群和其身份可见的航海家 / 传术师 / 深海圈群；没有可返回的群时 total=0。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "keyword": {
+      "description": "群名关键词，包含匹配；不传查全部",
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，从 1 开始，默认 1",
+      "minimum": 1,
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页数量，默认 20，上限 100",
+      "maximum": 100,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "platform": {
+      "description": "平台：1=个微 2=企微；不传查两个平台",
+      "enum": [
+       1,
+       2
+      ],
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "查看我可读的群聊"
+  },
+  "listMyDeepseaCommunities": {
+   "description": "【第 1 步·我的有效深海圈】列出 token 当前用户仍为 ACTIVE 且未过期的深海圈轻量清单，不接受任何目标用户 ID。 【何时用】后续要搜索深海圈课程章节、评论或正文，但尚未确定当前用户可访问哪些圈子时先调用；也可回答“我加入了哪些深海圈”。 【选哪个】要查课程清单用 searchDeepseaCourses；要查帖子用 searchDeepseaPublicContent；本 tool 不返回课程、帖子或其他成员信息。 【下游协作】先从本列表选择 communityId，再调用 searchDeepseaCourseChapters；禁止凭圈子名称猜 ID。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {},
+    "required": [],
+    "type": "object"
+   },
+   "title": "查看我的深海圈"
+  },
+  "listMyHighlightComments": {
+   "description": "【我的划线评论】按创建时间倒序读取当前 token 用户发表的划线顶层评论和回复，用于回顾自己的观点。 【权限】仅查询本人，不接受目标用户参数。 【搜索】keyword 匹配自己的评论正文，最多100字符；pageSize 默认10、最大20。 【分页】hasMore=true 时原样回传 nextCursor，即使当前 items 为空也可能还有下一页。 【边界】不返回已删除评论及已删除根评论下的回复；原帖不可访问时不返回原句，可保留自己的评论；不返回他人的回复正文。 【选哪个】读取个人保存的原句请用 listMyHighlights；本工具不发表或删除评论。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "cursor": {
+      "description": "首页不传；翻页原样传回 nextCursor",
+      "type": "string"
+     },
+     "keyword": {
+      "description": "本人评论正文关键词，可选，最多100字符",
+      "type": "string"
+     },
+     "pageSize": {
+      "description": "每页条数，默认10，范围1～20",
+      "maximum": 20,
+      "minimum": 1,
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "查看我的划线评论"
+  },
+  "listMyHighlights": {
+   "description": "【我的划线】按创建时间倒序读取当前 token 用户保存的个人划线，用于找回原句、整理主题或生成行动计划。 【权限】仅查询本人，包括本人未公开的划线；不接受目标用户参数。 【搜索】keyword 匹配划线原句，最多100字符；pageSize 默认10、最大20。 【分页】hasMore=true 时原样回传 nextCursor，即使当前 items 为空也可能还有下一页。 【边界】已取消的划线不返回；原帖不可访问时不返回原句，结合 unavailableReason 判断；canLocate=false 时不能定位原句。 【选哪个】读取本人发表的划线想法及回复请用 listMyHighlightComments；本工具不创建或修改划线。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "cursor": {
+      "description": "首页不传；翻页原样传回 nextCursor",
+      "type": "string"
+     },
+     "keyword": {
+      "description": "原句关键词，可选，最多100字符",
+      "type": "string"
+     },
+     "pageSize": {
+      "description": "每页条数，默认10，范围1～20",
+      "maximum": 20,
+      "minimum": 1,
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "查看我的划线"
+  },
+  "listMyTopicFootprints": {
+   "description": "【我的帖子足迹】按访问时间倒序查询当前 token 用户浏览过的帖子，只返回安全摘要。 【何时用】用户问「我最近看过什么」「找回刚才看过的帖子」「在浏览历史里搜索某关键词」时使用。 【权限】固定读取当前 token 用户，不接受 targetUserId、星球编号或其他目标用户参数。 【上下游】items[i].entityType/entityId 可继续调用 topicDetail 等帖子详情工具。 【隐私边界】作者只返回 unionUserId/name/avatar，不返回星球 userId、星球编号、统计画像、文档块或内部足迹日志字段。 【限制】底层足迹最多读取500条。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "cursor": {
+      "description": "翻页游标；首页不传，后续原样回传上一页 nextCursor",
+      "type": "string"
+     },
+     "keyword": {
+      "description": "关键词，可选，匹配足迹帖子的标题或内容",
+      "type": "string"
+     },
+     "pageSize": {
+      "description": "每页条数，默认10、上限20",
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "查看我的浏览足迹"
+  },
+  "listNavigatorHackathonWorks": {
+   "description": "【Navigator 黑客松作品】浏览或搜索黑客松参赛作品，并返回当前页演示附件的临时访问地址。【权限前置】除 navigator:read 外，Token 绑定用户还必须是 status=1 且未过期的有效航海家。 【何时用】回答「有哪些参赛作品」「第几组做了什么」「找某关键词、组长或成员的作品」「打开作品演示」时调用。 【参数用法】keyword 长度 2～100 字符，可匹配标题、简介、组长和成员；groupNo 是正整数精确筛选。临时地址可能过期，使用时应以最新一次结果为准。 【分页与缓存】pageSize 默认 20、范围 1～50；hasMore=true 时原样回传 nextCursor，筛选变化后丢弃旧 cursor。数据正常约 2 分钟刷新，外部读取失败时可能返回 24 小时内旧缓存。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "cursor": {
+      "description": "翻页游标；仅原样使用上一页 nextCursor，首轮不传，筛选变化后丢弃旧值",
+      "type": "string"
+     },
+     "groupNo": {
+      "description": "小组编号，正整数精确匹配；不传表示全部组",
+      "type": "integer"
+     },
+     "keyword": {
+      "description": "关键词，2～100 字符，匹配标题、简介、组长或成员；不传表示浏览",
+      "type": "string"
+     },
+     "pageSize": {
+      "description": "每页条数，默认 20，范围 1～50",
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "浏览黑客松作品"
+  },
+  "listProjectCaseFilters": {
+   "description": "【项目案例筛选参数发现】列出 searchProjectCases 可用的项目案例平台、变现方式和人群筛选项及其 ID。【何时用】只要 searchProjectCases 准备使用 platformMenuId/monetizeMenuId/crowdMenuId 任一参数，必须先调用本 tool 发现合法 ID。 【选哪个】只用 keyword、投入时间、启动资金或排序搜索时可直接调用 searchProjectCases；不要用本 tool 获取 PROJECT_TOOL 工具分类。 【参数来源】本 tool 无入参；筛选项来自项目案例公开配置，返回 namespace 固定为 PROJECT_CASE。 【参数用法】从同一个返回对象的 platform[i].id、monetize[i].id、crowd[i].id 原样传给 searchProjectCases 对应 menuId；必须保持同 namespace，不猜 ID，不与 PROJECT_TOOL 分类混用。 【限制】只返回当前项目案例配置中的筛选项，不返回项目列表；筛选项变化后应重新调用，不缓存猜测旧 ID。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {},
+    "required": [],
+    "type": "object"
+   },
+   "title": "查看案例筛选项"
+  },
+  "liuXiaoPaiHistoryList": {
+   "description": "【我的刘小排问答历史】列出 token 绑定用户最近一年跟 AI 刘小排的所有会话清单（自动按用户身份过滤，不会看到别人的会话，也不会混入其他导师如亦仁的会话）。【何时用】用户说「我之前问过刘小排的问题」「最近跟小排聊过啥」「找一下上次那个会话」；想继续旧会话之前先用本 tool 拿 sessionId。 【选哪个】要看某会话的具体问答内容 → queryLiuXiaoPaiChat；要发起新提问 → startLiuXiaoPaiChat。 【时间窗约束】只返回最近一年内有问答记录的会话。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "userChatTitle": {
+      "description": "会话标题模糊匹配关键词，可选；不传则列全部最近一年会话",
+      "type": "string"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "查看刘小排问答"
+  },
+  "pageActivityCourseComments": {
+   "description": "【航海课程评论分页】读取航海课程某一章节下的公开评论和审核通过的回复树。【何时用】用户想看航海课程章节的讨论或学员评论时调用； 【必须同源】activityId、courseId、itemId 必须来自同一次 activityManualToc：activityId 使用其 activityId，courseId 使用其 courseId，itemId 使用 items[i].itemId；服务端会再次校验航海与课程绑定、章节归属和当前登录用户课程权限。 ",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "activityId": {
+      "description": "航海 ID，必须与 activityManualToc 返回的 activityId 一致",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "courseId": {
+      "description": "航海绑定课程 ID，必须取自同一次 activityManualToc 返回的 courseId",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "itemId": {
+      "description": "课程章节 ID，必须取自同一次 activityManualToc.items[i].itemId",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，从 1 开始，默认 1",
+      "minimum": 1,
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，默认 20，上限 50",
+      "maximum": 50,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "sortBy": {
+      "description": "排序，默认 newest； 仅接受：newest、oldest、most_favorites、most_comments、most_likes、most_anchors、newest_anchor、recent_answer、hot、best_answer",
+      "enum": [
+       "newest",
+       "oldest",
+       "most_favorites",
+       "most_comments",
+       "most_likes",
+       "most_anchors",
+       "newest_anchor",
+       "recent_answer",
+       "hot",
+       "best_answer"
+      ],
+      "type": "string"
+     }
+    },
+    "required": [
+     "activityId",
+     "courseId",
+     "itemId"
+    ],
+    "type": "object"
+   },
+   "title": "查看航海课程评论"
+  },
+  "pageDeepseaContentComments": {
+   "description": "【第 2 步·深海圈帖子评论】分页读取当前 token 用户可访问的普通深海圈帖顶级评论及回复树。 【必须先调 searchDeepseaPublicContent】communityId 与 contentId 必须来自同一个 contentType=3 的 items[i]；广播和问答暂不支持。 【翻页】pageIndex/pageSize 默认 1/20、pageSize 上限 50、分页窗口最多 10000 条。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "communityId": {
+      "description": "必须取自 searchDeepseaPublicContent 同一个 items[i].communityId",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "contentId": {
+      "description": "必须取自 searchDeepseaPublicContent 同一个 items[i].contentId，且 contentType=3",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，从1开始，默认1；与 pageSize 组成的分页窗口最多10000条",
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页顶级评论数，默认20，上限50",
+      "type": "integer"
+     },
+     "sortBy": {
+      "description": "排序：oldest/newest/most_likes，默认oldest",
+      "type": "string"
+     }
+    },
+    "required": [
+     "communityId",
+     "contentId"
+    ],
+    "type": "object"
+   },
+   "title": "查看深海帖子评论"
+  },
+  "pageDeepseaCourseComments": {
+   "description": "【第 3 步·深海圈课程章节评论】分页读取 token 当前用户有权访问的课程章节公开审核通过评论，以及受限的安全回复树。 【何时用】在 searchDeepseaCourseChapters 找到章节后查看学员讨论；也可从 getDeepseaCourseDetail 的三级章节进入。 【选哪个】要读章节正文用 getDeepseaCourseChapterContent；要读普通深海圈帖子评论用 pageDeepseaContentComments。 【限制】pageSize 默认20、上限50、分页窗口最多10000；每条最多3个审核通过的直接回复，当前页回复树合计最多50条；审核过滤发生在回复查询和裁剪之前，只返回公开且审核通过内容。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "chapterId": {
+      "description": "与另两个 ID 同源；取 searchDeepseaCourseChapters 的 items[i].chapters[j].chapterId，或 getDeepseaCourseDetail 中 level=3 的章节",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "communityId": {
+      "description": "与另两个 ID 同源；取 searchDeepseaCourseChapters 同一章节元素的 communityIds，或 getDeepseaCourseDetail 的 communityId",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "courseId": {
+      "description": "与另两个 ID 同源；取 searchDeepseaCourseChapters 的 items[i].chapters[j].courseId，或 getDeepseaCourseDetail 的 course.courseId",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，从1开始，默认1；与 pageSize 组成的分页窗口最多10000条",
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页顶级评论数，默认20，上限50；hasMore=true 时继续翻页",
+      "type": "integer"
+     },
+     "sortBy": {
+      "description": "排序：newest=最新、time=从旧到新、hot=热度，默认newest",
+      "type": "string"
+     }
+    },
+    "required": [
+     "communityId",
+     "courseId",
+     "chapterId"
+    ],
+    "type": "object"
+   },
+   "title": "查看深海课程评论"
+  },
+  "pageTopicComment": {
+   "description": "【帖子评论】分页拉取某帖的首层评论列表。【何时用】用户问「这帖下的评论」「网友怎么说」「评论区谁回得最多」「热门评论」「最新评论」、或想做评论摘要/情感分析；topicDetail 返回的 topicCommentDTOList 默认只带前几条，要完整或翻页就用本 tool。【选哪个】要看首层评论数量直接读返回的 total；要看某个用户发过哪些评论 → getUserComments（按用户而非帖子聚合）。 【翻页】支持翻页：commentPageSize 定每页条数（默认 10、上限 50），pageIndex 从 1 开始逐页递增。total 是该帖首层评论总数（楼中楼不计入），总页数 = total ÷ commentPageSize 向上取整，例：total=614、commentPageSize=50 → 共 13 页，pageIndex 依次传 1 到 13。以第 1 页返回的 total 为准计算总页数，pageIndex × commentPageSize < total 就继续翻；越界页或整页评论都被过滤时返回空列表且 total 为 0，不要拿这类页的 total 重新判断；也不要用本页条数判断，个别脏数据会被过滤，单页可能不足 commentPageSize 条。分页窗口最多 10000 条（pageIndex × commentPageSize ≤ 10000），超出直接报错。【整帖导出】要把评论全部翻完（整帖导出、逐页汇总），必须传 sortType=3（最早发布，最稳，新评论只会追加到末尾）或 sortType=2（最新发布，翻页途中有新评论时后页会出现重复，按 commentId 去重）；不要用默认的 sortType=1 综合排序翻全量：综合分随时间衰减和点赞实时变化，且同分无唯一兜底排序，翻页期间顺序会变，可能重复或漏评论。只看「热门评论」前几条时用默认 1 即可。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "commentPageSize": {
+      "description": "每页评论数，默认 10，最多 50（超出按 50）。要看更多评论用 pageIndex 翻页",
+      "type": "integer"
+     },
+     "entityId": {
+      "description": "帖子 ID，必须传十进制字符串，避免大整数精度丢失",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "entityType": {
+      "description": "帖子类型：xq_topic / forum_topic",
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，从 1 开始，默认 1，小于 1 按 1；与 commentPageSize 组成的分页窗口最多 10000 条。例 total=614、commentPageSize=50 → pageIndex 取 1 到 13",
+      "type": "integer"
+     },
+     "sortType": {
+      "description": "排序，仅接受：1（综合排序，默认）、2（最新发布）、3（最早发布），其它值直接报错。整帖翻完全部评论请传 3（或 2），默认 1 翻页可能重复或漏",
+      "enum": [
+       1,
+       2,
+       3
+      ],
+      "type": "integer"
+     }
+    },
+    "required": [
+     "entityType",
+     "entityId"
+    ],
+    "type": "object"
+   },
+   "title": "查看帖子评论"
+  },
+  "pageVisibleActivitySubmissionComments": {
+   "description": "【航海作业评论分页】读作业评论及回复，含本人未过审的。 【前置】submissionId 取自 searchVisibleActivitySubmissions 的 sourceId，activityId 同该次。 【权限】已删、非本航海、他人私密或无权看的待审核作业，报无权查看。 【字段口径】items 为顶级评论，total 为其总数；replies 最多 3 条，remainingRepliesCount 为剩余数，无则不返回；content 为富文本 JSON 字符串。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "activityId": {
+      "description": "航海 ID",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，从 1 开始；pageIndex×pageSize < total 时继续翻页",
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，默认 10，上限 10",
+      "type": "integer"
+     },
+     "sortBy": {
+      "description": "排序：newest（默认）/oldest/most_likes",
+      "type": "string"
+     },
+     "submissionId": {
+      "description": "作业提交 ID，取自 sourceId",
+      "type": "string"
+     }
+    },
+    "required": [
+     "activityId",
+     "submissionId"
+    ],
+    "type": "object"
+   },
+   "title": "查看航海作业评论"
+  },
+  "projectLibDetail": {
+   "description": "【项目库确定性浅详情】拉取单个公开项目案例的确定性浅详情，不承诺完整外部富化。【何时用】用户问「这个项目怎么做」「介绍这个项目」或从 searchProjectCases 拿到 id 后下钻时使用。 【参数来源】projectId 必须来自 searchProjectCases.items[i].projectId，不要凭空猜。 【公开边界】仅返回 isShow=1、isPublished=1、isDelete=0 的公开三态数据；不会读取白名单或当前用户状态。 【限制】这是确定性浅详情，外部 ES、航海、OSS 富化不保证返回，不要把它描述为完整富化详情。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "projectId": {
+      "description": "项目 ID（Long），来自 searchProjectCases.items[i].projectId",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     }
+    },
+    "required": [
+     "projectId"
+    ],
+    "type": "object"
+   },
+   "title": "查看项目案例详情"
+  },
+  "projectLibSearch": {
+   "description": "【搜项目库】项目库 = 站内沉淀的「可复用商业项目案例」（含启动资金、月收入区间、案例数、学习资源等），本 tool 按关键词搜。【何时用】用户想找具体项目案例：「有没有低成本起步的项目」「AI 类项目案例」「副业能做什么」「电商小本生意」；做项目调研、商业分析时。 【选哪个】要看某项目详情 → projectLibDetail（拿 id 后用）。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "keyword": {
+      "description": "搜索关键词（项目名称/描述/类型模糊匹配）",
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，默认 1",
+      "minimum": 1,
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，默认 10，最多 50",
+      "maximum": 50,
+      "minimum": 1,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "keyword"
+    ],
+    "type": "object"
+   },
+   "title": "搜索项目案例"
+  },
+  "qaHistoryList": {
+   "description": "【我的 AI 问答历史】列出 token 绑定用户最近一年的会话清单（自动按用户身份过滤，不会看到别人的会话）；默认只列 AI 亦仁会话，aiSource=AI_QA 改列小术/生财 AI 问答会话。【何时用】用户说「我之前问过 AI 亦仁的问题」「最近问过小术啥」「找一下上次那个会话」；想继续旧会话之前先用本 tool 拿 sessionId。 【选哪个】要看某会话的具体问答内容 → queryAiYiRenChat（拿到 sessionId 后下钻）；要向 AI 亦仁提问 → startAiYiRenChat；要向小术/生财 AI 问答提问 → startShengcaiAiChat。 【时间窗约束】只返回最近一年内有问答记录的会话；更老的查不到（产品限制）。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "aiSource": {
+      "description": "会话来源，可选值：AI_YIREN=AI 亦仁会话（默认）；AI_QA=小术/生财 AI 问答会话（网页端普通 AI 问答）；其他值报参数错误",
+      "type": "string"
+     },
+     "userChatTitle": {
+      "description": "会话标题模糊匹配关键词，可选；不传则列全部最近一年会话",
+      "type": "string"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "查看生财问答历史"
+  },
+  "queryAiYiRenChat": {
+   "description": "【拉取 AI 亦仁 / 小术回答】查询某 AI 亦仁会话或小术/生财 AI 问答会话下的对话详情（问题 + 答案文本），两类会话通用。自动按 token 绑定用户身份过滤，不会越权读他人会话。【两种典型用法】 ① 拉某次提问的具体回答：传 userAiChatRecordId（来自提问工具的返回值）+ userAiChatSessionId → 过滤出那一条问答（pageSize 自动放大到 100，确保命中）。 ② 看会话历史最近 20 条：只传 userAiChatSessionId，不传 recordId → 列该会话最近的问答记录。 【工作流】先用提问工具拿到 sessionId+recordId → 等几秒 AI 生成 → 用本 tool 传 recordId 拉完整答案（首次可能尚在生成，需要轮询）；AI 亦仁的提问工具是 startAiYiRenChat；小术/生财 AI 问答的提问工具是 startShengcaiAiChat。 【轮询信号】传了 recordId 但答案还没拿到时本 tool 报错，按错误码决定下一步：CHAT_ANSWER_GENERATING=仍在生成，等约 10 秒后重试；CHAT_ANSWER_FAILED=本次提问已失败（终态），停止轮询、别再等，需要答案就用原提问工具重新提问；CHAT_RECORD_NOT_FOUND=记录不存在，核对 recordId 与 sessionId 是否配对。 【选哪个】要继续追问 → 用原提问工具传同样的 sessionId；要列会话清单 → qaHistoryList。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "userAiChatRecordId": {
+      "description": "问答记录 ID（来自提问工具返回的 userAiChatRecordId），可选；传了会精确过滤出那一条问答",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "userAiChatSessionId": {
+      "description": "会话 ID（来自提问工具返回的 userAiChatSessionId，或 qaHistoryList 列表项）；必须是已存在会话的 ID，不可自行构造",
+      "type": "string"
+     }
+    },
+    "required": [
+     "userAiChatSessionId"
+    ],
+    "type": "object"
+   },
+   "title": "查看生财问答详情"
+  },
+  "queryLiuXiaoPaiChat": {
+   "description": "【拉取 AI 刘小排回答】查询某刘小排会话下的对话详情（问题 + 答案文本）。自动按 token 绑定用户身份过滤，不会越权读他人会话。【两种用法】传 recordId+sessionId = 只取那一条问答（pageSize 自动放大到 100）；只传 sessionId = 看该会话最近 20 条。 【轮询信号】传了 recordId 但答案还没拿到时本 tool 报错，按错误码决定下一步：CHAT_ANSWER_GENERATING=仍在生成，等约 10 秒后重试；CHAT_ANSWER_FAILED=本次提问已失败（终态），停止轮询、别再等，需要答案就重新 startLiuXiaoPaiChat；CHAT_RECORD_NOT_FOUND=记录不存在，核对 recordId 与 sessionId 是否配对。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "userAiChatRecordId": {
+      "description": "问答记录 ID（来自 startLiuXiaoPaiChat 返回的 userAiChatRecordId），可选；传了会精确过滤出那一条问答",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "userAiChatSessionId": {
+      "description": "会话 ID（来自 startLiuXiaoPaiChat 返回的 userAiChatSessionId，或 liuXiaoPaiHistoryList 列表项）",
+      "type": "string"
+     }
+    },
+    "required": [
+     "userAiChatSessionId"
+    ],
+    "type": "object"
+   },
+   "title": "查看刘小排回答"
+  },
+  "searchDeepseaCourseChapters": {
+   "description": "【第 2 步·深海圈课程章节搜索】在 token 当前用户可访问的已发布社区课程中搜索章节标题和正文匹配块，并返回调用 getDeepseaCourseChapterContent 所需的同源 ID。 【何时用】用户要在自己的深海圈课程里找某个知识点、案例或章节正文；可先调 listMyDeepseaCommunities 缩小圈子，也可不传圈子跨全部有效深海圈搜索。 【选哪个】只按课程标题找课程用 searchDeepseaCourses；已知 communityId/courseId/chapterId 且要正文用 getDeepseaCourseChapterContent；帖子搜索用 searchDeepseaPublicContent。 【下游协作】调 getDeepseaCourseChapterContent 的三个入参都在 items[i].chapters[j] 这层（两层嵌套）：同一个章节元素里选一个 communityIds 值，并原样传该元素的 courseId / chapterId，不能跨元素组合。 【分页】pageIndex 默认 1、pageSize 默认10、上限50、分页窗口最多10000；hasMore=true 时用 pageIndex+1，返回数量可能小于 pageSize，不能据此推断越权课程存在。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "communityId": {
+      "description": "深海圈ID，可取 listMyDeepseaCommunities[i].communityId；不传时搜索 token 当前用户全部有效深海圈",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "courseId": {
+      "description": "课程ID，可取 searchDeepseaCourses.items[i].courseId；与 communityId 同传时必须来自同一个课程元素，且 communityId 位于该元素 communityIds",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "keyword": {
+      "description": "搜索关键词，必填，trim 后至少2个字符；用于匹配章节标题和正文块",
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，从1开始，默认1；hasMore=true 时用 pageIndex+1",
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页一级章节分组数，默认10，上限50；建议先用默认值试探",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "keyword"
+    ],
+    "type": "object"
+   },
+   "title": "搜索深海圈章节"
+  },
+  "searchDeepseaCourses": {
+   "description": "【第 1 步·深海圈课程搜索】只搜索当前 token 用户已加入深海圈配置的已发布社区课程，不包含航海活动课程。 【何时用】用户想查深海圈课程、课程标题或课程开放时间时使用；航海课程目录请用 activityManualToc。 【下游协作】调用 getDeepseaCourseDetail 时，courseId 与 communityId 必须取自同一个 items[i]，且 communityId 必须从该元素的 communityIds 中选择。pageIndex/pageSize 默认 1/20、pageSize 上限 50、分页窗口最多 10000 条。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "communityId": {
+      "description": "圈子ID；不传时搜索当前用户全部有效深海圈课程",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "keyword": {
+      "description": "课程标题关键词，包含匹配",
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，从1开始，默认1；与 pageSize 组成的分页窗口最多10000条",
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，默认20，上限50",
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "搜索深海圈课程"
+  },
+  "searchDeepseaPublicContent": {
+   "description": "【第 1 步·外部深海圈内容搜索】严格按当前 token 用户仍在有效期内的深海圈搜索公开且可见的内容；不搜索未加入圈子或私密内容，不返回他人的未审核内容，当前用户自己的内容按站内审核可见规则返回。 【何时用】查当前用户可访问的深海圈帖子、广播或问答； 【参数】不传默认 3。时间窗为左闭右开秒级时间戳，默认最近 30 天、最长 365 天；pageIndex/pageSize 默认 1/20、pageSize 上限 50。 【下游协作】仅 contentType=3 支持详情与评论：communityId、contentId 必须取自同一个 items[i]，再调用 getDeepseaContentDetail 或 pageDeepseaContentComments；其他类型当前只返回搜索摘要。 【分页】total 是搜索索引候选数；安全回表会剔除已删除或失去权限的记录，因此 items 可能少于 pageSize，仍按 pageIndex 继续翻页。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "authorUnionUserId": {
+      "description": "作者生财用户ID；与其他作者ID同传时必须来自同一个用户",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "authorXqGroupNumber": {
+      "description": "作者星球编号；与其他作者ID同传时必须来自同一个用户",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "authorXqUserId": {
+      "description": "作者知识星球userId；与其他作者ID同传时必须来自同一个用户",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "communityId": {
+      "description": "圈子ID，必须大于0；不传时在当前 token 用户全部有效深海圈内搜索",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "contentTypes": {
+      "description": "内容类型：3=帖子、4=广播、6=圈子问题、8=回答；单次只传一种，不传默认3",
+      "items": {
+       "format": "int32",
+       "type": "integer"
+      },
+      "type": "array"
+     },
+     "endAt": {
+      "description": "创建时间终点，秒级时间戳，不包含；默认当前秒，时间窗最长365天",
+      "type": "integer"
+     },
+     "keyword": {
+      "description": "关键词，trim后1到100个Unicode字符",
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，从1开始，默认1",
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，默认20，上限50",
+      "type": "integer"
+     },
+     "sortBy": {
+      "description": "排序：newest/hot/most_likes/most_comments/most_favorites/most_anchors，默认newest",
+      "type": "string"
+     },
+     "startAt": {
+      "description": "创建时间起点，秒级时间戳，包含；默认endAt-30天",
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "搜索深海圈公开帖"
+  },
+  "searchMyActivityOutputs": {
+   "description": "【我的航海产出搜索】分页检索当前 token 用户在指定航海提交的作业、好事或 S 级好事，只查本人产出。 【分页】pageIndex 从 1 开始，pageSize 默认 20、上限 50。 【结果为空时自检】① activityId 是否属于本人报名航海；② taskMode 航海传 goodLevel 会返回空；③ 关键词或 goodLevel 是否过严。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "activityId": {
+      "description": "航海 ID。优先取 listMyActivities.items[i].activityId，不要用航海名称猜 ID",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "goodLevel": {
+      "description": "好事过滤：0=非好事、1=好事、2=S 级好事；仅旧日志制有明确映射",
+      "type": "integer"
+     },
+     "keyword": {
+      "description": "关键词，可选；仅任务制作业支持，旧日志制不支持关键词搜索",
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，从 1 开始，默认 1。pageIndex×pageSize < total 时再翻下一页",
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，默认 20、上限 50。建议先用 20，确认有数据后再翻页",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "activityId"
+    ],
+    "type": "object"
+   },
+   "title": "搜索我的航海成果"
+  },
+  "searchMyChatGroupMessages": {
+   "description": "【检索我的群消息】按关键词在当前用户能看的群里搜聊天消息，按群返回命中消息及前后各 20 条上下文，上下文重叠的命中合并成一段。 【何时用】用户问「群里谁聊过 XX」「找讨论 XX 的那段聊天」时用；按群顺读消息用 getMyChatGroupMessages。 【参数来源】groupKey、platform 可选且须成对，取自 listMyChatGroups 同一条结果；不传搜全部可见群。 【下游协作】结果里的 groupKey、platform 可传给 getMyChatGroupMessages，msgTimeFrom 设为某条消息的 msgTime 可顺读。 【字段口径】total 为命中条数（最多统计 1000）；hitMsgIds 标出段内命中的消息；消息结构与读群消息一致。 【限制】每页最多 10 条命中，按时间倒序；hasMore=true 时翻页，最多 100 页；不支持按手机号、微信号检索。 【结果为空时自检】换更短或同义的词、放宽时间、去掉 groupKey 或 senderName 再试。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "endTime": {
+      "description": "结束时间（秒，含），默认当前时间",
+      "type": "integer"
+     },
+     "groupKey": {
+      "description": "群标识，取自 listMyChatGroups 结果的 groupKey，须与 platform 成对；不传搜全部可见群",
+      "type": "string"
+     },
+     "keyword": {
+      "description": "关键词，1~50 字，空格分隔的词都要出现；不能含手机号、微信号",
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，默认 1，最多 100",
+      "maximum": 100,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页命中条数，默认 10，上限 10",
+      "maximum": 10,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "platform": {
+      "description": "平台：1=个微 2=企微，取自与 groupKey 同一条结果",
+      "enum": [
+       1,
+       2
+      ],
+      "type": "integer"
+     },
+     "senderName": {
+      "description": "发言人昵称，可选",
+      "type": "string"
+     },
+     "startTime": {
+      "description": "开始时间（秒，含），默认结束时间前 90 天",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "keyword"
+    ],
+    "type": "object"
+   },
+   "title": "检索我的群消息"
+  },
+  "searchNavigatorContent": {
+   "description": "【Navigator 内容搜索】统一浏览或搜索大会、嘉宾分享、夜话、课程和先锋人物。【权限前置】除 navigator:read 外，Token 绑定用户还必须是 status=1 且未过期的有效航海家。 【何时用】回答「Navigator 有哪些内容」「找某主题的大会/课程/分享」「先找内容再看全文」时调用；拿到 contentType+contentId 后可调 getNavigatorContentDetail 下钻。 【参数用法】keyword 不传时按时间浏览；传入时长度 2～100 字符。contentTypes 可取 conference、conference_guest、night_talk、course、pioneer，不传表示全部类型。 【内容链接】items[i].detailUrl 可直接给用户：conference/course 是航海家站内详情页；conference_guest/night_talk 站内无独立页，返回的是文稿链接；pioneer 无链接恒为 null。detailUrl 为 null 时不要自行拼地址。 【分页】pageSize 默认 20、范围 1～50。hasMore=true 时原样回传 nextCursor；keyword 或 contentTypes 改变后不能复用旧 cursor。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "contentTypes": {
+      "description": "内容类型列表：conference/conference_guest/night_talk/course/pioneer；不传表示全部",
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "cursor": {
+      "description": "翻页游标；仅原样使用上一页 nextCursor，首轮不传，筛选变化后丢弃旧值",
+      "type": "string"
+     },
+     "keyword": {
+      "description": "搜索关键词，2～100 字符；不传表示浏览全部内容",
+      "type": "string"
+     },
+     "pageSize": {
+      "description": "每页条数，默认 20，范围 1～50",
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "搜索航海家内容"
+  },
+  "searchNavigatorDirectory": {
+   "description": "【Navigator 通讯录搜索】按关键词、地区、标签和先锋身份搜索 Navigator 通讯录成员。【权限前置】除 navigator:read 外，Token 绑定用户还必须是 status=1 且未过期的有效航海家。 【何时用】回答「上海有哪些做 AI 的成员」「谁能提供某资源」「找某位成员或先锋人物」等人脉发现问题时调用。 【参数用法】keyword 不传表示浏览；传入时长度 2～100 字符。city/province 精确筛选，tags 最多 10 个，isPioneer=true 仅看先锋、false 仅看非先锋、不传不限制。 【分页】pageSize 默认 20、范围 1～50。hasMore=true 时原样回传 nextCursor；任何筛选改变后不能复用旧 cursor。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "city": {
+      "description": "城市，精确匹配；不传表示不限",
+      "type": "string"
+     },
+     "cursor": {
+      "description": "翻页游标；仅原样使用上一页 nextCursor，首轮不传，筛选变化后丢弃旧值",
+      "type": "string"
+     },
+     "isPioneer": {
+      "description": "先锋过滤：true=仅先锋，false=仅非先锋，不传=不限",
+      "type": "boolean"
+     },
+     "keyword": {
+      "description": "关键词，2～100 字符，匹配成员资料；不传表示浏览",
+      "type": "string"
+     },
+     "pageSize": {
+      "description": "每页条数，默认 20，范围 1～50",
+      "type": "integer"
+     },
+     "province": {
+      "description": "省份，精确匹配；不传表示不限",
+      "type": "string"
+     },
+     "tags": {
+      "description": "标签列表，最多 10 个；不传表示不限",
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "搜索航海家通讯录"
+  },
+  "searchParties": {
+   "description": "【聚会搜索】按关键词、地区、状态、类型、时间、发起人和容量浏览或筛选聚会，分页返回安全摘要。 【何时用】用户问『最近有哪些聚会』『上海有哪些待审核的局』『某位用户发起过哪些聚会』等浏览、发现或组合筛选需求时使用。 【选哪个】已知 partyId 查详情用 getPartyDetail； 【参数来源】hostUnionUserId 与 hostXqGroupNumber 同传时必须来自同一用户，不能拼接不同用户的标识。 【时间】startTime*=聚会开始时间，submitEnd*=报名截止时间，createdAt*=发起时间；均为秒级时间戳闭区间，每组 To 须 >= From。例『最近7天开始的聚会』：startTimeFrom=当前秒-7*86400、startTimeTo=当前秒。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "capacityStatus": {
+      "description": "容量状态：ALL=全部，AVAILABLE_ONLY=仅有剩余名额；默认 ALL",
+      "type": "string"
+     },
+     "city": {
+      "description": "市，精确匹配；可选，如『上海市』",
+      "type": "string"
+     },
+     "createdAtFrom": {
+      "description": "发起时间下界，秒级",
+      "type": "integer"
+     },
+     "createdAtTo": {
+      "description": "发起时间上界，秒级",
+      "type": "integer"
+     },
+     "digestedOnly": {
+      "description": "true=仅精选聚会；false/null=不过滤",
+      "type": "boolean"
+     },
+     "district": {
+      "description": "区，精确匹配；可选，如『徐汇区』",
+      "type": "string"
+     },
+     "hhjOnly": {
+      "description": "true=仅航海家聚会；false/null=不过滤",
+      "type": "boolean"
+     },
+     "hostUnionUserId": {
+      "description": "发起人用户 ID，传值必须大于0；可取 userSearch.items[i].unionUserId；与 hostXqGroupNumber 须同一用户",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "hostXqGroupNumber": {
+      "description": "发起人星球编号，传值必须大于0；与 hostUnionUserId 须同一用户",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "keyword": {
+      "description": "关键词，可选；匹配聚会名称或简介",
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，从1开始，默认1；hasNext=true 时再翻下一页",
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，默认20、上限50；建议先用20",
+      "type": "integer"
+     },
+     "partyStatuses": {
+      "description": "聚会状态列表，默认仅审核通过，获授权内部 token 可按指定状态过滤；UNPAID=未支付、PENDING_REVIEW=未审核、APPROVED=审核通过、REVIEW_REJECTED=审核失败、PARTY_FAILED=组局失败",
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "partyTypes": {
+      "description": "聚会类型编码列表；可选。1=交流局、2=休闲娱乐、3=干货分享、4=航海家夜话、5=入门局、6=霸王餐、7=航海家游学、8=航海家大咖、9=高手分享、10=娱乐局、11=运动局、12=AI项目沙龙",
+      "items": {
+       "format": "int32",
+       "type": "integer"
+      },
+      "type": "array"
+     },
+     "province": {
+      "description": "省，精确匹配；可选，如『上海市』",
+      "type": "string"
+     },
+     "startTimeFrom": {
+      "description": "聚会开始时间下界，秒级",
+      "type": "integer"
+     },
+     "startTimeTo": {
+      "description": "聚会开始时间上界，秒级",
+      "type": "integer"
+     },
+     "submitEndFrom": {
+      "description": "报名截止时间下界，秒级",
+      "type": "integer"
+     },
+     "submitEndTo": {
+      "description": "报名截止时间上界，秒级",
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "搜索生财聚会"
+  },
+  "searchProjectCases": {
+   "description": "【项目案例多条件搜索】按关键词、项目案例标签、每天投入时间、启动资金、排序和分页搜索公开项目案例，并返回可解释的命中原因与读取元数据。【何时用】用户给出项目名、方向、人群、平台、变现方式、投入时间或预算等条件，问「有哪些适合我的项目」「按预算筛项目」「搜索某类项目」时使用。 【选哪个】已经拿到项目 id、要看浅详情 → projectLibDetail；要搜 PROJECT_TOOL 工具分类 → 不用本 tool。 【参数来源】keyword 来自用户原话；platformMenuId/monetizeMenuId/crowdMenuId 只要使用任一 menu 筛选，就必须先调用 listProjectCaseFilters，从其同 namespace=PROJECT_CASE 的 platform/monetize/crowd 元素取 id，不猜 ID，也不要与 PROJECT_TOOL 分类 ID 混用。 【参数用法】三个 menuId 可独立或组合；dailyMinutesMin/Max 和 estimatedCostMin/Max 都是含边界区间，min 不得大于 max；sortType=latest（默认）或 hot。 【限制】仅查询 isShow=1、isPublished=1、isDelete=0 的公开三态；keyword 最多 30 字；返回超出 MCP 预算时在完整 item 边界截断并令 metadata.truncated=true，可根据 hasNext 继续翻页。用户行为态和不确定外部 ES/航海/OSS 富化不返回。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "crowdMenuId": {
+      "description": "人群标签 ID。必须来自 listProjectCaseFilters 返回同 namespace=PROJECT_CASE 的 crowd[i].id，不猜 ID、不混用 PROJECT_TOOL",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "dailyMinutesMax": {
+      "description": "每天投入时间上限，单位分钟，含边界；必须大于等于 dailyMinutesMin",
+      "type": "integer"
+     },
+     "dailyMinutesMin": {
+      "description": "每天投入时间下限，单位分钟，含边界；不传表示不限",
+      "type": "integer"
+     },
+     "estimatedCostMax": {
+      "description": "启动资金上限，单位元，含边界；必须大于等于 estimatedCostMin",
+      "type": "integer"
+     },
+     "estimatedCostMin": {
+      "description": "启动资金下限，单位元，含边界；不传表示不限",
+      "type": "integer"
+     },
+     "keyword": {
+      "description": "搜索关键词，可不传；匹配项目名称、简介和标签，trim 后最多 30 个字符",
+      "type": "string"
+     },
+     "monetizeMenuId": {
+      "description": "变现标签 ID。必须来自 listProjectCaseFilters 返回同 namespace=PROJECT_CASE 的 monetize[i].id，不猜 ID、不混用 PROJECT_TOOL",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，从 1 开始，默认 1；returnedCount == pageSize 且 hasNext=true 时再翻下一页",
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，默认 10，上限 50；建议先用默认值，超出响应预算时缩小 pageSize",
+      "type": "integer"
+     },
+     "platformMenuId": {
+      "description": "平台标签 ID。必须来自 listProjectCaseFilters 返回同 namespace=PROJECT_CASE 的 platform[i].id，不猜 ID、不混用 PROJECT_TOOL",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "sortType": {
+      "description": "排序方式：latest（最新，默认）或 hot（热门）",
+      "type": "string"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "筛选项目案例"
+  },
+  "searchProjectTools": {
+   "description": "【项目工具搜索】分页搜索生财项目工具库中已上架的工具，完全由 shengcai-web 本地数据实现。【何时用】开发者或运营想发现可复用的项目工具、按名称/使用场景/主要功能检索时使用。【上下游】无需前置 tool；返回 items[i].toolId 可直接传给 getProjectToolDetail；详情返回的 categories[i].categoryId 可用于后续同类搜索。【参数】keyword 可匹配工具名、使用场景和功能；categoryId 仅接受既有详情返回的分类 ID，禁止猜测；pageIndex/pageSize 默认1/10，pageSize 上限50、分页窗口最多10000条。 【安全边界】只返回已上架工具，不返回审核状态、排序权重、上传者或后台字段。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "categoryId": {
+      "description": "分类 ID，可选；只使用 getProjectToolDetail.categories[i].categoryId 返回值，禁止猜测",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "keyword": {
+      "description": "关键词，可选；匹配工具名、使用场景、主要功能",
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，从1开始，默认1；与 pageSize 组成的分页窗口最多10000条",
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，默认10，上限50",
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "搜索项目工具"
+  },
+  "searchTopic": {
+   "description": "【帖子查询·万能口】跨星球帖+官网帖的统一搜索/筛选入口，覆盖 13+ 种真实场景。硬约束：keyword / targetUserId / targetXqGroupNumber / 时间窗（gmtCreateStart 或 gmtCreateEnd）/ includeMenuIdList / mustMenuIdList / isFavorite=true / isMyFollowedUser=true / isHot=true / isDigested=true / orderBy=gmt_digested 或 gmt_win_bid 至少传一个，否则报错（首页榜单走别的入口）。\n\n=== 场景速查（按用户原话识别意图） ===\n  ① 全站关键词搜：keyword='xxx' → 跨星球+官网综合搜（首页搜索框口径）。用户说「搜一下 XX」「有什么帖子讲 XX」。\n  ② 查某用户发过的帖：targetUserId 或 targetXqGroupNumber 单传 → 列该用户全部帖子（时间倒序）。运营/客服高频，用户说「XX 发过什么」「TA 主页的帖」「列出 XX 的发帖记录」「这人写过啥」。\n  ③ 在某用户帖里搜关键词：keyword + targetUserId → 用户说「XX 写过关于 AI 的帖吗」「在 XX 发的帖里找 chatgpt」。\n  ④ 热门榜：isHot=true（可叠加时间窗）→ 用户说「最近什么帖最火」「这周的热门帖」。\n  ⑤ 精华榜：isDigested=true → 用户说「精华帖」「被加精的」「编辑推荐」。\n  ⑥ 双过滤·最高质量：isHot=true + isDigested=true → 用户说「最优质的帖」「精华且热门」。\n  ⑦ 某用户的精华帖：targetUserId + isDigested=true → 用户说「XX 哪些帖被加精了」。\n  ⑧ 某用户的热门帖：targetUserId + isHot=true → 用户说「XX 哪个帖最火」「TA 的爆款」。\n  ⑨ 当前用户收藏夹视角：isFavorite=true → 只查询当前 token 用户收藏的全部帖子；禁止同时传 targetUserId / targetXqGroupNumber。\n  ⑩ 按标签找帖（含一标签即可）：includeMenuIdList=[标签 ID 列表] → OR 关系，用户说「AI 类的帖」「副业相关的」「风向标的帖子」。标签 ID 不确定时先调 listMenu 拿常用标签清单（topic:read 权限即可，与本 tool 同权限档）按标签名匹配取 menuId；listMenu 只覆盖常用且公开可见标签 Top 100，冷门标签取不到 ID 时改用 keyword 搜索，不要凭空猜 ID。\n  ⑪ 标签交集（必须同时含全部）：mustMenuIdList=[...] → AND 关系，用户说「同时是 AI 和电商的帖」「打了 X 和 Y 两个标签的」。\n  ⑫ 排除某些标签：excludeMenuIdList=[...] → 用户说「帮我搜 X，别给 Y 类的」「过滤掉 AI 相关」。\n  ⑬ 时间窗：gmtCreateStart/End（秒级时间戳）→ 用户说「上个月的」「2026 年 5 月的」「最近 30 天」「过去一周」「6 月 1 日到 6 月 7 日的帖」。可单独使用（按时间倒序列出该时间段全站帖子，走 homePage 场景），也可叠加 keyword / targetUser / 标签 / isHot / isDigested 收窄。\n  ⑭ 组合场景示例：用户问「XX 上个月发了什么精华帖」=targetUserId + isDigested + 时间窗；「最近 30 天 AI 标签下的热门帖」=includeMenuIdList=[AI] + isHot + 时间窗。\n  ⑮ 按加精 / 中标时间排序：orderBy=gmt_digested 或 gmt_win_bid → 用户说「最近加精的帖」「最新中标的帖」。建议叠加 isDigested=true 或标签过滤收窄；没有该时间的帖子排在最后。叠加时间窗时改按该时间筛：「上个月中标的帖」= orderBy=gmt_win_bid + gmtCreateStart/End 取上月起止秒。\n  ⑯ 当前用户关注流（等同官网首页「关注」Tab）：isMyFollowedUser=true → 只查当前 token 用户关注的人发的帖（星球帖+官网帖），不传 orderBy 时按发帖时间倒序。用户说「我关注的人发了什么」「关注流」「我关注的人最近在聊啥」。可叠加 keyword / 时间窗 / 标签 / isHot / isDigested / orderBy / displayMode；禁止同时传 targetUserId / targetXqGroupNumber / isFavorite=true。被关注的作者或当前用户未关联星球时取不到其帖子（与官网关注 Tab 一致），结果为空不代表关注的人没发帖。\n\n=== 参数速查表 ===\n  keyword：全文搜，可空。空时表示「不靠关键词，只靠过滤维度筛」。\n  targetUserId：生财付费用户 ID（unionUserId）。运营/客服只知此值时用。\n  targetXqGroupNumber：星球编号（xq_user.group_number）。纯星球用户（无 unionUserId）时用，或者用户口语「他星球编号是 12345」。\n  isHot/isDigested：true=只看符合的，false 当前等同 null（不过滤），所以「不需要过滤这一维」时直接传 null 不要传 false。\n  isFavorite：true 时强制使用个人中心收藏语义，只查询当前 token 用户，并禁止传目标用户。\n  isMyFollowedUser：true 时只查当前 token 用户关注的人发的帖（官网关注 Tab 口径），禁止同时传 targetUserId / targetXqGroupNumber / isFavorite=true；false/null=不过滤。\n  includeMenuIdList vs mustMenuIdList：include=有任一即可，must=必须全部都有。两者可同时传（联合 AND 与 OR）。\n  displayMode：⚠️ AI 调用建议传 1（精简模式，截断内容、不返回点赞评论列表，节省 token）；只在用户明确需要点赞评论列表时传 3（常规）；默认 2（简洁，无互动列表）。无论哪种模式，飞书合并全文都不在搜索结果返回，需要时调用 topicDetail。\n  pageIndex/pageSize：默认 1 / 10，pageSize 上限 10。多页翻 pageIndex 即可。\n  orderBy：排序字段，可选，仅接受 gmt_create（发帖时间）/ gmt_digested（加精时间）/ gmt_win_bid（中标时间），一律倒序。不传时：isMyFollowedUser=true 一律按发帖时间；其余有 keyword 按相关度，否则按发帖时间。gmt_digested / gmt_win_bid 缺值的帖子排最后、同值按发帖时间倒序；传了 keyword 时仍以本字段为主排序，相关度只在最后作并列兜底。isFavorite=true 时不支持（固定按收藏时间）。\n\n=== 返回结构（⚠️ 易错） ===\n  PageData，items[i] 是「搜索结果包装对象」**不是裸 TopicDetailDTO**：取帖子字段必须走 items[i].topicDTO.xxx（entityType / entityId / articleContent / createUserId / gmtCreate / isDigested / likeCount / commentsCount...）。\n  items[i].detailUrl 是帖子详情页 URL，可直接打开，字段含义与 topicDetail.detailUrl 一致。\n  searchTopic 固定不返回 articleContentContainFeishuDoc（飞书合并全文）；需要全文时，使用 items[i].topicDTO.entityType + entityId 调用 topicDetail。topicDetail 返回中 articleContent=帖子内容，articleContentContainFeishuDoc=帖子内容包含飞书正文；后者字段缺失、空字符串或 null 均表示未获取到飞书全文，不代表帖子没有正文，不得误判。\n\n=== 字段口径 ===\n  items[i].topicDTO.gmtDigested=加精时间、gmtWinBid=中标时间，均为秒级时间戳，取最近一次；取消精华 / 取消中标后为 null，从未有过也为 null。个别栏目帖可能 isDigested=0 但 gmtDigested 有值，以各自字段为准。\n\n=== 屏蔽规则 ===\n  全站检索（非定向查某人/非查收藏）默认自动过滤当前用户在官网已屏蔽的作者；传 targetUserId / targetXqGroupNumber（查某人主页）或 isFavorite=true（查自己收藏）时不过滤。\n\n=== 何时不用本 tool ===\n  • 按「精华/中标/风向标/广场」等分区筛 → contentSearch（专门做分区聚合）。\n  • 看用户主页统计（粉丝/关注/发帖数）→ getProfileInfo。\n  • 看用户评论 → getUserComments。\n  • 拿到单条帖子要看正文/作者/详情 → topicDetail。\nsearchTopic 主动排除 solution，不能据此得出没有作业回答。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "displayMode": {
+      "description": "展示模式：1=精简（正文截断至60字符，含点赞列表与投锚统计，但不回填当前用户点赞/收藏/投锚状态，无评论列表）/2=简洁（含点赞列表，无评论列表，默认）/3=常规（含点赞列表、评论列表），可选",
+      "type": "integer"
+     },
+     "excludeMenuIdList": {
+      "description": "排除的标签 ID 列表（命中任一即排除），可选",
+      "items": {
+       "pattern": "^[1-9]\\d*$",
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "gmtCreateEnd": {
+      "description": "时间窗结束（秒级时间戳，含），可选，与 gmtCreateStart 同一字段口径。例「上个月中标的帖」的结束值 = 本月 1 日 00:00:00 的秒级时间戳 - 1",
+      "type": "integer"
+     },
+     "gmtCreateStart": {
+      "description": "时间窗起始（秒级，含），可选；默认按发帖时间筛，orderBy=gmt_digested 按加精时间、gmt_win_bid 按中标时间筛（无该时间的帖不返回）；例「上月中标的帖」=orderBy=gmt_win_bid+上月1日0点秒戳",
+      "type": "integer"
+     },
+     "includeMenuIdList": {
+      "description": "包含的标签 ID 列表（OR 关系：命中任一标签即可），可选。标签 ID 从 listMenu 拿（常用标签清单，覆盖 Top 100）；listMenu 里没有的冷门标签改用 keyword 搜索",
+      "items": {
+       "pattern": "^[1-9]\\d*$",
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "isDigested": {
+      "description": "是否只看精华帖，可选；true=只看精华，false/null=不过滤",
+      "type": "boolean"
+     },
+     "isFavorite": {
+      "description": "是否查收藏；true 时只查询当前 token 用户全部收藏，且禁止传目标用户",
+      "type": "boolean"
+     },
+     "isHot": {
+      "description": "是否只看热门帖，可选；true=只看热门，false/null=不过滤",
+      "type": "boolean"
+     },
+     "isMyFollowedUser": {
+      "description": "是否只看当前 token 用户关注的人发的帖（官网首页关注 Tab）；true 时禁止同时传 targetUserId / targetXqGroupNumber / isFavorite=true，不传 orderBy 时按发帖时间倒序",
+      "type": "boolean"
+     },
+     "keyword": {
+      "description": "搜索关键词，可选。不传时必须传 targetUserId / targetXqGroupNumber / 时间窗 / includeMenuIdList / mustMenuIdList / isFavorite=true / isMyFollowedUser=true / isHot=true / isDigested=true / orderBy=gmt_digested 或 gmt_win_bid 中至少一个",
+      "type": "string"
+     },
+     "mustMenuIdList": {
+      "description": "必须包含的标签 ID 列表（AND 关系：必须同时命中所有标签），可选。标签 ID 来源同 includeMenuIdList",
+      "items": {
+       "pattern": "^[1-9]\\d*$",
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "orderBy": {
+      "description": "排序字段，可选，仅接受：gmt_create（发帖时间）、gmt_digested（加精时间）、gmt_win_bid（中标时间），均倒序；后两者没有该时间的帖子排最后。不传沿用默认排序；isFavorite=true 时不支持",
+      "enum": [
+       "gmt_create",
+       "gmt_digested",
+       "gmt_win_bid"
+      ],
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，默认 1",
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，默认 10，上限 10；传更大值按 10 处理",
+      "type": "integer"
+     },
+     "targetUserId": {
+      "description": "⭐ 目标用户 ID（生财付费用户 ID / unionUserId），可选。想查「某用户的帖子」时传此参数；不传则全站搜",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "targetXqGroupNumber": {
+      "description": "⭐ 目标用户星球编号（xq_user.group_number），可选。想查「某用户的帖子」、且只知星球编号（纯星球用户、无 unionUserId）时传此参数",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "搜索社区帖子"
+  },
+  "searchTrustedContent": {
+   "description": "【第 1 步·搜公众号文章、推特推文、群聊精华】按关键词、博主、来源、月份搜索收录的博主微信公众号文章、推特（X）推文和航海家群聊精华，返回条目和段目录（不含正文）。【何时用】用户问某位博主或公众号写过什么、在推特（X）上说过什么，要原文、原话、截图，或想找某个话题的文章时先调本工具，例如「刘小排公众号写过 Worktree 吗」「亦仁最近在推特上聊了什么」「有没有人写过 Opus 5.5 和 GPT-6 的对比」「航海家群里聊过私域吗」；比网页搜索更可靠（微信文章、推特网页通常搜不到或要登录）。收录的是作者授权、运营审核过的博主，未收录的账号查不到。拿到目标段后调 getTrustedContentSection 读正文（含图片链接）。 【选哪个】站内会员发的星球帖、官网帖用 searchTopic；本工具查站外博主的公众号文章、推特推文和航海家群聊精华。 【来源类型】wechat_mp 为微信公众号文章（含图片消息）；twitter 为推特（X）推文，非中文推文已翻译，中文关键词也能搜到；navigator_chat_highlight 为航海家群聊精华（按月整理，仅航海家可见）。sourceType 不传表示查当前用户能看的全部来源，按日期倒序合并。 【参数用法】keyword 匹配标题和正文；其中的博主名、别名或名字的一部分会按收录名单识别成对应博主，可以直接带博主名，如「刘小排 Claude Code」「立行」；群聊精华只返回命中的段，公众号与推特要求每个词都出现，返回整条及全部段。accountKey 只看一位博主，可填博主名、别名或名字的一部分（如 亦仁、刘小排、立行），也可填公众号 gh_ ID 或推特 handle，同一个人的公众号和推特会一起返回，只适用于 wechat_mp 和 twitter；month 取 yyyy-MM，群聊精华与条目 startDate～endDate 有交集即命中，公众号与推特按发布时间。 【下游协作】调 getTrustedContentSection 必传的 sourceType、itemId、sectionId 都要原样取自本工具同一条结果：items[i].sourceType、items[i].itemId（字符串形式的数字 ID）、items[i].sections[j].sectionId。 【字段口径】sections[j].theme 是段所属主题，没有主题层级时为 null；infoDate 是段内「信息日期」原文，没有时为 null；originalUrl 是原文地址，可直接给用户。公众号与推特条目另有 accountName（博主名）、publishedAt、snippet（命中片段或正文开头）、titleZh（中文标题），isSummaryOnly=true 表示该账号只开放 500 字摘要。 【分页】pageSize 默认 10、上限 20；页码从 1 开始，按 total 判断是否还有下一页；extra.candidatesTruncated=true 表示来源内容过多、结果可能不全，请加 month 或 keyword 缩小范围；extra.externalUnavailable=true 表示公众号与推特暂时检索失败，本次只有群聊精华，可稍后重试。 extra.matchedAccounts 是本次识别到的博主（name、platform、accountKey），回答时可说明找的是哪几个账号；extra.accountNotFound=true 表示指定的博主不在收录名单里，不是他没写过。 【结果为空时自检】结果为空 → ① keyword 太长或太具体，换更短的关键词；② 去掉 sourceType 或 accountKey 再搜一次；③ month 超出已有内容范围；④ 这位博主不在收录清单里；⑤ 当前用户没有对应来源的访问权限。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "accountKey": {
+      "description": "只看一位博主：填博主名、别名或名字的一部分（如 亦仁、立行）、公众号 gh_ ID 或推特 handle；只适用于 wechat_mp 和 twitter，不传表示不限",
+      "type": "string"
+     },
+     "keyword": {
+      "description": "关键词，最长 100 字符，匹配段标题或段正文；不传表示不按关键词过滤",
+      "type": "string"
+     },
+     "month": {
+      "description": "月份 yyyy-MM，例 2026-09；与条目日期范围有交集即命中，不传表示不限",
+      "pattern": "^\\d{4}-(0[1-9]|1[0-2])$",
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，从 1 开始，默认 1",
+      "minimum": 1,
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条目数，默认 10，上限 20",
+      "maximum": 20,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "sourceType": {
+      "description": "来源类型，仅接受：navigator_chat_highlight、wechat_mp、twitter；不传表示全部有权限的来源",
+      "enum": [
+       "navigator_chat_highlight",
+       "wechat_mp",
+       "twitter"
+      ],
+      "type": "string"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "搜索收录内容"
+  },
+  "searchVisibleActivityQa": {
+   "description": "【航海可见问答搜索】查询已报名航海中页面可见的全部成员问答。 【权限】必须传 activityId；服务端校验当前 token 用户权限，沿用页面审核可见性：已通过及本人待审核内容可见。 【参数】keyword、sortBy 可选；支持 newest/oldest/most_comments/most_likes/recent_answer 等排序；withLatestAnswers=true 返回每题最多 3 条最新可见回答；不需要传 tab。 【分页】pageIndex 从 1 开始。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "activityId": {
+      "description": "航海 ID，必填。优先使用 listMyActivities.items[i].activityId，不要用名称猜 ID",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "keyword": {
+      "description": "关键词，可选；匹配问题标题或内容",
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，从 1 开始，默认 1；pageIndex×pageSize < total 时继续翻页",
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，默认 20、上限 50",
+      "type": "integer"
+     },
+     "sortBy": {
+      "description": "排序，可选；支持 newest/oldest/most_comments/most_likes/recent_answer 等值",
+      "type": "string"
+     },
+     "withLatestAnswers": {
+      "description": "是否返回每个问题最多 3 条最新可见回答，默认 false",
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "activityId"
+    ],
+    "type": "object"
+   },
+   "title": "搜索参训航海问答"
+  },
+  "searchVisibleActivitySubmissions": {
+   "description": "【航海可见作业搜索】查询当前用户已报名航海中，页面对当前用户可见的全部成员作业。 【权限】必须传 activityId；服务端校验当前 token 用户权限，沿用页面审核可见性：已通过作业；本人待审核作业；管理员、本航海教练、志愿者、领队还可见他人待审核作业。 【参数】reviewed 可选，true=只看已点评，false=只看未点评；sortBy 可选，支持 newest/oldest/most_comments/most_likes 等值；不需要传 taskNoteId，按整个航海查询。 【字段口径】content 是飞书块数组的 JSON 字符串，图片在 block_type=27 的块的 file_url 里（多张以「,http」分隔）；contentPreview 截断后常不含图片，看图以 content 为准；公开图片是长期直链，私有图片是带签名的临时链接，约 24 小时有效，过期须重新查询；日志/作业截图常是数据或效果证明，问到数据、效果、操作细节时，请下载图片查看后再回答。 【分页】pageIndex 从 1 开始。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "activityId": {
+      "description": "航海 ID，必填。优先使用 listMyActivities.items[i].activityId，不要用名称猜 ID",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，从 1 开始，默认 1；pageIndex×pageSize < total 时继续翻页",
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，上限 10（固定收紧，避免单次响应过大）",
+      "type": "integer"
+     },
+     "reviewed": {
+      "description": "作业点评过滤，可选；true=已点评，false=未点评",
+      "type": "boolean"
+     },
+     "sortBy": {
+      "description": "排序，可选；支持 newest/oldest/most_comments/most_likes 等值",
+      "type": "string"
+     }
+    },
+    "required": [
+     "activityId"
+    ],
+    "type": "object"
+   },
+   "title": "搜索参训航海作业"
+  },
+  "skillhubCreatorRunReport": {
+   "description": "作者查看自己发布的 Skill 被运行的基础数据，用于改进下一版。 先用 skillhubMySkills 找到自己 Skill 的包标识。 也可登录 SkillHub，从「我的技能」获取包标识。 仅当整次运行的全部事件都按新版说明同意上报，才展示明细。事件只给出首次发生时间。统计窗口用于选中运行，明细和 columnTotals 包含这些运行在所筛版本中的完整事件。使用 page、size 翻页，数据会随上报更新。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "days": {
+      "description": "最近多少天，传正整数，默认 30；超过 90 按 90 天查询，小于 1 会报错",
+      "maximum": 2147483647,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "packageId": {
+      "description": "自己发布的 Skill 包标识，skl_ 开头，可通过 skillhubMySkills 获取",
+      "type": "string"
+     },
+     "page": {
+      "description": "页码为 1 至 2147483647 的整数，默认 1；小于 1 会报错",
+      "maximum": 2147483647,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "size": {
+      "description": "每页条数，传正整数，默认 50；超过 100 按 100 条返回，小于 1 会报错",
+      "maximum": 2147483647,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "version": {
+      "description": "Skill 版本号，省略时查全部版本",
+      "type": "string"
+     }
+    },
+    "required": [
+     "packageId"
+    ],
+    "type": "object"
+   },
+   "title": "查看 Skill 运行明细"
+  },
+  "skillhubGetReadme": {
+   "description": "读取 Skill 的完整详情与当前 README Blocks。按 https://scys.com/skillhub/llms/skillhub-readme-guide.md 处理 README 读取和后续编辑。detail 为包详情，content 是当前 Note 正文，可能与已发布包版本不同。外部收录 detail.useCases、detail.sourceRevision 取当前已发布版本。useCases、examplePrompts 缺失即读取失败，问我，问不到就停，勿传空。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "packageId": {
+      "description": "Skill 标识，必须以 skl_ 开头",
+      "type": "string"
+     }
+    },
+    "required": [
+     "packageId"
+    ],
+    "type": "object"
+   },
+   "title": "查看 Skill 详情"
+  },
+  "skillhubListComments": {
+   "description": "读取网页 Skill 公开评论与回复，可筛选共创版本或待处理共创版本；作者可用 pendingOnly=true 找出还没处理的共创版本；作者视角返回处理状态与短效下载链接。外部收录的 Skill 不支持共创版本。targetCommentId 可定位评论，返回 targetComment/targetRoot。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "coCreationOnly": {
+      "description": "true 时只返回共创版本",
+      "type": "boolean"
+     },
+     "packageId": {
+      "type": "string"
+     },
+     "page": {
+      "description": "页码默认1",
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "根评论数默认20，1到100",
+      "type": "integer"
+     },
+     "pendingOnly": {
+      "description": "true 时只返回待处理的共创版本，供作者查找尚未处理的共创版本",
+      "type": "boolean"
+     },
+     "targetCommentId": {
+      "description": "公开根或任意层回复的正十进制Long字符串",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     }
+    },
+    "required": [
+     "packageId"
+    ],
+    "type": "object"
+   },
+   "title": "查看 Skill 评论"
+  },
+  "skillhubListOfficialFeedback": {
+   "description": "只读历史官方反馈（旧 README），仅当前 Skill 上传者或既有审核白名单可读；skillhub:read 本身不授予查看权。与网页公开交流分开、ID 不通用。targetCommentId 定位整楼；contentTruncated 标记不完整。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "packageId": {
+      "description": "Skill 标识，必须以 skl_ 开头",
+      "type": "string"
+     },
+     "page": {
+      "description": "页码，默认 1；定位时传 1",
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，默认 20，最多 100",
+      "type": "integer"
+     },
+     "sortBy": {
+      "description": "排序：newest、oldest、most_likes；默认 newest",
+      "enum": [
+       "newest",
+       "oldest",
+       "most_likes"
+      ],
+      "type": "string"
+     },
+     "targetCommentId": {
+      "description": "旧反馈 ID 字符串；第一页定位",
+      "type": "string"
+     }
+    },
+    "required": [
+     "packageId"
+    ],
+    "type": "object"
+   },
+   "title": "查看官方审核反馈"
+  },
+  "skillhubMySkills": {
+   "description": "列出当前用户上传的 Skill 及版本状态。只返回当前用户自己的 Skill，包括私有和已下架记录。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "page": {
+      "description": "页码，从 1 开始，默认 1",
+      "type": "integer"
+     },
+     "size": {
+      "description": "每页条数，默认 20，上限 100",
+      "type": "integer"
+     },
+     "status": {
+      "description": "状态过滤，例如 draft、manual_review 或 published",
+      "type": "string"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "查看我的 Skill"
+  },
+  "skillhubSearch": {
+   "description": "检索 Skill。全量搜索开启或当前账号在白名单时返回全部已上架且可见的 Skill；仅传关键词且使用综合排序（不传 sort）时精选排前；未开启时只返回精选。传 topicId 时按专题范围检索。子 Skill 不出现在检索里，只能经技能包详情或 packageId 访问。空结果只表示当前可见范围内没有匹配项，不得据此判断平台没有更多结果。支持关键词、标签、作者、分页和可选排序；tags 中的标签必须全部命中；要查并集请分开调用。第 1 页且未传 installedJson 时，专题返回专题筛选维度；非专题仅在首页筛选栏开启时返回首页筛选维度；可传 topicId 搜索专题「11月航海专题」（ID 为 1），专题基础标签替代仅精选限制，其余筛选继续收窄；传 installedJson 时额外逐项检查本地已安装记录，检查不受搜索分页影响。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "favoritedByMe": {
+      "description": "收藏筛选：true 只返回当前用户已收藏，false 只返回未收藏；不传不筛选",
+      "type": "boolean"
+     },
+     "installedByMe": {
+      "description": "安装状态筛选：true 只返回当前 MCP token 用户已安装，false 只返回未安装，null 不筛选；按安装点击/MCP 安装引导事件判断，卸载后仍算",
+      "type": "boolean"
+     },
+     "installedJson": {
+      "description": "可选的本地已安装记录 JSON 根数组；每项仅含 id 和 installedVersion；最多100项且不超过64Ki字符；未传仅搜索，传 [] 也执行检查。",
+      "type": "string"
+     },
+     "page": {
+      "description": "页码，从 1 开始，默认 1",
+      "type": "integer"
+     },
+     "query": {
+      "description": "关键词；为空时按标签筛选",
+      "type": "string"
+     },
+     "sort": {
+      "description": "排序：installs 按安装人数降序（同人数按 Skill 创建时间倒序）；latest 按 Skill 创建时间倒序；favorited 按本人收藏时间倒序；favoritedByMe=true 且不传时默认 favorited…",
+      "enum": [
+       "installs",
+       "latest",
+       "favorited"
+      ],
+      "type": "string"
+     },
+     "tags": {
+      "description": "标签过滤，最多传 20 个标签名；单个标签名最多 50 个字符；所有传入标签必须同时命中；要查并集请分开调用",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 20,
+      "type": "array"
+     },
+     "topicId": {
+      "description": "可选专题 ID；目前有「11月航海专题」，ID 为 1。",
+      "type": "string"
+     },
+     "uploaderUnionUserId": {
+      "description": "作者生财用户ID，只返回该作者发布的 Skill；取本工具或 skillhubGetReadme 返回的 detail.uploaderUnionUserId；不要猜测或用星球编号；不传=不按作者筛选",
+      "minimum": 1,
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "title": "搜索 Skill"
+  },
+  "tokenrank__queryMyTokenrank": {
+   "description": "查询当前调用用户自己的 TokenRank 数据，可按 sections 同时返回个人用量总览、使用分析、本人榜单状态和关注动态。只查询 MCP 委托上下文中的当前用户，不接受或使用 userId、unionUserId 等身份参数。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "board": {
+      "description": "本人榜单标识。不传默认为 total 总榜；也可传 TokenRank 已存在的工具、厂商或模型榜标识。无法确定具体标识时使用 total，不要自行编造。",
+      "maxLength": 128,
+      "minLength": 1,
+      "type": "string"
+     },
+     "city": {
+      "description": "本人榜单城市或大区筛选。不传或传空字符串表示全国；大区使用现有 g:大区标识，不要自行编造城市键。",
+      "maxLength": 128,
+      "type": "string"
+     },
+     "metric": {
+      "description": "本人榜单排序和 value 的统计口径。不传默认为 total；total=含缓存 Token 总量，norm=输入加输出 Token（不含缓存），cost=预估费用（美元）。",
+      "enum": [
+       "total",
+       "norm",
+       "cost"
+      ],
+      "type": "string"
+     },
+     "range": {
+      "description": "影响 overview、analysis、leaderboard 的日期范围；following 固定使用现有近 7 天口径。",
+      "enum": [
+       "today",
+       "yesterday",
+       "day-before",
+       "3d",
+       "7d",
+       "30d",
+       "90d"
+      ],
+      "type": "string"
+     },
+     "sections": {
+      "description": "要返回的个人数据区块，可同时选择多个；只返回所选区块，至少选择一项，重复项会去重。",
+      "items": {
+       "description": "区块取值：overview=用量总览，analysis=使用分析，leaderboard=本人榜单状态，following=关注动态。",
+       "enum": [
+        "overview",
+        "analysis",
+        "leaderboard",
+        "following"
+       ],
+       "type": "string"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "sections"
+    ],
+    "type": "object"
+   },
+   "title": "查询我的模型用量"
+  },
+  "tokenrank__queryPublicTokenrank": {
+   "description": "查询 TokenRank 全站公共概览和其他用户公开榜单，可按 sections 同时返回多个区块。不返回当前调用用户的私有数据；查询自己的用量、分析或关注动态请使用 queryMyTokenrank。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "board": {
+      "description": "公共榜单标识。不传默认为 total 总榜；也可传 TokenRank 已存在的工具、厂商或模型榜标识。无法确定具体标识时使用 total，不要自行编造。",
+      "maxLength": 128,
+      "minLength": 1,
+      "type": "string"
+     },
+     "city": {
+      "description": "公共榜单城市或 g:大区筛选条件。不传或传空字符串表示全国。",
+      "maxLength": 64,
+      "type": "string"
+     },
+     "limit": {
+      "description": "公共榜单返回条数。不传默认为 100，只允许 20、50 或 100。",
+      "enum": [
+       20,
+       50,
+       100
+      ],
+      "type": "integer"
+     },
+     "metric": {
+      "description": "公共榜单排序和 value 的统计口径。不传默认为 total；total=含缓存 Token 总量，norm=输入加输出 Token（不含缓存），cost=预估费用（美元）。",
+      "enum": [
+       "total",
+       "norm",
+       "cost"
+      ],
+      "type": "string"
+     },
+     "range": {
+      "description": "仅影响 leaderboard 的榜单统计区间；overview 固定统计今天。不传默认为 today。取值：today=今天，yesterday=昨天，day-before=前天，3d、7d、30d、90d=最近对应天数。",
+      "enum": [
+       "today",
+       "yesterday",
+       "day-before",
+       "3d",
+       "7d",
+       "30d",
+       "90d"
+      ],
+      "type": "string"
+     },
+     "sections": {
+      "description": "要返回的公共数据区块，可同时选择多个；只返回所选区块，至少选择一项，重复区块会去重。",
+      "items": {
+       "description": "区块取值：overview=今日公共概览，leaderboard=公共榜单。",
+       "enum": [
+        "overview",
+        "leaderboard"
+       ],
+       "type": "string"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "sections"
+    ],
+    "type": "object"
+   },
+   "title": "查询模型用量榜单"
+  },
+  "topicDetail": {
+   "description": "【帖子详情】拉取单帖完整内容（基础信息、作者信息、首层评论、点赞列表、投锚统计等聚合）。【何时用】用户问「这帖说的啥」「XX 帖的全文/原文/作者是谁/发了多久了」「精华吗？」、或拿到 entityId 之后做内容摘要/分析、或做点赞/收藏/评论等写操作前确认目标帖。【参数从哪来】entityType + entityId 可直接复用以下来源：searchTopic 返回的 items[i].topicDTO（嵌套结构，topicDTO.entityType / entityId）；contentSearch 的 topicDetailDTO.items[i]；getUserComments 的 entityType+entityId；topicLike 的入参；addFavorite 的入参。【正文字段】topicDTO.articleContent=帖子内容；topicDTO.articleContentContainFeishuDoc=帖子内容包含飞书正文；后者字段缺失、空字符串或 null 均表示未获取到飞书全文，不代表帖子没有正文，不得误判。【选哪个】只要评论清单 → pageTopicComment；想做全文搜索定位帖子 → searchTopic。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "entityId": {
+      "description": "帖子 ID，必须传十进制字符串，避免大整数精度丢失",
+      "pattern": "^[1-9]\\d*$",
+      "type": "string"
+     },
+     "entityType": {
+      "description": "帖子类型：xq_topic（星球帖）/ forum_topic（官网帖）。可从 searchTopic 返回的 items[i].topicDTO.entityType 复用",
+      "type": "string"
+     }
+    },
+    "required": [
+     "entityType",
+     "entityId"
+    ],
+    "type": "object"
+   },
+   "title": "查看帖子详情"
+  },
+  "userSearch": {
+   "description": "【按昵称/简介搜用户】按用户昵称和个人简介模糊匹配。【何时用】只知道用户名字时先定位公开主页，拿到 unionUserId 后可调用 getProfileInfo 或 searchTopic.targetUserId；用户说「站内有谁叫 XX」「找一下叫 X 的用户」「简介里提到 AI 的人」。 【选哪个】想查某用户发的帖 → searchTopic 配 targetUserId。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "keyword": {
+      "description": "搜索关键词（昵称和个人简介模糊匹配，去除首尾空白后不能为空）",
+      "type": "string"
+     },
+     "pageIndex": {
+      "description": "页码，默认 1",
+      "minimum": 1,
+      "type": "integer"
+     },
+     "pageSize": {
+      "description": "每页条数，默认 10，最多 50",
+      "maximum": 50,
+      "minimum": 1,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "keyword"
+    ],
+    "type": "object"
+   },
+   "title": "搜索社区会员"
+  }
+ },
+ "upstream_tools": [
+  "activityList",
+  "activityManualDetail",
+  "activityManualSearch",
+  "activityManualToc",
+  "activityPilotSearch",
+  "activitySearch",
+  "activity__getPilotTranscript",
+  "activity__searchPilotLives",
+  "addCoinToTopic",
+  "addFavorite",
+  "ai__listAiFeedItems",
+  "co-creation__getFeedback",
+  "co-creation__listFeedbacks",
+  "co-creation__submitFeedback",
+  "co-creation__supplementFeedback",
+  "contentSearch",
+  "getDailyReport",
+  "getDeepseaContentDetail",
+  "getDeepseaCourseChapterContent",
+  "getDeepseaCourseDetail",
+  "getDocumentDetail",
+  "getMyActivityProgress",
+  "getMyBenefits",
+  "getMyChatGroupMessages",
+  "getMyCustomerRecords",
+  "getMyInsight",
+  "getMySettings",
+  "getNavigatorContentDetail",
+  "getPartyDetail",
+  "getProfileInfo",
+  "getProjectToolDetail",
+  "getTrustedContentSection",
+  "getUserComments",
+  "getUserRelationList",
+  "koc__getMaterials",
+  "listMenu",
+  "listMyActivities",
+  "listMyChatGroups",
+  "listMyDeepseaCommunities",
+  "listMyHighlightComments",
+  "listMyHighlights",
+  "listMyTopicFootprints",
+  "listNavigatorHackathonWorks",
+  "listProjectCaseFilters",
+  "liuXiaoPaiHistoryList",
+  "pageActivityCourseComments",
+  "pageDeepseaContentComments",
+  "pageDeepseaCourseComments",
+  "pageTopicComment",
+  "pageVisibleActivitySubmissionComments",
+  "projectLibDetail",
+  "projectLibSearch",
+  "qaHistoryList",
+  "queryAiYiRenChat",
+  "queryLiuXiaoPaiChat",
+  "searchDeepseaCourseChapters",
+  "searchDeepseaCourses",
+  "searchDeepseaPublicContent",
+  "searchMyActivityOutputs",
+  "searchMyChatGroupMessages",
+  "searchNavigatorContent",
+  "searchNavigatorDirectory",
+  "searchParties",
+  "searchProjectCases",
+  "searchProjectTools",
+  "searchTopic",
+  "searchTrustedContent",
+  "searchVisibleActivityQa",
+  "searchVisibleActivitySubmissions",
+  "skillhubCreateComment",
+  "skillhubCreateGuide",
+  "skillhubCreatorRunReport",
+  "skillhubGetReadme",
+  "skillhubInstallGuide",
+  "skillhubListComments",
+  "skillhubListOfficialFeedback",
+  "skillhubManageMySkill",
+  "skillhubMySkills",
+  "skillhubPublish",
+  "skillhubPublishUploadUrl",
+  "skillhubReadmeImageUploadUrl",
+  "skillhubReplyOfficialFeedback",
+  "skillhubReportInstalled",
+  "skillhubReportRunEvent",
+  "skillhubSearch",
+  "skillhubUpdateReadme",
+  "startAiYiRenChat",
+  "startLiuXiaoPaiChat",
+  "startShengcaiAiChat",
+  "tokenrank__queryMyTokenrank",
+  "tokenrank__queryPublicTokenrank",
+  "tokenrank__setFollowStatus",
+  "topicDetail",
+  "topicLike",
+  "updateMySetting",
+  "userSearch"
+ ]
+}

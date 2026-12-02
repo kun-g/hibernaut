@@ -79,7 +79,8 @@ def test_connector_runs_without_hibernaut():
                 client = cli(packages, "connect", str(profile), "scys", stdin=session)
                 replies = [json.loads(line) for line in client.stdout.splitlines()]
                 assert replies[0]["result"]["serverInfo"]["name"] == "scys"
-                assert [t["name"] for t in replies[1]["result"]["tools"]] == ["contentSearch"]
+                tools = [t["name"] for t in replies[1]["result"]["tools"]]
+                assert "contentSearch" in tools and "activityManualToc" in tools and "topicLike" not in tools
                 assert replies[2]["result"] == {"content": [{"type": "text", "text": "fixture:复盘"}]}
 
                 assert cli(packages, "revoke", str(profile)).returncode == 0

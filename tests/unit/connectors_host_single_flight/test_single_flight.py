@@ -68,7 +68,7 @@ def test_second_call_is_refused_while_the_first_is_in_flight(profile, reply):
         return await first, others, upstream
 
     first, others, upstream = asyncio.run(run())
-    assert all(o == {"isError": True, "content": [{"type": "text", "text": "Another host search is in progress"}]}
+    assert all(o == {"isError": True, "content": [{"type": "text", "text": "Another host call is in progress"}]}
                for o in others)
     assert upstream.calls == 1 and upstream.peak == 1
     if "isError" in reply:
