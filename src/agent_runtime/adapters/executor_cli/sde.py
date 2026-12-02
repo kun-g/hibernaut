@@ -751,8 +751,7 @@ class SDEExecutor:
             else:
                 # A person decided: the next stuck approval goes to the dispatcher first again.
                 state.triage_log, state.triaged, state.recommendation, state.urgent = [], 0, "", False
-                if state.stage != "needs_input":
-                    state.question_escalated = False
+                state.question_escalated = False
             who = "the dispatcher" if advice is not None else "a person"
             if not approved:
                 if state.stage == "review_pending":

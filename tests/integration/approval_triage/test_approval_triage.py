@@ -4,6 +4,7 @@ import os
 from agent_runtime.adapters.delivery import MERGE_TOOL, OPEN_PR_TOOL
 from agent_runtime.core.models import ADVICE_SOURCE, Emit, Event, PermissionDecision, Suspend
 from tests.support.fakes import InMemoryPermission
+from tests.support.input_decision import DECISION
 from tests.support.pr_delivery import git
 from tests.support.sde_delivery import MAIN_CALC, MERGE_MAIN, PASS, RESOLVED, SDEDeliveryCase, TASK_CALC, dev, event
 
@@ -88,6 +89,24 @@ class TestApprovalTriage(SDEDeliveryCase):
         self.assertIsNotNone(again.question_brief)
         self.assertFalse(again.digest)
         self.assertNotIn("已经试过", again.prompt)
+
+    async def test_after_a_person_answers_an_escalated_question_the_next_question_goes_to_the_dispatcher(self):
+        def ask(question):
+            return dev({}, status="needs_input", question=question, decision=DECISION, summary="", test_evidence="")
+        self.set_plan(sde=[ask("沿用现有目录吗？"), ask("要不要顺手改日志格式？"), dev({"calc.py": "x = 1\n"})])
+        executor = self.executor(review=False, delivery=self.delivery())
+        first = await self.stuck(executor)
+        self.assertIsNotNone(first.question_brief)
+        asked = await executor.execute([advice(first, "escalate", "业务判断。目录归属要你定。", recommendation="批准")],
+                                       self.resume(first), self.caps)
+        assert isinstance(asked, Suspend), asked
+        self.assertIsNone(asked.question_brief)
+        second = await executor.execute([event({"approval_request_id": asked.request_id, "approved": True})],
+                                        self.resume(asked), self.caps)
+        assert isinstance(second, Suspend), second
+        self.assertIn("要不要顺手改日志格式", second.prompt)
+        self.assertEqual(second.question_brief, "divide must reject a zero divisor")
+        self.assertFalse(second.digest)
 
     async def test_an_urgent_escalation_is_asked_at_once(self):
         self.set_plan(sde=[dev({"calc.py": "x = 1\n"})])
