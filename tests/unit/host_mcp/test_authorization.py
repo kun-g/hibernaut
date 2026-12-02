@@ -77,7 +77,7 @@ def test_operator_decision_never_dispatches_a_search(host):
     assert call(broker, **{**request, "confirm_tool": "other"})["isError"]
     broker.confirm.assert_not_awaited()
     assert call(broker, **request) == {"approved": True}
-    broker.confirm.assert_awaited_once_with("query")
+    broker.confirm.assert_awaited_once_with('contentSearch {"keyword": "query"}')
     upstream.call.assert_not_awaited()
 
 

@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 from connectors import scys
 from connectors.confirm import confirm_once, open_tty
 from connectors.grant import GrantRefused, GrantVerifier, args_sha256
-from connectors.guard import Allowlist, ArgumentRefused, Policy, Service
+from connectors.guard import Allowlist, ArgumentRefused, Policy, Service, Tool
 from connectors.receipt import receipt, to_stderr
 from connectors.transport import MAX_SOCKET_PATH, ask, error, line_server, read_secret, request_of, serve_stdio
 
@@ -167,46 +167,47 @@ class HostBroker:
             args = msg.get("arguments")
             confirming = msg.get("operation") == "claude-confirm"
             tool = msg.get("confirm_tool") if confirming else msg.get("tool")
+            spec: Tool | None = service.tools.get(tool) if service and isinstance(tool, str) else None
             trail.operation = "confirm" if confirming else "call"
             trail.service_id = name if isinstance(name, str) else None
             trail.tool_name = tool if isinstance(tool, str) else None
             if isinstance(args, dict):
                 with contextlib.suppress(TypeError, ValueError, RecursionError):
                     trail.args_sha256 = args_sha256(cast(dict[str, Any], args))
-            if (not service or not isinstance(name, str) or name not in self.clients or tool != service.tool
+            if (not service or not spec or not isinstance(name, str) or name not in self.clients
                     or not isinstance(args, dict)):
                 return trail.refuse("whitelist", "Action refused")
             caller = cast(dict[str, Any], args)
             try:
-                arguments = service.normalize(caller)
+                arguments = spec.normalize(caller)
             except ArgumentRefused as exc:
                 return trail.refuse("arguments", str(exc))
             if self.grants is not None and not confirming:
                 try:
-                    claims = self.grants.verify(msg.get("call_grant"), name, service.tool, caller)
+                    claims = self.grants.verify(msg.get("call_grant"), name, spec.name, caller)
                 except GrantRefused as exc:
                     return trail.refuse(f"call_grant_{exc.reason}", "Call grant refused")
                 trail.grant_nonce = claims.nonce
-            if self.permissions.check(f"{name}.{service.tool}", arguments).action != "allow":
+            if self.permissions.check(f"{name}.{spec.name}", arguments).action != "allow":
                 return trail.refuse("policy", "Host policy refused the call")
             if "operation" in msg:
                 if not confirming or self.confirm is None or self.confirm_lock.locked():
                     return trail.refuse("no_operator", "No operator approval available")
                 async with self.confirm_lock:
-                    approved = await self.confirm(service.subject(caller))
+                    approved = await self.confirm(f"{spec.name} {json.dumps(caller, ensure_ascii=False, sort_keys=True)}")
                     current = read_secret(self.profile / "grant")
                     approved = approved and hmac.compare_digest(grant.encode(), current.encode())
                     trail.outcome = "approved" if approved else "denied"
                     return {"approved": approved}
             if self.lock.locked():
-                return trail.refuse("busy", "Another host search is in progress")
+                return trail.refuse("busy", "Another host call is in progress")
             async with self.lock:
                 cooldown = self.profile / "retry-at"
                 remaining = math.ceil(float(cooldown.read_text()) - time.time()) if cooldown.exists() else 0
                 if remaining > 0:
                     trail.outcome = "rate_limited"
                     return rate_limit(remaining)
-                result = await self.clients[name].call(service.upstream, service.tool, arguments)
+                result = await self.clients[name].call(service.upstream, spec.name, arguments)
                 if (delay := retry_seconds(result)) is not None:
                     pending = cooldown.with_suffix(".tmp")
                     pending.write_text(str(time.time() + delay))
@@ -226,7 +227,7 @@ class HostBroker:
                     blocks.append({"type": "text", "text": json.dumps(result["structuredContent"], ensure_ascii=False)})
                 if not blocks:
                     trail.reason = "empty"
-                    return error("No search result payload")
+                    return error("No result payload")
                 trail.outcome = "ok"
                 trail.result_sha256 = hashlib.sha256(json.dumps(blocks, sort_keys=True).encode()).hexdigest()
                 return {"content": blocks}
@@ -242,7 +243,7 @@ async def serving(profile: Path, confirm: Callable[[str], Awaitable[bool]] | Non
     profile = private_profile(profile)
     registry = json.loads((profile / "registry.json").read_text())
     clients = {k: scys.CodexCredentialProxyClient(Path(v["codex_home"]), profile, v["origin"]) for k, v in registry.items()}
-    broker = HostBroker(profile, clients, policy_for(frozenset(f"{k}.{SERVICES[k].tool}" for k in clients)), confirm,
+    broker = HostBroker(profile, clients, policy_for(frozenset(f"{k}.{t}" for k in clients for t in SERVICES[k].tools)), confirm,
                         grants=grants)
     path = profile / "host.sock"
     with (profile / "lock").open("a") as lock:
@@ -267,21 +268,22 @@ async def serve(profile: Path, *, claude_approvals: bool = False,
             tty = stack.enter_context(open("/dev/tty", "w", encoding="utf-8", opener=open_tty))
             if os.tcgetpgrp(tty.fileno()) != os.getpgrp():
                 raise ValueError("start the approval console in its own foreground terminal")
-            spec = SERVICES["scys"]
-            confirm = functools.partial(confirm_once, tty, f"{spec.title} {spec.tool}")
+            confirm = functools.partial(confirm_once, tty, SERVICES["scys"].title)
         async with serving(profile, confirm, policy_for=policy_for):
             await stopped.wait()
 
 
 def _permission_reply(profile: Path, name: str, tool: object, raw: object) -> dict[str, Any]:
     service = SERVICES[name]
-    decision: dict[str, Any] = {"behavior": "deny", "message": f"{service.title} search was not approved"}
+    decision: dict[str, Any] = {"behavior": "deny", "message": f"{service.title} call was not approved"}
     if tool == "confirm" and isinstance(raw, dict):
         request = cast(dict[str, Any], raw)
-        if request.get("tool_name") == f"mcp__{name_for(profile, name)}__{service.tool}":
+        prefix = f"mcp__{name_for(profile, name)}__"
+        requested = request.get("tool_name")
+        if isinstance(requested, str) and requested.startswith(prefix) and requested[len(prefix):] in service.tools:
             arguments = request.get("input")
             answer = ask(str(profile / "host.sock"), {
-                "grant": read_secret(profile / "grant"), "service": name, "confirm_tool": service.tool,
+                "grant": read_secret(profile / "grant"), "service": name, "confirm_tool": requested[len(prefix):],
                 "operation": "claude-confirm", "arguments": arguments,
             })
             if answer.get("approved") is True:
@@ -292,16 +294,16 @@ def _permission_reply(profile: Path, name: str, tool: object, raw: object) -> di
 def connect(profile: Path, name: str, *, permission_prompt: bool = False) -> None:
     profile = private_profile(profile)
     service = SERVICES[name]
-    definition: dict[str, Any] = {
-        "name": service.tool, "description": service.description,
-        "annotations": {"readOnlyHint": service.read_only}, "inputSchema": service.input_schema,
-    }
+    definitions: list[dict[str, Any]] = [{
+        "name": t.name, **({"title": t.title} if t.title else {}), "description": t.description,
+        "annotations": {"readOnlyHint": t.read_only}, "inputSchema": t.input_schema,
+    } for t in service.tools.values()]
     if permission_prompt:
-        definition = {
-            "name": "confirm", "description": f"Ask the operator about one {service.title} search.",
+        definitions = [{
+            "name": "confirm", "description": f"Ask the operator about one {service.title} call.",
             "inputSchema": {"type": "object", "properties": {"tool_name": {"type": "string"},
                             "input": {"type": "object"}}, "required": ["tool_name", "input"]},
-        }
+        }]
     server_name = name_for(profile, name) + "_approval" if permission_prompt else name
 
     def dispatch(tool: object, arguments: object) -> dict[str, Any]:
@@ -312,4 +314,4 @@ def connect(profile: Path, name: str, *, permission_prompt: bool = False) -> Non
             "tool": tool, "arguments": arguments,
         })
 
-    serve_stdio(server_name, [definition], dispatch)
+    serve_stdio(server_name, definitions, dispatch)

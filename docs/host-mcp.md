@@ -1,8 +1,29 @@
 # 本机 SCYS 只读 MCP 试点
 
-手动运行的 Claude Code、Codex 和 Hibernaut 启动的本地原生 CLI 都可调用 `hb_scys.contentSearch`。传入 `{"keyword":"复盘"}`，返回一条精简搜索结果。试点按本机 OS 用户授权，具备该用户文件访问权限的进程可以使用已登记的 grant。环境中有互不信任的用户时，各自使用独立的 OS 用户和 profile。
+手动运行的 Claude Code、Codex 和 Hibernaut 启动的本地原生 CLI 都可调用 SCYS（生财有术）上游 `scys-mcp` 的全部只读工具，如 `hb_scys.activityManualToc`、`hb_scys.searchTopic`；写工具一律拒绝，清单见[可用工具](#可用工具)。试点按本机 OS 用户授权，具备该用户文件访问权限的进程可以使用已登记的 grant。环境中有互不信任的用户时，各自使用独立的 OS 用户和 profile。
 
 实现位于独立连接器包 `src/connectors/`（[ADR-0002](adr/0002-connector-layer.md)）：通用 `HostBroker`、Unix socket 传输、SCYS 只读适配与确认终端都在那里，只依赖标准库。下文的 `python -m agent_runtime.app.main host-mcp` 是 HB 的薄桥接，命令、`[runtime] host_mcp_profile` 与已登记的入口保持不变；不装 HB 时见[不经 HB 使用](#不经-hb-使用)。
+
+## 可用工具
+
+硬白名单是 `connectors.scys.SERVICE.tools`，客户端的 `tools/list` 只看得到这些工具，broker 也只转发这些。按上游 `scys-mcp` 2026-12-02 的 `tools/list`（96 个工具）分类：
+
+- **放行 75 个只读工具**。分类依据是上游描述：只读取、查询、搜索或列出，没有写库、发布、点赞、收藏、关注、消耗额度等副作用。
+  - 航海：`activityList`、`activitySearch`、`activityManualToc`、`activityManualDetail`、`activityManualSearch`、`activityPilotSearch`、`activity__searchPilotLives`、`activity__getPilotTranscript`、`listMyActivities`、`getMyActivityProgress`、`searchMyActivityOutputs`、`searchVisibleActivitySubmissions`、`pageVisibleActivitySubmissionComments`、`searchVisibleActivityQa`、`pageActivityCourseComments`
+  - 帖子、文档与评论：`contentSearch`、`searchTopic`、`topicDetail`、`pageTopicComment`、`getUserComments`、`listMenu`、`getDocumentDetail`、`getDailyReport`、`searchTrustedContent`、`getTrustedContentSection`、`ai__listAiFeedItems`、`koc__getMaterials`
+  - 深海圈与课程：`listMyDeepseaCommunities`、`searchDeepseaPublicContent`、`getDeepseaContentDetail`、`pageDeepseaContentComments`、`searchDeepseaCourses`、`getDeepseaCourseDetail`、`searchDeepseaCourseChapters`、`getDeepseaCourseChapterContent`、`pageDeepseaCourseComments`
+  - 项目库：`projectLibSearch`、`projectLibDetail`、`searchProjectCases`、`listProjectCaseFilters`、`searchProjectTools`、`getProjectToolDetail`
+  - 用户与本人：`userSearch`、`getProfileInfo`、`getUserRelationList`、`getMyInsight`、`getMyBenefits`、`getMySettings`、`getMyCustomerRecords`、`listMyTopicFootprints`、`listMyHighlights`、`listMyHighlightComments`、`listMyChatGroups`、`getMyChatGroupMessages`、`searchMyChatGroupMessages`
+  - AI 问答记录（只读已有会话）：`qaHistoryList`、`queryAiYiRenChat`、`liuXiaoPaiHistoryList`、`queryLiuXiaoPaiChat`
+  - Navigator、聚会、反馈、SkillHub、TokenRank：`searchNavigatorContent`、`getNavigatorContentDetail`、`searchNavigatorDirectory`、`listNavigatorHackathonWorks`、`searchParties`、`getPartyDetail`、`co-creation__listFeedbacks`、`co-creation__getFeedback`、`skillhubSearch`、`skillhubGetReadme`、`skillhubListComments`、`skillhubListOfficialFeedback`、`skillhubMySkills`、`skillhubCreatorRunReport`、`tokenrank__queryMyTokenrank`、`tokenrank__queryPublicTokenrank`
+- **拒绝 21 个**，理由逐条写在 `connectors.scys.WRITES`：
+  - 写操作：`topicLike`（点赞）、`addFavorite`（收藏）、`addCoinToTopic`（投锚）、`tokenrank__setFollowStatus`（关注）、`updateMySetting`、`co-creation__submitFeedback`、`co-creation__supplementFeedback`、`skillhubCreateComment`、`skillhubManageMySkill`、`skillhubPublish`、`skillhubPublishUploadUrl`、`skillhubReadmeImageUploadUrl`、`skillhubReplyOfficialFeedback`、`skillhubReportInstalled`、`skillhubReportRunEvent`、`skillhubUpdateReadme`
+  - 会新建提问记录、消耗模型额度：`startAiYiRenChat`、`startLiuXiaoPaiChat`、`startShengcaiAiChat`
+  - 拿不准、按写处理：`skillhubCreateGuide`、`skillhubInstallGuide`（发布、安装流程的第一步，后者说明会记录 targets 供审计）
+
+参数校验：`contentSearch` 保持原有窄契约，只收 1 到 256 字的 `keyword`，固定返回一条精简结果。其余工具按 `src/connectors/scys_tools.json` 里钉住的上游 `inputSchema` 校验（`connectors.guard.schema_arguments`）：只收声明过的参数，必填项要有，类型、`enum`、`pattern`（按 JSON Schema 语义，`\d` 只认 ASCII 数字）、`minimum`/`maximum`、长度和 `int32` 范围都要满足；上游没给上限的字符串最长 2000 字、数组最多 50 项。快照里出现校验器不认识的约束时，模块加载即失败，不会静默放过。通过的参数原样转发。
+
+上游增删或改了工具时，先把新的写工具加进 `WRITES`，再在仓库根目录运行 `python scripts/scys_tools_snapshot.py --date <日期>` 重新钉快照（只读元数据，不调用工具），审 diff 后提交。上游列表里任一工具没被分类，或 `WRITES` 里的工具已不在上游，模块加载就会失败。
 
 ## 主机登记
 
@@ -16,7 +37,7 @@ python -m agent_runtime.app.main host-mcp serve "$P"
 
 `register` 新建 0700 目录、服务清单和 0600 本地 grant。已有目录会被保留。默认取登记当时的 `CODEX_HOME`，未设置时取 `~/.codex`。其他已授权的 Codex profile 可显式指定 `--codex-home /absolute/path`。请在可信目录下登记。若客户端已有 `hb_scys`，登记时用 `--name hb_scys_pilot` 选择空闲名称。隔离测试可将预期源指定为 `--origin http://127.0.0.1:PORT`。
 
-`serve` 在前台持有本机 Unix socket。首次获准调用时，它连接该 Codex home 的标准控制 socket，在其 daemon 内创建一个专用、临时、只读的线程。HB 在这个线程上直接调用 MCP。上游请求和 OAuth 刷新都由现有 Codex 执行。服务端对每个请求在 stderr 写一行 `connector-receipt <JSON>` 回执（格式见 `schemas/connectors/v1/receipt.schema.json`），只记服务、工具、参数与返回内容的 SHA-256、结果和拒绝原因，不记搜索词和返回内容。HB 重新核对生效的注册、源站和工具策略，专用线程关闭其他已配置的 MCP 和插件。上游要求确认、拒绝访问或不可达时，本次调用失败。遇到限流，返回并保存上游的 `retryAfterSeconds` 截止时间。连接中断时，HB 放弃该次调用，下次请求重新建立连接。正常退出会取消对专用线程的订阅，重启后建立新线程。
+`serve` 在前台持有本机 Unix socket。首次获准调用时，它连接该 Codex home 的标准控制 socket，在其 daemon 内创建一个专用、临时、只读的线程。HB 在这个线程上直接调用 MCP。上游请求和 OAuth 刷新都由现有 Codex 执行。服务端对每个请求在 stderr 写一行 `connector-receipt <JSON>` 回执（格式见 `schemas/connectors/v1/receipt.schema.json`），只记服务、工具、参数与返回内容的 SHA-256、结果和拒绝原因，不记参数和返回内容。HB 重新核对生效的注册、源站和工具策略，专用线程关闭其他已配置的 MCP 和插件。上游要求确认、拒绝访问或不可达时，本次调用失败。遇到限流，返回并保存上游的 `retryAfterSeconds` 截止时间。连接中断时，HB 放弃该次调用，下次请求重新建立连接。正常退出会取消对专用线程的订阅，重启后建立新线程。
 
 ## 手动客户端
 
@@ -50,18 +71,18 @@ args = ["exec", "{prompt}"]
 
 ## Claude 本人逐次审批
 
-交互式 Claude 在自己的界面显示权限提示。对于手动或 HB 模板启动的 `claude -p`，可以让同一台主机上的使用者在专用终端逐次决定 SCYS 搜索。先在该客户端项目目录、同一隔离 `CLAUDE_CONFIG_DIR` 下登记独立的原生审批工具；若已有审批处理器，继续使用原处理器。
+交互式 Claude 在自己的界面显示权限提示。对于手动或 HB 模板启动的 `claude -p`，可以让同一台主机上的使用者在专用终端逐次决定 SCYS 调用。先在该客户端项目目录、同一隔离 `CLAUDE_CONFIG_DIR` 下登记独立的原生审批工具；若已有审批处理器，继续使用原处理器。
 
 ```sh
 python -m agent_runtime.app.main host-mcp install "$P" claude --approval-prompt
 python -m agent_runtime.app.main host-mcp serve "$P" --claude-approvals
 ```
 
-Claude 每个打印模式进程只使用一个审批处理器。请将这个处理器限定在试点专用会话或执行器模板；它拒绝其他工具的询问。先在该隔离项目核对搜索入口指向本次 HB profile。
+Claude 每个打印模式进程只使用一个审批处理器。请将这个处理器限定在试点专用会话或执行器模板；它拒绝其他工具的询问。先在该隔离项目核对工具入口指向本次 HB profile。
 
 在另一终端的 Claude 命令，或该项目 HB 的 `[executors.claude].args` 中显式添加 `--permission-prompt-tool mcp__hb_scys_approval__confirm`。自定义登记名时把 `hb_scys` 换成实际名称。审批工具必须登记在 Claude 启动时的项目目录和 profile。同名登记会报错。普通 `serve` 和其他执行器继续沿用自己的审批设置。
 
-Claude 只有在原生策略要求询问时才调用处理器。审批终端显示搜索词和本次确认码。输入确认码并回车仅批准这一次，直接回车拒绝；40 秒未答、关闭终端、撤权或其他工具的请求均拒绝。收到明确拒绝后结束该次请求。实际搜索仍须通过 HB 授权和 Codex 原生授权。关于原生交互见 [Claude 审批文档](https://code.claude.com/docs/en/agent-sdk/user-input)。
+Claude 只有在原生策略要求询问时才调用处理器。审批终端显示工具名、参数和本次确认码。输入确认码并回车仅批准这一次，直接回车拒绝；40 秒未答、关闭终端、撤权或其他工具的请求均拒绝。收到明确拒绝后结束该次请求。实际调用仍须通过 HB 授权和 Codex 原生授权。关于原生交互见 [Claude 审批文档](https://code.claude.com/docs/en/agent-sdk/user-input)。
 
 ## 不经 HB 使用
 
@@ -75,6 +96,8 @@ python -m connectors entry "$P"            # 打印 stdio 入口 JSON
 claude mcp add-json --scope local host_scys "$(python -m connectors entry "$P")"
 python -m connectors revoke "$P"
 ```
+
+要让本机所有项目都能用，把 `--scope local` 换成 `--scope user`。长期使用时把 `serve` 交给 launchd 这类守护进程常驻（崩溃后拉起），`-I` 入口要求解释器的 site-packages 里装有本仓库（如仓库的 `.venv`）；解释器需 Python 3.10 以上。
 
 独立运行时连接器的策略只有代码里的硬白名单（`connectors.guard.Allowlist`）。嵌入方可给 `HostBroker` 传入 `grants=GrantVerifier(key)`，此后每次调用须带控制面签发的短时 Grant（`call_grant`，绑定服务、工具与参数哈希，默认 60 秒，同一 Grant 只能用一次）。
 
