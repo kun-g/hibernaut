@@ -294,7 +294,7 @@ class RunnerRouter:
             owner_scope=req.owner_scope,
             work_key=req.work_key,
         )
-        if bound is not None:
+        if bound is not None and not (req.autonomous and req.readonly and req.remote_readonly_ok):
             rec = self._registry.get(bound)
             if rec is not None and rec.online and bound not in excluded and self._matches(rec, req):
                 if rec.effective_available > 0:

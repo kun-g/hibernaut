@@ -41,6 +41,8 @@ class AutonomousCheckpoint:
     pending_request_id: str | None = None
     uncertain_run_id: str | None = None
     notice_route: dict[str, str] | None = None
+    deferred_key: str | None = None
+    deferred_id: str | None = None
     waiting_node: bool = False
     pending_events: tuple[Event, ...] = ()
 
@@ -55,6 +57,8 @@ class AutonomousCheckpoint:
                 "pending_request_id": self.pending_request_id,
                 "uncertain_run_id": self.uncertain_run_id,
                 "notice_route": self.notice_route,
+                "deferred_key": self.deferred_key,
+                "deferred_id": self.deferred_id,
                 "waiting_node": self.waiting_node,
                 "pending_events": [serialize_event(e) for e in self.pending_events],
             },
@@ -90,6 +94,8 @@ class AutonomousCheckpoint:
             pending_request_id=req_id if isinstance(req_id, str) and req_id else None,
             uncertain_run_id=data.get("uncertain_run_id"),
             notice_route=data.get("notice_route"),
+            deferred_key=data.get("deferred_key"),
+            deferred_id=data.get("deferred_id"),
             waiting_node=bool(data.get("waiting_node", False)),
             pending_events=tuple(deserialize_event(e) for e in pending),
         )

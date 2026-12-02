@@ -101,3 +101,20 @@ def join_text(events: Sequence[Event], keys: Sequence[str]) -> str:
                 parts.append(val.strip())
                 break
     return "\n\n".join(parts)
+
+
+def task_work_key(events: Sequence[Event], session: SessionRef | None) -> str:
+    first = events[0]
+    return (relayed_work_key(target_events(events), session) or (session.work_key if session else None)
+            or first.correlation_key or (session.correlation_key if session else None)
+            or f"task:{first.inbox_id}:{first.event_id}")
+
+
+def task_reply_route(events: Sequence[Event], session: SessionRef | None) -> dict[str, str]:
+    # The route the worker gives the task's results.
+    spec = session.forward if session is not None else None
+    key = (spec.origin_key if spec is not None else None) or (session.correlation_key if session is not None else None)
+    found = {"correlation_key": key or events[0].correlation_key}
+    for name in ("reply_channel", "reply_target"):
+        found[name] = last_text(events, name) or (getattr(spec, name) if spec is not None else None)
+    return {k: v for k, v in found.items() if v}

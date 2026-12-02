@@ -384,6 +384,8 @@ class OutboxMessage:
 class PermissionDecision:
     action: PermissionAction
     reason: str = ""
+    # An authorizer can bind a deferred tool call to a Suspend carrying this request ID.
+    request_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

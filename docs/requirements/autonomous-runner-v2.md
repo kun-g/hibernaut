@@ -1,46 +1,78 @@
-# Runner v2.0：总控台 × 自治执行节点（N0 + N1–N3）
+# Runner 自治执行节点
 
-这份文档定义了 Hibernaut v2.0「总控台 × 自治执行节点」的职责边界与配置方式，作为 `#217`（`[runner.sde]` 瘦开发节点）的演进形态。默认关闭，不配置 `[runner.autonomous]` 时不改变现有行为。
+每台机器启动一个节点进程。节点注册项目、执行器 ID、终端能力和槽位数，主控按声明派发。主控本机启用 `include_host_node = true` 后注册到同一个 Relay，与 Mac Mini、MBP 共用调度、权限和回执机制。省略 `[runner.autonomous]` 即关闭自治派发。
 
-## 架构边界（N0–N3）
+## 两端最小配置
 
-- **N0 · 执行归属**：完整 Agent（`SDEExecutor` + `Reviewer` + `PRDelivery` + `Orca` 终端或 headless CLI）直接在执行节点本地运行；总控台只负责外部接入、按 `work_key` 硬亲和派发、权限审批转发（`PermissionPort`）、挂起检查点存盘与统一账本（`RunLedger` / `Outbox`）。不再需要在总控建镜像 worktree 或经 `origin` 来回同步 `hb/*`。
-- **N1-A · 挂起审批检查点**：节点返回 `Suspend` 时立即释放本地并发槽位，并把 `session_checkpoint` JSON 回传总控存盘（封装在 `AutonomousCheckpoint` 中，绑定原 `runner_id`）；人工批准后，总控把批准事件与原 `inner_checkpoint` 带回原节点续跑。
-- **N2-A · PRDelivery 归属**：节点负责推分支、开 PR、检查 CI 和合并。启动开发（`sde.launch`）、开 PR（`delivery.open_pr`）和合并（`delivery.merge`）按主控权限策略处理，远端节点通过 Relay 请求授权。节点上的开发 CLI 沿用本机 SDE 的 Bash 权限，CLI 内的 Bash 命令不会逐条向主控申请批准。
-- **N3-A · 三机平权**：配置 `include_host_node = true` 时，主控本机以 `AutonomousNodeDaemon` 身份注册进同一个 `RunnerRelayHub`（共享 `NodeRegistry`、`WorkspaceAffinityStore` 与 `RunnerRouter`），与 Mac Mini、MBP 三机平权调度。
+下例在同一临时目录启动主控和节点，`./repo` 是已有的 Git 仓库，`./relay.token` 是两端共享的 0600 文件。示例查询输出已提交代码里的函数定义和行号。开发和评审使用节点配置的 Claude Code 启动器。远端机器需提供自己的项目检出，跨机连接可用 SSH 隧道，或使用部署示例中的 TLS 和单节点令牌。
 
-## 总控台配置（`hibernaut.toml`）
+### hibernaut.toml
 
 ```toml
+[runtime]
+default_executor = "query"
+
+[projects.demo]
+repo = "local/demo"
+checkout = "./repo"
+inbox_id = ["demo:main", "demo:task-[0-9]+"]
+worktree_backend = "git"
+
+[executors.query]
+command = "git"
+args = ["grep", "-n", "-e", "^def ", "--", "*.py"]
+workspace = "snapshot"
+
+[executors.review]
+role = "code-reviewer"
+interactive = false
+
+[executors.dev]
+role = "sde"
+interactive = false
+review = false
+
 [runner]
 enabled = true
 mode = "relay"
-listen_host = "100.64.0.10"
-listen_port = 8780
-runner_id = "host"
-tls_cert_file = "./secrets/relay-cert.pem"
-tls_key_file = "./secrets/relay-key.pem"
-
-[runner.nodes.mm5-auto]
-address = "100.64.0.11"
-token_file = "./secrets/mm5-auto.token"
+executors = []
+token_file = "./relay.token"
+listen_port = 18780
+allow_tools = ["cli.launch"]
 
 [runner.autonomous]
-roles = ["sde"]
-timeout_seconds = 3600
-node_wait_retry_seconds = 300
-include_host_node = true   # N3-A: 本机与远端节点三机平权
+executors = ["query", "review", "dev"]
 ```
 
-- 自治角色须为 SDE。评审由 SDE 在节点内调用。切换时，已经挂起的主控会话继续使用主控工作区，有旧开发节点归属的会话继续使用该节点。
-- 同一个 role 不能同时出现在 `[runner.sde].roles` 与 `[runner.autonomous].roles`。
-- 与 `[runner.sde]` 不同，`[runner.autonomous].roles` 允许 `interactive = true`（节点原生运行 Orca 可见终端）。
+### autonomous-node.toml
 
-## 节点端启动（Mac Mini / MBP）
+```toml
+[runner]
+runner_id = "local-node"
+state_dir = "./node-state"
+max_concurrent = 2
 
-参考 `deploy/runner/autonomous-node.example.toml`：
+[relay]
+url = "ws://127.0.0.1:18780/ws/runner"
+token_file = "./relay.token"
 
-```bash
+[hibernaut]
+config_path = "./hibernaut.toml"
+```
+
+```sh
+python -m agent_runtime.app.main --config hibernaut.toml --check
 python -m agent_runtime.app.autonomous_node --config autonomous-node.toml --check
+python -m agent_runtime.app.main --config hibernaut.toml
+# 另一终端，同一目录
 python -m agent_runtime.app.autonomous_node --config autonomous-node.toml
 ```
+
+## 执行归属与续跑
+
+- **N0** 主控处理接入、Inbox、审批、断点和账本。节点按项目查找请求指定的 ExecutorPort。独立评审用 `review_of` 指向同一 Inbox 的开发工作区，也可显式指定节点上的项目目录。
+- **N1-A** 节点返回 Suspend 后立即释放槽位。主控把原节点 ID、原生会话、工具调用和内部断点存入会话。匹配的批准只放行同参数调用一次，拒绝、参数变化和策略封禁照常生效。回执丢失后主控按原 Run ID 查询原节点；关闭和迟到回执由同一事务裁决。
+- **N2-A** 写任务按 namespace、项目、Inbox、work_key 持有独占工作区租约。CLI 的 `workspace` 默认为 `managed`；`snapshot` 在独立临时目录克隆当前已提交代码，`none` 使用独立空目录。后两种均无需 PR delivery，运行和回收都不占写工作区。部署者选择可信命令及其工具权限；副本隔离工作文件，进程仍以节点用户身份运行。CLI 入口向主控请求 `cli.launch`。命令内部的工具限制由所部署的 CLI 实施。SDE 保留本机 Bash 权限，开发、独立评审、开 PR 和合并分别检查各自的启动或交付权限。
+- **N3-A** 未挂起的便携任务可使用任一合格节点。依赖已有工作区的评审遵从开发任务的亲和记录。原生会话、未确认的回执和批准后的恢复都保留原节点归属。
+- 旧的 `[runner.autonomous].roles` 和节点端 `[hibernaut].roles` 继续接受 SDE。新配置用 `executors`。节点端可用 `[hibernaut].executors` 选择部署子集；省略时采用主控配置中的自治名单。使用独立节点配置且未列名单时，公开其中声明的可在节点运行的执行器。Steward 依赖主控状态，显式选择会报错。自治名单与旧 `runner.executors` 或 `runner.sde.roles` 重叠时启动失败。
+- 自定义执行器可在受信部署配置的 `[executors.<id>]` 中声明 `factory = "package.module:build"`。工厂接收执行器 ID 和 ProjectConfig，返回具有相同 ID 的 ExecutorPort，工具通过 `caps.permissions.check` 申请。需要批准时以返回的 `decision.request_id` 挂起，恢复后用原参数再检查一次。工厂代码需安装在执行它的节点上。默认占写租约；独立于工作区的实现可声明 `workspace_lease = false`。将 ID 加入自治名单即可。

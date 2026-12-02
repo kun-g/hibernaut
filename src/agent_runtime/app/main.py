@@ -58,6 +58,7 @@ from agent_runtime.adapters.executor_cli import (
     SDEExecutor,
     StewardExecutor,
 )
+from agent_runtime.adapters.executor_cli.process import task_work_key
 from agent_runtime.adapters.executor_cli.memory_access import MemoryAccess, channel_path
 from agent_runtime.adapters.executor_cli.orca import (
     OrcaCommandTerminal,
@@ -86,7 +87,7 @@ from agent_runtime.adapters.executor_whitebox import (
     RuleBasedDemoLLM,
     WhiteboxExecutor,
 )
-from agent_runtime.adapters.autonomous_bridge import receipt_hold
+from agent_runtime.adapters.autonomous_bridge import PreviousOwner, WorkspaceRoute, receipt_hold
 from agent_runtime.adapters.autonomous_node import AutonomousNodeDaemon
 from agent_runtime.adapters.memory_bridge import (
     DEFAULT_GC_INTERVAL_SECONDS,
@@ -115,6 +116,7 @@ from agent_runtime.adapters.storage_sqlite import (
     SQLiteTaskMetadataStore,
     SQLiteWorkspaceStore,
 )
+from agent_runtime.app.node_executors import node_project_executors
 from agent_runtime.app.bootstrap import (
     RunnerHandle,
     open_collaboration,
@@ -788,7 +790,7 @@ def concurrency_limits(config: HibernautConfig) -> ConcurrencyLimits:
         projects={n: p.max_concurrency for n, p in config.projects.items() if p.max_concurrency is not None},
         executors=executors,
         agents={n: a.max_concurrency for n, a in config.agents.items() if a.max_concurrency is not None},
-        remote_executors=frozenset(remote_executors(config.runner)),
+        remote_executors=frozenset((*remote_executors(config.runner), *config.runner.autonomous.selected)),
     )
 
 
@@ -1203,6 +1205,7 @@ def build_daemon_from_config(
     has_configured_executor = (
         config.runtime.default_executor in config.executors
         or config.runtime.default_executor in config.roles
+        or config.runtime.default_executor in config.runner.autonomous.selected
     )
     ingest_only = (not demo) and (not has_configured_executor)
     if ingest_only:
@@ -1612,27 +1615,30 @@ def build_daemon_from_config(
                 proj,
             )
             executors_by_project[proj.name].update(role_execs)
-            if daemon.runner is not None and config.runner.autonomous.roles:
-                local_auto: dict[str, ExecutorPort] = {}
-                for role_name in config.runner.autonomous.roles:
-                    role_exec = role_execs.get(role_name)
-                    if isinstance(role_exec, SDEExecutor):
-                        local_auto[role_name] = role_exec
-                        role_cfg = config.roles.get(role_name)
-                        bridge = daemon.runner.autonomous_bridge(
-                            role_name,
-                            proj,
-                            legacy=role_exec,
-                            interactive=bool(role_cfg.interactive) if role_cfg is not None else False,
-                        )
-                        if bridge is not None:
-                            executors_by_project[proj.name][role_name] = bridge
-                if local_auto:
-                    host_autonomous_executors[proj.name] = local_auto
+            selected = config.runner.autonomous.selected
+            if daemon.runner is not None and selected:
+                if config.runner.autonomous.include_host_node:
+                    host_autonomous_executors[proj.name] = node_project_executors(
+                        config, proj, selected, roles=role_execs, worktrees=wt_mgr, visible=terminal_runner,
+                    )
+                for name in selected:
+                    local = executors_by_project[proj.name].get(name)
+                    role = config.roles.get(name)
+                    template = config.executors.get(name)
+                    bridge = daemon.runner.autonomous_bridge(
+                        name, proj, local=local, legacy=local if isinstance(local, PreviousOwner) else None,
+                        interactive=role.interactive if role else bool(template and template.orca_agent
+                                                                       and proj.worktree_backend == "orca"),
+                        readonly=name in config.workspace_free,
+                        portable=name in config.workspace_free and not isinstance(local, WorkspaceRoute),
+                        work_key_for=local.work_key_for if isinstance(local, WorkspaceRoute) else task_work_key,
+                    )
+                    if bridge is not None:
+                        executors_by_project[proj.name][name] = bridge
 
         if (
             daemon.runner is not None
-            and config.runner.autonomous.roles
+            and config.runner.autonomous.selected
             and config.runner.autonomous.include_host_node
             and host_autonomous_executors
         ):
@@ -1645,7 +1651,7 @@ def build_daemon_from_config(
                     AutonomousNodeDaemon(
                         runner_id=host_runner_id,
                         max_concurrent=config.runner.max_concurrent or config.runtime.max_concurrency,
-                        executors_by_project=host_autonomous_executors,
+                        executors_by_project=host_autonomous_executors, workspace_free=config.workspace_free,
                         worktree_backend=config.runner.worktree_backend,
                         interactive_surface=host_surface,
                         state_dir=(Path(config.runner.state_dir) if config.runner.state_dir else None),
@@ -1775,7 +1781,7 @@ def build_daemon_from_config(
             # Only project registries bridge the [runner] executors, so only there do they run on relay nodes.
             return LimitRoute(project=project.name, default_executor=project.default_agent,
                               binding=project.route(inbox_id).binding, remote=limits.remote_executors,
-                              hold=_receipt_hold if config.runner.autonomous.roles else None)
+                              hold=_receipt_hold if config.runner.autonomous.selected else None)
 
         origin = event_origin_for(entrances)
         limit_keys = LimitKeyResolver(

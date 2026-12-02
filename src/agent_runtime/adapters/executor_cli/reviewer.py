@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import json
 import os
@@ -22,6 +23,7 @@ from agent_runtime.adapters.executor_cli.claude_code import (
 )
 from agent_runtime.adapters.executor_cli.orca import OrcaVisibleRunner, TerminalUnavailable, terminal_title
 from agent_runtime.adapters.executor_cli.peer import PEER_TOOLS, DeveloperPeerResolver, PeerLookup
+from agent_runtime.adapters.executor_cli.process import task_work_key
 from agent_runtime.adapters.executor_cli.process import join_text, last_text, relayed_work_key, target_events
 from agent_runtime.adapters.executor_cli.quota import quota_hit
 from agent_runtime.adapters.executor_cli.review_scope import BASES, INTRODUCED, UNFIXED, ReviewScope
@@ -247,7 +249,18 @@ def _bare_key(_inbox_id: str, work_key: str) -> str:
     return work_key
 
 
+def review_work_key(events: Sequence[Event], session: SessionRef | None) -> str:
+    return last_text(target_events(events), "review_of") or task_work_key(events, session)
+
+
 class CoderReviewerExecutor:
+    work_key_for = staticmethod(review_work_key)
+
+    def for_node(self, checkout: Path, primary_inbox: str) -> CoderReviewerExecutor:
+        reviewer = copy.copy(self)
+        reviewer._node_project = (checkout.resolve(), primary_inbox)
+        return reviewer
+
     def __init__(
         self,
         *,
@@ -262,6 +275,7 @@ class CoderReviewerExecutor:
         self._profile = profile
         self._workspaces = workspaces
         self._tasks = tasks
+        self._node_project: tuple[Path, str] | None = None
         # (inbox_id, work_key) -> workspaces/task_metadata key; a project serving several inboxes keys them per inbox.
         self._workspace_key = workspace_key or _bare_key
         self._interrupt_poll_interval = interrupt_poll_interval
@@ -301,7 +315,7 @@ class CoderReviewerExecutor:
                 return self._emit(session_id, decision.reason, status="refused")
             if decision.action == "defer":
                 return Suspend(
-                    request_id=new_id("req"),
+                    request_id=decision.request_id or new_id("req"),
                     prompt=decision.reason,
                     session_checkpoint="{}",
                     session_id=session_id,
@@ -434,6 +448,14 @@ class CoderReviewerExecutor:
                     f"no ready workspace for '{work_key}'; pass 'explicit_workdir' or 'review_of' "
                     "with the developer's correlation_key"
                 )
+        if self._node_project is not None:
+            checkout, primary = self._node_project
+            record = self._workspaces.get(key) if key else None
+            inbox = target[0].inbox_id
+            own = (record is not None and record.status == "ready" and record.inbox_id == inbox
+                   and Path(record.repo_checkout).resolve() == checkout and str(workdir.resolve()) == record.workdir)
+            if not own and not (inbox == primary and workdir.resolve() == checkout):
+                raise ReviewAborted(f"{workdir} is outside this inbox's project workspace")
         if not workdir.is_dir():
             raise ReviewAborted(f"workdir {workdir} does not exist")
         review_of = last_text(target, "review_of") or ""
