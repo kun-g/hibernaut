@@ -491,9 +491,9 @@ class RunnerSDEConfig:
     # The executor as the nodes declare it ([executors.<id>] in worker-runner.toml).
     executor: str = "sde"
     timeout_seconds: float = 3600.0
-    # "defer": every Bash call of a node CLI asks a person, whatever the policy says, until the node's isolation is
-    # in place; "policy": the PermissionPort decides as for any other tool.
-    bash: RemoteBash = "defer"
+    # "policy": the PermissionPort decides, as for a CLI on this host; "defer": every Bash call a policy would allow
+    # asks a person instead.
+    bash: RemoteBash = "policy"
 
 
 @dataclass(frozen=True, slots=True)

@@ -36,6 +36,7 @@ from runner.transport.ws_protocol import (
     CLOSE_AUTH_FAILED,
     CLOSE_NORMAL,
     CLOSE_SUPERSEDED,
+    MAX_NODE_MESSAGE_BYTES,
     WSConnectionClosed,
     WSProtocolError,
     recv_json,
@@ -539,7 +540,8 @@ class RunnerRelayHub:
             )
 
             while True:
-                frame = await recv_json(reader, writer, expect_masked=True, send_masked=False)
+                frame = await recv_json(reader, writer, expect_masked=True, send_masked=False,
+                                        max_bytes=MAX_NODE_MESSAGE_BYTES)
                 if frame.get("conn_epoch") != epoch:
                     continue
                 self._dispatch_inbound(runner_id, epoch, frame)

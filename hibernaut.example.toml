@@ -516,8 +516,9 @@ gh_command = "gh"
 #                                        # 只派 SDE、不派 CLI agent 时写 executors = []
 # executor = "sde"                       # 节点 worker-runner.toml 里 [executors.<id>] 的名字
 # timeout_seconds = 3600                 # 一个开发轮的硬上限
-# bash = "defer"                         # defer：节点上每次 Bash 都问人（专用账号、只能推 hb/* 的凭据、ruleset 就位前）
-#                                        # policy：Bash 与其他工具一样按权限策略判定
+# bash = "policy"                        # 缺省 policy：Bash 与本机 SDE 一样按权限策略判定
+#                                        # defer：策略放行的 Bash 也问人
+# 节点不持有 GitHub 凭据：提交以 git bundle 经 Relay 交回，本机取回后由本机推 hb/*。
 # 节点不在线或没有空槽时任务等节点（每 5 分钟重试，不算失败、不发卡）。需求见 docs/requirements/writable-sde.md，
 # 部署、验证与回退见 deploy/runner/WRITABLE.md。
 

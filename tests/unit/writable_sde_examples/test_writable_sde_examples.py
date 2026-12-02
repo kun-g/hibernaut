@@ -33,7 +33,7 @@ def test_node_and_host_examples_agree(tmp_path: Path) -> None:
     raw = raw_config(tmp_path, relay(executors=[], nodes=nodes, sde=host["sde"]))
     raw["executors"]["sde"] = {"role": "sde", "review": False, "interactive": False}
     config = parse_config(raw)
-    assert config.runner.sde.bash == "defer"
+    assert config.runner.sde.bash == "policy"
     assert [n.runner_id for n in config.runner.nodes] == [node.runner.runner_id]
     assert config.runner.sde.executor in node.drivers
 

@@ -791,9 +791,9 @@ class WorktreeManager:
 
 
 def sync_task_branch(workdir: Path, branch: str, *, remote: str = "origin") -> str | None:
-    # Before a Run that pushes its branch: take in what reached the remote branch since this node last pushed (the
-    # control plane's delivery merges the base and sets the version there). Only a fast-forward; anything else is
-    # reported, never forced. Returns why the worktree cannot continue, or None.
+    # Before a Run that returns a bundle: take in what the control plane pushed to the task branch since (the node's
+    # earlier commits, the delivery's base merge and version). Only a fast-forward; anything else is reported, never
+    # forced. Returns why the worktree cannot continue, or None.
     listed = _run_cmd(["git", "ls-remote", "--heads", remote, f"refs/heads/{branch}"], cwd=workdir)
     if listed.returncode != 0:
         return f"cannot read {remote}/{branch}: {(listed.stderr or listed.stdout).strip()[:300]}"
@@ -820,19 +820,13 @@ def _is_ancestor(workdir: Path, ancestor: str, descendant: str) -> bool:
     return _run_cmd(["git", "merge-base", "--is-ancestor", ancestor, descendant], cwd=workdir).returncode == 0
 
 
-def push_task_branch(
-    workdir: Path,
-    branch: str,
-    *,
-    remote: str = "origin",
-    allowed_prefix: str = "hb/",
-) -> CommandOutput:
-    """Push a committed task branch under allowed_prefix without force. Never pushes main/master."""
-    clean_branch = branch.strip()
-    if not clean_branch or clean_branch in ("main", "master") or not clean_branch.startswith(allowed_prefix):
-        raise WorkspaceIsolationError(
-            f"refusing to push branch {clean_branch!r}: must start with {allowed_prefix!r} and never main/master"
-        )
-    if _git_is_dirty(workdir):
-        raise WorkspaceIsolationError("refusing to push branch with uncommitted changes in worktree")
-    return _run_cmd(["git", "push", remote, f"HEAD:refs/heads/{clean_branch}"], cwd=workdir)
+def bundle_task_commits(workdir: Path, dest: Path, *, remote: str = "origin") -> bool:
+    # The Run's commits that no branch of the remote holds, as a git bundle at dest for the control plane, which
+    # pushes them itself: the node holds no push credential. False when there is nothing new to send.
+    made = _run_cmd(["git", "bundle", "create", "--quiet", str(dest), "HEAD", "--not", f"--remotes={remote}"],
+                    cwd=workdir)
+    if made.returncode == 0:
+        return True
+    if "empty bundle" in (made.stderr or made.stdout):
+        return False
+    raise RuntimeError(f"git bundle failed: {(made.stderr or made.stdout).strip()[:300]}")

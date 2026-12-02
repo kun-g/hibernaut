@@ -21,7 +21,7 @@ def _with_sde(tmp_path: Path, runner: dict[str, Any] | None, *, interactive: boo
 
 def test_off_by_default() -> None:
     assert parse_config({}).runner.sde == RunnerSDEConfig()
-    assert RunnerSDEConfig() == RunnerSDEConfig(roles=(), executor="sde", timeout_seconds=3600.0, bash="defer")
+    assert RunnerSDEConfig() == RunnerSDEConfig(roles=(), executor="sde", timeout_seconds=3600.0, bash="policy")
 
 
 def test_listed_roles_develop_on_nodes_and_others_here(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

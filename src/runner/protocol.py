@@ -10,6 +10,9 @@ from collections.abc import Awaitable, Callable, Mapping
 
 SCHEMA_VERSION: Final = "runner.v1"
 MAX_STDOUT_EXCERPT_BYTES: Final = 262_144
+# A writable Run's commits come back inside its result (base64): with the rest of the result this stays under the
+# hub's frame limit for node messages (transport.ws_protocol.MAX_NODE_MESSAGE_BYTES).
+MAX_BUNDLE_BYTES: Final = 24 * 1024 * 1024
 # Sent beside the excerpt; both have to fit the relay's 1 MiB message.
 MAX_FINAL_TEXT_CHARS: Final = 65_536
 
@@ -374,6 +377,8 @@ class RunResult:
     structured_output: dict[str, Any] | None = None
     log_ref: LogRef | None = None
     worktree_ref: WorktreeRef | None = None
+    # Base64 git bundle of the Run's new commits, for a request with metadata.return_bundle.
+    bundle: str | None = None
     schema_version: str = SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -402,6 +407,7 @@ class RunResult:
             "structured_output": self.structured_output,
             "log_ref": self.log_ref.to_dict() if self.log_ref else None,
             "worktree_ref": self.worktree_ref.to_dict() if self.worktree_ref else None,
+            "bundle": self.bundle,
             "started_at": self.started_at,
             "ended_at": self.ended_at,
             "duration_ms": self.duration_ms,
@@ -429,6 +435,7 @@ class RunResult:
             structured_output=dict(cast(Mapping[str, Any], so_raw)) if isinstance(so_raw, Mapping) else None,
             log_ref=LogRef.from_dict(cast(Mapping[str, Any], log_raw)) if isinstance(log_raw, Mapping) else None,
             worktree_ref=WorktreeRef.from_dict(cast(Mapping[str, Any], wt_raw)) if isinstance(wt_raw, Mapping) else None,
+            bundle=_opt_str(raw, "bundle"),
             started_at=_req_str(raw, "started_at"),
             ended_at=_req_str(raw, "ended_at"),
             duration_ms=_req_int(raw, "duration_ms", minimum=0),

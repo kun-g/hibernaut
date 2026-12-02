@@ -16,6 +16,8 @@ from tests.support.sde_on_node import (
     answer,
     caps,
     git,
+    host_log,
+    host_workdir,
     task,
     temp_root,
     timer_wake,
@@ -23,10 +25,6 @@ from tests.support.sde_on_node import (
 )
 
 FIXED = "def divide(a, b):\n    if b == 0:\n        raise ValueError('b')\n    return a / b\n"
-
-
-def _workdir(outcome: Emit) -> Path:
-    return Path(outcome.messages[0].split("Workdir: ", 1)[1].splitlines()[0])
 
 
 def test_a_turn_that_committed_part_and_left_changes_is_sent_back_to_commit() -> None:
@@ -47,9 +45,8 @@ def test_a_turn_that_committed_part_and_left_changes_is_sent_back_to_commit() ->
                 assert "[sde] delivered" in done.messages[0]
                 starts = [c for c in world.node_calls() if c["kind"] == "start"]
                 assert "uncommitted changes in the worktree on runner" in starts[1]["prompt"]
-                assert git(world.origin, "log", "--format=%s", "-2", "hb/issue-7").splitlines() == [
-                    "notes", "reject zero"]
-                assert (_workdir(done) / "notes.md").read_text() == "zero\n"
+                assert host_log(done, 2) == ["notes", "reject zero"]
+                assert (host_workdir(done) / "notes.md").read_text() == "zero\n"
             finally:
                 await world.close()
 
@@ -82,7 +79,7 @@ def test_an_approval_given_while_the_node_is_away_is_used_when_it_is_back() -> N
                 # The approved Bash ran without a second card.
                 assert isinstance(done, Emit), done
                 assert "[sde] delivered" in done.messages[0]
-                assert git(world.origin, "log", "--format=%s", "-1", "hb/issue-7") == "reject zero"
+                assert host_log(done, 1) == ["reject zero"]
             finally:
                 await world.close()
 
@@ -103,7 +100,7 @@ def test_commits_made_on_this_host_reach_the_node_before_its_next_turn() -> None
                 sde = world.sde(world.remote())
                 first = await sde.execute([task()], None, caps(AllowExcept()))
                 assert isinstance(first, Emit), first
-                workdir = _workdir(first)
+                workdir = host_workdir(first)
                 # A delivery step that committed here and stopped before pushing (its checks failed).
                 (workdir / "VERSION").write_text("1.1.0\n")
                 git(workdir, "add", "-A")
@@ -114,9 +111,10 @@ def test_commits_made_on_this_host_reach_the_node_before_its_next_turn() -> None
                                      executor_session_id=first.executor_session_id)
                 second = await sde.execute([task("fix the check")], session, caps(AllowExcept()))
                 assert isinstance(second, Emit), second
-                assert git(world.origin, "log", "--format=%s", "-3", "hb/issue-7").splitlines() == [
-                    "notes", "Set version 1.1.0", "reject zero"]
-                assert git(workdir, "rev-parse", "HEAD") == git(world.origin, "rev-parse", "hb/issue-7")
+                # This host pushed its commit before the turn; the node built on it and sent the result back.
+                assert git(world.origin, "log", "--format=%s", "-2", "hb/issue-7").splitlines() == [
+                    "Set version 1.1.0", "reject zero"]
+                assert host_log(second, 3) == ["notes", "Set version 1.1.0", "reject zero"]
             finally:
                 await world.close()
 
