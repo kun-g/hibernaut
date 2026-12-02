@@ -22,6 +22,10 @@ _GITHUB_ISSUE_RE = re.compile(r"^github:[^#]+#(\d+)$")
 _ISSUE_RE = re.compile(r"^issue:(\d+)$")
 _PR_RE = re.compile(r"^(?:github-pr:[^#]+#|pr:)(\d+)$")
 _NAMING_LOCK = threading.Lock()
+# git reads and rewrites a checkout's .git/worktrees without a lock of its own: `worktree list` during another inbox's
+# `worktree add` fails on the half-made entry ("failed to read .../commondir"). Registry commands of a checkout run alone.
+_REGISTRY_LOCKS: dict[str, threading.Lock] = {}
+_REGISTRY_LOCKS_GUARD = threading.Lock()
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +65,14 @@ def _default_runner(cmd: Sequence[str], cwd: Path | None) -> CommandResult:
         check=False,
     )
     return CommandResult(returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+
+
+def _registry_command(runner: CommandRunner, cmd: Sequence[str], primary: Path) -> CommandResult:
+    key = os.path.realpath(primary)
+    with _REGISTRY_LOCKS_GUARD:
+        lock = _REGISTRY_LOCKS.setdefault(key, threading.Lock())
+    with lock:
+        return runner(cmd, primary)
 
 
 def _present(path: Path) -> bool:
@@ -113,7 +125,7 @@ def task_worktree_refusal(
     primary = Path(os.path.realpath(record.repo_checkout))
     if path == primary or primary in path.parents or not path.name.startswith("hb-") or not record.branch.startswith("hb/"):
         return f"{path} is not a managed hb-* worktree of {primary} (branch {record.branch!r})"
-    listed = (runner or _default_runner)(["git", "worktree", "list", "--porcelain", "-z"], primary)
+    listed = _registry_command(runner or _default_runner, ["git", "worktree", "list", "--porcelain", "-z"], primary)
     if listed.returncode != 0:
         return f"cannot list the worktrees of {primary}: {listed.stderr.strip()}"
     for entry in listed.stdout.split("\0\0"):
@@ -374,9 +386,10 @@ class OrcaWorktreeManager:
         try:
             if self._backend == "orca":
                 rm_cmd = ["orca", "worktree", "rm", "--worktree", f"path:{workdir}"]
-                rm_res = self._runner([*rm_cmd, "--delete-branch"] if merged_head else rm_cmd, primary)
+                rm_res = _registry_command(self._runner, [*rm_cmd, "--delete-branch"] if merged_head else rm_cmd,
+                                           primary)
             else:
-                rm_res = self._runner(["git", "worktree", "remove", str(workdir)], primary)
+                rm_res = _registry_command(self._runner, ["git", "worktree", "remove", str(workdir)], primary)
         except BaseException:
             self._store.release_reclaim(key, claim=heartbeat.stop(), status=record.status)
             raise
@@ -469,7 +482,7 @@ class OrcaWorktreeManager:
         workdir = Path(record.workdir).resolve()
         listed = self._git_worktree_paths(primary)
         if listed is not None and workdir in listed:
-            self._runner(["git", "worktree", "prune"], primary)
+            _registry_command(self._runner, ["git", "worktree", "prune"], primary)
             listed = self._git_worktree_paths(primary)
         if listed is None:
             return f"Skipped reclaim for '{workdir}': the directory is gone but git cannot list worktrees in {primary}"
@@ -487,7 +500,7 @@ class OrcaWorktreeManager:
     def _git_worktree_paths(self, primary: Path) -> set[Path] | None:
         if not primary.is_dir():
             return None
-        res = self._runner(["git", "worktree", "list", "--porcelain", "-z"], primary)
+        res = _registry_command(self._runner, ["git", "worktree", "list", "--porcelain", "-z"], primary)
         if res.returncode != 0:
             return None
         return {
@@ -497,7 +510,9 @@ class OrcaWorktreeManager:
         }
 
     def _orca_worktree_paths(self, primary: Path) -> set[Path] | None:
-        res = self._runner(["orca", "worktree", "list", "--repo", f"path:{primary}", "--limit", "1000", "--json"], primary)
+        res = _registry_command(
+            self._runner, ["orca", "worktree", "list", "--repo", f"path:{primary}", "--limit", "1000", "--json"], primary
+        )
         if res.returncode != 0:
             return None
         try:
@@ -776,7 +791,7 @@ class OrcaWorktreeManager:
             "skip",
             "--json",
         ]
-        res = self._runner(cmd, primary)
+        res = _registry_command(self._runner, cmd, primary)
         if res.returncode != 0:
             raise RuntimeError(f"orca worktree create failed: {res.stderr.strip()}")
         try:
@@ -800,12 +815,12 @@ class OrcaWorktreeManager:
         branch_name: str,
     ) -> None:
         cmd = ["git", "worktree", "add", "-b", branch_name, str(expected_workdir), base_commit]
-        res = self._runner(cmd, primary)
+        res = _registry_command(self._runner, cmd, primary)
         if res.returncode != 0:
             raise RuntimeError(f"git worktree add failed: {res.stderr.strip()}")
 
     def _registered_worktrees(self, primary: Path) -> dict[str, list[Path]]:
-        result = self._runner(["git", "worktree", "list", "--porcelain", "-z"], primary)
+        result = _registry_command(self._runner, ["git", "worktree", "list", "--porcelain", "-z"], primary)
         if result.returncode != 0:
             raise RuntimeError(f"Cannot list worktrees in {primary}: {result.stderr.strip()}")
         branches: dict[str, list[Path]] = {}
