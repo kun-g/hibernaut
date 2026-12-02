@@ -30,6 +30,9 @@ def test_listed_roles_develop_on_nodes_and_others_here(tmp_path: Path, monkeypat
     raw["projects"]["hibernaut"]["delivery"] = {"open_pr": True}
     raw["projects"]["plain"] = {"inbox_id": "proj:plain", "repo": "kun-g/plain", "checkout": str(tmp_path / "plain"),
                                 "worktree_backend": "git"}
+    raw["projects"]["local-only"] = {"inbox_id": "proj:local-only", "repo": "kun-g/local-only",
+                                     "checkout": str(tmp_path / "local-only"), "worktree_backend": "git",
+                                     "delivery": {"open_pr": False}}
     config = parse_config(raw)
     assert config.runner.executors == ()
     assert config.runner.sde == RunnerSDEConfig(roles=("sde",), executor="dev", bash="policy")
@@ -48,6 +51,9 @@ def test_listed_roles_develop_on_nodes_and_others_here(tmp_path: Path, monkeypat
         # A project without this host's delivery step keeps its development here: a node never opens the PR.
         plain = daemon.pool._worker_factory("proj:plain", "w")._executors["sde"]  # type: ignore[attr-defined]
         assert plain._remote is None
+        # Nor does one whose delivery keeps commits local: nodes push hb/* to origin.
+        local_only = daemon.pool._worker_factory("proj:local-only", "w")._executors["sde"]  # type: ignore[attr-defined]
+        assert local_only._remote is None
     finally:
         daemon.close()
 

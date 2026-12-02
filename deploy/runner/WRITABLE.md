@@ -71,7 +71,7 @@ Hibernaut 的 SDE 角色列进 `[runner.sde] roles` 后，它的开发轮派到�
    address = "127.0.0.1"     # 走 SSH 隧道时 Hub 看到的来源；直连 TLS 写节点的私网地址
 
    [runner.sde]
-   roles = ["sde"]          # 须 interactive = false；项目要有 [projects.<p>.delivery]，否则仍在本机开发
+   roles = ["sde"]          # 须 interactive = false；项目的 [projects.<p>.delivery] 要 open_pr = true，否则仍在本机开发
    executor = "sde"         # 节点 [executors.<id>] 的名字
    bash = "defer"
    ```

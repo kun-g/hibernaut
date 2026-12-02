@@ -229,8 +229,14 @@ def _ancestor(workdir: Path, older: str, newer: str) -> bool:
 
 def publish(workdir: Path, *, remote: str, branch: str, base: str) -> str:
     # Pushes the local task branch when it holds commits of the task the remote branch lacks. Never forced: a remote
-    # branch that is not behind this one is an error. Returns what was done, "" when nothing was.
-    if _git(workdir, "rev-list", "--count", f"{base}..HEAD").stdout.strip() in ("", "0"):
+    # branch that diverged is an error. Returns what was done, "" when nothing was.
+    if not branch.startswith(f"{NAMESPACE}/"):
+        raise RemoteDevError(f"the task worktree is on {branch}, not an {NAMESPACE}/* branch; nothing is pushed")
+    counted = _git(workdir, "rev-list", "--count", f"{base}..HEAD")
+    if counted.returncode != 0:
+        raise RemoteDevError(f"cannot count the task's commits since {base[:12]}: "
+                             f"{(counted.stderr or counted.stdout).strip()[:300]}")
+    if counted.stdout.strip() == "0":
         return ""
     local = _git(workdir, "rev-parse", "HEAD").stdout.strip()
     env = remote_env(os.environ)
@@ -240,8 +246,15 @@ def publish(workdir: Path, *, remote: str, branch: str, base: str) -> str:
     there = listed.stdout.split()[0] if listed.stdout.split() else ""
     if there == local:
         return ""
-    if there and not (_git(workdir, "cat-file", "-e", f"{there}^{{commit}}").returncode == 0
-                      and _ancestor(workdir, there, local)):
+    if there and _git(workdir, "cat-file", "-e", f"{there}^{{commit}}").returncode != 0:
+        fetched = _git(workdir, "fetch", "--quiet", remote, f"refs/heads/{branch}", env=env)
+        if fetched.returncode != 0:
+            raise RemoteDevError(f"cannot fetch {branch} from {remote}: "
+                                 f"{(fetched.stderr or fetched.stdout).strip()[:300]}")
+    if there and _ancestor(workdir, local, there):
+        # The node pushed past this host (its result was lost on the way): the next turn's result takes it in.
+        return ""
+    if there and not _ancestor(workdir, there, local):
         raise RemoteDevError(f"{branch} on {remote} ({there[:12]}) has commits this worktree lacks; not pushed")
     pushed = _git(workdir, "push", "--quiet", remote, f"HEAD:refs/heads/{branch}", env=env)
     if pushed.returncode != 0:

@@ -1,5 +1,6 @@
 # This host takes the node's pushed head into the task's local worktree: a fast-forward, a move when nothing of the
-# task is here yet, a merge after the delivery step's own commits, and nothing on a conflict.
+# task is here yet, a merge after the delivery step's own commits, and nothing on a conflict. Before a turn it sends
+# its own commits up the same branch, never forced and never off hb/*.
 from __future__ import annotations
 
 import subprocess
@@ -7,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_runtime.adapters.executor_cli.remote_dev import RemoteDevError, mirror
+from agent_runtime.adapters.executor_cli.remote_dev import RemoteDevError, mirror, publish
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -88,3 +89,42 @@ def test_a_conflict_leaves_the_worktree_as_it_was(tmp_path: Path) -> None:
         _mirror(host, second, base)
     assert _git(host, "rev-parse", "HEAD") == mine
     assert _git(host, "status", "--porcelain") == ""
+
+
+def _publish(host: Path, base: str, branch: str = "hb/issue-1") -> str:
+    return publish(host, remote="origin", branch=branch, base=base)
+
+
+def test_publish_sends_only_commits_the_remote_branch_lacks(tmp_path: Path) -> None:
+    _node, host, base = _world(tmp_path)
+    assert _publish(host, base) == ""
+    assert _git(tmp_path / "origin.git", "for-each-ref", "refs/heads/hb") == ""
+    mine = _commit(host, "version")
+    assert _publish(host, base).startswith("pushed hb/issue-1")
+    assert _git(tmp_path / "origin.git", "rev-parse", "hb/issue-1") == mine
+    assert _publish(host, base) == ""
+
+
+def test_publish_leaves_a_branch_the_node_pushed_past_this_host(tmp_path: Path) -> None:
+    node, host, base = _world(tmp_path)
+    mine = _commit(host, "version")
+    _publish(host, base)
+    _git(node, "pull", "-q", "--ff-only", "origin", "hb/issue-1")
+    _commit(node, "work")
+    ahead = _push(node)
+    # The node's result never arrived; the next turn's result takes its push in.
+    assert _publish(host, base) == ""
+    assert _git(host, "rev-parse", "HEAD") == mine
+    assert _git(tmp_path / "origin.git", "rev-parse", "hb/issue-1") == ahead
+
+
+def test_publish_refuses_a_diverged_branch_and_a_branch_off_hb(tmp_path: Path) -> None:
+    node, host, base = _world(tmp_path)
+    _commit(node, "work")
+    pushed = _push(node)
+    _commit(host, "version")
+    with pytest.raises(RemoteDevError, match="lacks; not pushed"):
+        _publish(host, base)
+    assert _git(tmp_path / "origin.git", "rev-parse", "hb/issue-1") == pushed
+    with pytest.raises(RemoteDevError, match="not an hb/"):
+        _publish(host, base, branch="main")

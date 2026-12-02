@@ -41,7 +41,9 @@ def test_bash_asks_a_person_and_an_approval_lets_that_call_run_once() -> None:
                 assert asked.question_brief is None  # a permission goes to a person, not to a dispatcher
                 assert "准备执行 Bash" in asked.prompt and "git add -A" in asked.prompt
                 assert NODE in asked.prompt
-                assert [c["kind"] for c in world.node_calls()] == ["start", "ran", "denied"]
+                # The Write ran and the Bash did not (the run is stopped on the defer, maybe before the CLI logs it).
+                assert [c["kind"] for c in world.node_calls()][:2] == ["start", "ran"]
+                assert [c["tool"] for c in world.node_calls() if c["kind"] == "ran"] == ["Write"]
 
                 events, session = answer(asked, approved=True)
                 done = await sde.execute(events, session, caps(AllowExcept()))
@@ -79,8 +81,8 @@ def test_a_rejected_call_is_blocked_for_the_next_turn_and_the_task_goes_on() -> 
                 starts = [c for c in world.node_calls() if c["kind"] == "start"]
                 assert "审批结果：已拒绝" in starts[1]["prompt"] and "不要提交" in starts[1]["prompt"]
                 # In that turn the same call is refused on the node without asking anybody.
-                denied = [c for c in world.node_calls() if c["kind"] == "denied"]
-                assert "rejected by the approver: 不要提交" in denied[1]["reason"]
+                denied = [c["reason"] for c in world.node_calls() if c["kind"] == "denied"]
+                assert any("rejected by the approver: 不要提交" in reason for reason in denied), denied
                 # The node kept the Write uncommitted and pushed nothing of it: the SDE sends the developer back once,
                 # and that turn's Bash is a new call to ask about (the rejection held for one turn only).
                 assert "uncommitted changes in the worktree on runner" in starts[2]["prompt"]

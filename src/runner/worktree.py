@@ -406,10 +406,15 @@ class WorktreeManager:
             hint = sanitize_name_hint(work_key, name_hint)
             # Resolves for different work_keys run concurrently in worker threads; a name another record holds
             # (even one still 'creating', whose directory does not exist yet) is taken.
-            held = self._conn.execute("SELECT dir_name, branch FROM workspaces").fetchall()
-            existing_branches = _local_branches(primary) | set(registered.keys()) | {str(r[1]) for r in held}
+            # Branch names are per repository: another project's record does not take one here. Directory names
+            # are per parent directory, which projects may share.
+            held = self._conn.execute("SELECT dir_name, branch, project_key, workdir FROM workspaces").fetchall()
+            existing_branches = (_local_branches(primary) | set(registered.keys())
+                                 | {str(r[1]) for r in held if r[2] == project.project_key})
             dir_name, branch = self._allocate_names(
-                policy.prefix, hint, base_dir, existing_branches, held_dirs={str(r[0]) for r in held}
+                policy.prefix, hint, base_dir, existing_branches,
+                held_dirs={str(r[0]) for r in held if Path(str(r[3])).parent == base_dir.resolve()
+                           or r[2] == project.project_key},
             )
             target_dir = (base_dir / dir_name).resolve()
 
