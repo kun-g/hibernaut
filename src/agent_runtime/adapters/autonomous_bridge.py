@@ -1,0 +1,332 @@
+# Control Hub executor bridge for v2.0 Autonomous Execution Nodes (N0 + N1-A + N2-A + N3-A).
+# Implements ExecutorPort on the Hub: dispatches full Agent tasks (SDEExecutor + Reviewer + PRDelivery + Orca)
+# to equalized autonomous Runner nodes via RunnerPort (RunnerRelayHub), relays tool/PR permissions through
+# Hub PermissionPort, stores Suspend checkpoints in Hub SQLite while nodes free slots immediately (N1-A),
+# and returns resumed turns strictly to the original node.
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from typing import Any, cast
+
+from agent_runtime.adapters.autonomous_protocol import (
+    AUTONOMOUS_ENVELOPE_KEY,
+    AUTONOMOUS_OUTCOME_KEY,
+    AutonomousCheckpoint,
+    deserialize_outcome,
+    pack_envelope,
+)
+from agent_runtime.adapters.executor_cli.remote_dev import RemoteDevelopment
+from agent_runtime.adapters.executor_cli.sde import SDEExecutor, sde_reply_route, sde_work_key, suspended_stage
+from agent_runtime.adapters.runner_bridge import (
+    ToolPolicy,
+    follow_run,
+    run_telemetry,
+    submit_waiting,
+)
+from agent_runtime.core.models import (
+    NODE_RECEIPT_REQUEST,
+    Emit,
+    Event,
+    RunCancelled,
+    RunOutcome,
+    RunTelemetry,
+    SessionRef,
+    Silent,
+    Suspend,
+    is_session_close,
+    is_timed_resume,
+    new_id,
+)
+from agent_runtime.core.ports import RunCapabilities, SessionStorePort
+from runner.protocol import (
+    PINNED_RUNNER_KEY,
+    ReclaimRequest,
+    RunRequest,
+    RunnerPort,
+)
+from runner.registry import AffinityBusyError, NoEligibleRunnerError, NodeAffinityOfflineError
+from runner.transport.relay_hub import RunnerConnectionLostError, RunnerRelayHub
+
+_DEFAULT_NAMESPACE = "hb"
+_DEFAULT_NODE_WAIT_RETRY_SECONDS = 300
+
+
+def _strip_runner_suffix(session_id: str | None) -> tuple[str | None, str | None]:
+    if not session_id:
+        return None, None
+    if "@" in session_id:
+        inner, runner_id = session_id.rsplit("@", 1)
+        if inner and runner_id:
+            return inner, runner_id
+    return session_id, None
+
+
+def _tag_runner_suffix(session_id: str | None, runner_id: str) -> str | None:
+    if not session_id:
+        return None
+    if "@" in session_id:
+        return session_id
+    return f"{session_id}@{runner_id}"
+
+
+def receipt_hold(event: Event, sessions: SessionStorePort) -> str | None:
+    # Only the retry wake reconciles a lost receipt. Preserve newer messages in the Inbox for the next turn.
+    if is_session_close(event) or is_timed_resume(event):
+        return None
+    session = sessions.get(event.session_id) if event.session_id else (
+        sessions.find_by_correlation_key(event.inbox_id, event.correlation_key) if event.correlation_key else None
+    )
+    if session and session.status == "suspended" and (session.pending_request_id or "").startswith(NODE_RECEIPT_REQUEST + "_"):
+        return "waiting for the original node's execution receipt"
+    return None
+
+
+class AutonomousRunnerBridge:
+    def __init__(
+        self,
+        *,
+        runner: RunnerPort,
+        executor_id: str,
+        project_key: str,
+        timeout_seconds: float = 3600.0,
+        node_wait_seconds: float = 60.0,
+        node_wait_retry_seconds: int = _DEFAULT_NODE_WAIT_RETRY_SECONDS,
+        interactive: bool = False,
+        interrupt_poll_interval: float = 0.05,
+        namespace: str = _DEFAULT_NAMESPACE,
+        legacy: SDEExecutor | None = None,
+        thin: RemoteDevelopment | None = None,
+    ) -> None:
+        self._runner = runner
+        self._executor_id = executor_id
+        self._project_key = project_key
+        self._timeout = timeout_seconds
+        self._node_wait = node_wait_seconds
+        self._node_wait_retry = max(1, int(node_wait_retry_seconds))
+        self._interactive = interactive
+        self._poll = interrupt_poll_interval
+        self._namespace = namespace
+        self._legacy = legacy
+        self._thin = thin
+        self._spent: set[str] = set()
+
+    @property
+    def executor_id(self) -> str:
+        return self._executor_id
+
+    async def execute(
+        self,
+        events: Sequence[Event],
+        session: SessionRef | None,
+        caps: RunCapabilities,
+    ) -> RunOutcome:
+        if not events:
+            return Silent()
+
+        inbox_id = events[0].inbox_id
+        checkpoint = AutonomousCheckpoint.load(session.checkpoint if session else None)
+        if session is not None and session.executor_id != self._executor_id:
+            # Older sessions may have no binding. The worker selects the holding SDE for a matched approval.
+            old_approval = (session.executor_id is None and session.pending_request_id
+                            and any(e.payload.get("approval_request_id") == session.pending_request_id for e in events)
+                            and (checkpoint is not None or suspended_stage(session.checkpoint) is not None))
+            if old_approval:
+                session = replace(session, executor_id=self._executor_id)
+            else:
+                # The task and delegated workspace survive a role change. The previous CLI continuation does not.
+                checkpoint = None
+                session = replace(session, executor_id=self._executor_id, executor_session_id=None,
+                                  checkpoint=None, pending_request_id=None, status="active")
+        if session and checkpoint is None and (session.checkpoint or session.executor_session_id):
+            native = session.executor_session_id or ""
+            if not session.checkpoint and native.startswith("autonomous:"):
+                session = replace(session, executor_session_id=native.removeprefix("autonomous:"))
+            elif self._legacy is not None:
+                return await self._legacy.previous_owner(session, self._thin).execute(events, session, caps)
+            else:
+                return Emit(messages=("Original SDE session owner unavailable",), status="failed",
+                            session_id=session.session_id)
+        work_key = checkpoint.work_key if checkpoint else sde_work_key(events, session)
+
+        pinned_runner: str | None = None
+        inner_checkpoint: str | None = None
+        inner_exec_sid: str | None = None
+        pending_req_id: str | None = None
+
+        if checkpoint is not None:
+            pinned_runner = checkpoint.runner_id
+            inner_checkpoint = checkpoint.inner_checkpoint
+            inner_exec_sid = checkpoint.inner_executor_session_id
+            pending_req_id = checkpoint.pending_request_id
+        elif session is not None:
+            inner_exec_sid, pinned_runner = _strip_runner_suffix(session.executor_session_id)
+            inner_checkpoint = session.checkpoint
+            pending_req_id = session.pending_request_id
+
+        forward_events = list(events)
+        if checkpoint is not None and checkpoint.waiting_node and checkpoint.pending_events:
+            # The worker settled the input batch on Suspend. A node-wait wake only retries that batch.
+            saved = {event.event_id: event for event in checkpoint.pending_events}
+            for event in events:
+                if is_timed_resume(event) and session and event.payload.get("approval_request_id") == session.pending_request_id:
+                    continue
+                saved.setdefault(event.event_id, event)
+            forward_events = list(saved.values())
+        if session is not None:
+            session = replace(session, checkpoint=inner_checkpoint, executor_session_id=inner_exec_sid,
+                              pending_request_id=pending_req_id)
+
+        envelope = pack_envelope(
+            events=forward_events,
+            session=session,
+            work_key=work_key,
+        )
+        # Preserve the destination from the hub input, including across approvals with no channel information.
+        notice_route = (checkpoint.notice_route if checkpoint and checkpoint.notice_route is not None
+                        else sde_reply_route(forward_events, session))
+        metadata: dict[str, Any] = {
+            AUTONOMOUS_ENVELOPE_KEY: envelope,
+            "notice_context": {**notice_route, "executor_id": self._executor_id,
+                               "session_id": session.session_id if session else None},
+        }
+        if pinned_runner:
+            metadata[PINNED_RUNNER_KEY] = pinned_runner
+
+        uncertain = checkpoint.uncertain_run_id if checkpoint else None
+        req = RunRequest(
+            run_id=uncertain or new_id("run"),
+            namespace=self._namespace,
+            project_key=self._project_key,
+            owner_scope=inbox_id,
+            work_key=work_key,
+            executor_id=self._executor_id,
+            executor_session_id=inner_exec_sid,
+            readonly=False,
+            interactive=self._interactive,
+            prompt=f"[autonomous:{self._executor_id}] {work_key}",
+            timeout_seconds=self._timeout,
+            authorize_tools=True,
+            autonomous=True,
+            metadata=metadata,
+        )
+
+        policy = ToolPolicy(permissions=caps.permissions, spent=self._spent)
+
+        def wait_for_node(owner: str | None, unconfirmed: str | None = None) -> Suspend:
+            wait_cp = AutonomousCheckpoint(
+                work_key=work_key,
+                runner_id=owner,
+                inner_checkpoint=inner_checkpoint,
+                inner_executor_session_id=inner_exec_sid,
+                pending_request_id=pending_req_id,
+                uncertain_run_id=unconfirmed,
+                notice_route=notice_route,
+                waiting_node=True,
+                pending_events=tuple(forward_events),
+            )
+            return Suspend(
+                request_id=new_id(NODE_RECEIPT_REQUEST if unconfirmed else "node_wait"),
+                prompt="",
+                session_checkpoint=wait_cp.dump(),
+                session_id=session.session_id if session is not None else None,
+                executor_session_id=_tag_runner_suffix(inner_exec_sid, owner) if owner else inner_exec_sid,
+                resume_after_seconds=self._node_wait_retry,
+            )
+
+        stop = asyncio.Event()
+        interrupted = False
+        try:
+            if uncertain:
+                if not pinned_runner or not isinstance(self._runner, RunnerRelayHub):
+                    raise ValueError("missing relay owner for an unconfirmed autonomous run")
+                res = await self._runner.recover_run(pinned_runner, uncertain)
+                if res is None:
+                    return Emit(messages=(f"{pinned_runner} has no receipt for {uncertain}. Check its workspace "
+                                          "before submitting another task.",), status="failed",
+                                session_id=session.session_id if session else None)
+            else:
+                task = asyncio.create_task(submit_waiting(self._runner, req, policy.authorize, stop, self._node_wait))
+                interrupted = await follow_run((self._runner,), task, req.run_id, caps, stop, self._poll)
+                res = task.result()
+        except (NodeAffinityOfflineError, AffinityBusyError, NoEligibleRunnerError, RunnerConnectionLostError) as exc:
+            # Node offline or busy: wait via timer without firing an approval card or counting as failure.
+            wait_runner = pinned_runner
+            if isinstance(exc, NodeAffinityOfflineError):
+                wait_runner = exc.runner_id
+            elif isinstance(exc, RunnerConnectionLostError):
+                wait_runner = exc.runner_id
+                uncertain = exc.run_id
+            return wait_for_node(wait_runner, uncertain)
+
+        if interrupted or (res.status == "interrupted" and not uncertain):
+            raise RunCancelled(res.error_summary or "autonomous run interrupted", telemetry=run_telemetry(res))
+
+        if res.status == "refused" and res.error_kind == "rate_limit":
+            reason = (res.error_summary or "").partition(":")[0]
+            if reason in ("workspace_busy", "slots_full"):
+                # The node refused before starting. Keep the approval and retry it on its owner.
+                return wait_for_node(res.runner_id if reason == "workspace_busy" else pinned_runner)
+
+        so = res.structured_output
+        if res.status != "succeeded" or not isinstance(so, Mapping) or AUTONOMOUS_OUTCOME_KEY not in so:
+            summary = res.error_summary or f"autonomous node {res.runner_id} ended with status={res.status}"
+            return Emit(
+                messages=(f"[autonomous:{self._executor_id}] {summary}",),
+                session_id=session.session_id if session is not None else None,
+                status="failed",
+                telemetry=run_telemetry(res),
+            )
+
+        outcome_raw = cast(Mapping[str, Any], so[AUTONOMOUS_OUTCOME_KEY])
+        outcome = deserialize_outcome(outcome_raw, runner_id=res.runner_id)
+
+        if isinstance(outcome, Suspend):
+            # N1-A: Node has already freed its slot; wrap its checkpoint with runner_id so Hub SQLite
+            # persists it and routes the approved resume back to the exact original node.
+            wrapped_cp = AutonomousCheckpoint(
+                work_key=work_key,
+                runner_id=res.runner_id,
+                inner_checkpoint=outcome.session_checkpoint,
+                inner_executor_session_id=outcome.executor_session_id,
+                pending_request_id=outcome.request_id,
+                notice_route=notice_route,
+                waiting_node=False,
+            )
+            return replace(
+                outcome,
+                session_checkpoint=wrapped_cp.dump(),
+                executor_session_id=_tag_runner_suffix(outcome.executor_session_id, res.runner_id),
+                telemetry=outcome.telemetry or RunTelemetry(runner_id=res.runner_id),
+            )
+
+        native = _tag_runner_suffix(outcome.executor_session_id, res.runner_id)
+        owned_native = f"autonomous:{native}" if native else None
+        if isinstance(outcome, Emit):
+            should_reclaim = outcome.close_session or (
+                outcome.delivery is not None and outcome.delivery.state in ("merged", "abandoned")
+            )
+            if should_reclaim:
+                try:
+                    await self._runner.reclaim_workspace(
+                        ReclaimRequest(
+                            namespace=self._namespace,
+                            project_key=self._project_key,
+                            owner_scope=inbox_id,
+                            work_key=work_key,
+                        )
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            return replace(
+                outcome,
+                executor_session_id=owned_native,
+                telemetry=outcome.telemetry or RunTelemetry(runner_id=res.runner_id),
+            )
+
+        return replace(
+            outcome,
+            executor_session_id=owned_native,
+            telemetry=outcome.telemetry or RunTelemetry(runner_id=res.runner_id),
+        )

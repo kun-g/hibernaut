@@ -49,6 +49,7 @@
           "supports_resume": { "type": "boolean" },
           "supports_stream_json": { "type": "boolean" },
           "interactive_surface": { "enum": ["none", "orca"] },
+          "autonomous": { "type": "boolean", "default": false },
           "tool_authorization": { "type": "boolean" }
         }
       }

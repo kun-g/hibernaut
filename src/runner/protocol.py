@@ -90,6 +90,8 @@ class ExecutorCapability:
     # Every tool call of this executor can be held until the caller's ToolAuthorizer answers. A node that does not
     # say so (an older one included) is never given a run that needs it.
     tool_authorization: bool = False
+    # True when this executor runs a full autonomous agent (e.g., SDE + Reviewer + PRDelivery) inside the node.
+    autonomous: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -99,6 +101,7 @@ class ExecutorCapability:
             "supports_stream_json": self.supports_stream_json,
             "interactive_surface": self.interactive_surface,
             "tool_authorization": self.tool_authorization,
+            **({"autonomous": True} if self.autonomous else {}),
         }
 
     @classmethod
@@ -113,6 +116,7 @@ class ExecutorCapability:
                 raw.get("interactive_surface", "none"),
             ),
             tool_authorization=raw.get("tool_authorization") is True,
+            autonomous=raw.get("autonomous") is True,
         )
 
 
@@ -244,6 +248,8 @@ class RunRequest:
     authorize_tools: bool = False
     metadata: dict[str, Any] = field(default_factory=_empty_any_dict)
     schema_version: str = SCHEMA_VERSION
+    # True when dispatching a full autonomous agent task (matched strictly against autonomous=True executors).
+    autonomous: bool = False
 
     def __post_init__(self) -> None:
         if self.schema_version != SCHEMA_VERSION:
@@ -280,6 +286,7 @@ class RunRequest:
             "idle_timeout_seconds": self.idle_timeout_seconds,
             "credential_lease": self.credential_lease.to_dict() if self.credential_lease else None,
             "authorize_tools": self.authorize_tools,
+            **({"autonomous": True} if self.autonomous else {}),
             "metadata": dict(self.metadata),
         }
 
@@ -313,6 +320,7 @@ class RunRequest:
             idle_timeout_seconds=float(idle_raw) if isinstance(idle_raw, (int, float)) and not isinstance(idle_raw, bool) else None,
             credential_lease=lease,
             authorize_tools=_opt_bool(raw, "authorize_tools"),
+            autonomous=_opt_bool(raw, "autonomous"),
             metadata=dict(cast(Mapping[str, Any], meta)),
         )
 
@@ -744,6 +752,9 @@ def run_identity(req: RunRequest, caller_id: str) -> RunIdentity:
     # workspace and executor, and ask for the same execution (prompt, session, interactive, schema, timeouts, ...).
     # Hub and daemon both refuse a run_id reused for anything else.
     execution = {k: v for k, v in req.to_dict().items() if k not in _NON_EXECUTION_FIELDS}
+    if req.autonomous:
+        # The execution input travels in metadata on autonomous runs. A routing retry may add a pin.
+        execution["metadata"] = {k: v for k, v in req.metadata.items() if k != PINNED_RUNNER_KEY}
     for key in (SESSION_RUNNER_KEY, RETURN_BUNDLE_KEY, TRACK_BRANCH_KEY):
         if key in req.metadata:
             execution[key] = req.metadata[key]

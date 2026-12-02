@@ -86,6 +86,8 @@ from agent_runtime.adapters.executor_whitebox import (
     RuleBasedDemoLLM,
     WhiteboxExecutor,
 )
+from agent_runtime.adapters.autonomous_bridge import receipt_hold
+from agent_runtime.adapters.autonomous_node import AutonomousNodeDaemon
 from agent_runtime.adapters.memory_bridge import (
     DEFAULT_GC_INTERVAL_SECONDS,
     MemoryControlPlane,
@@ -524,6 +526,7 @@ class AlwaysOnDaemon:
     ledger: RunLedger | None = None
     # Likewise shared; run() and serve_configured() start it before the first Run and stop it after the last.
     runner: RunnerHandle | None = None
+    activate_host_node: Callable[[], None] | None = None
     # One per process, whatever the config generation; closed, with its HTTP service, by the generation that opened it.
     memory_hub: GovernedMemoryHub | None = None
     memory_http: ScopedMemoryHTTPServer | None = None
@@ -904,6 +907,7 @@ def build_daemon(
         if executors_factory is not None:
             return AgentWorker(
                 worker_id=worker_id,
+                receipt_transaction=db.transaction,
                 inbox=inbox,
                 timers=timers,
                 memory=partitions.memory_for(inbox_id),
@@ -930,6 +934,7 @@ def build_daemon(
         executor = executor_factory(inbox_id) if executor_factory is not None else default_executor
         return AgentWorker(
             worker_id=worker_id,
+            receipt_transaction=db.transaction,
             inbox=inbox,
             timers=timers,
             memory=partitions.memory_for(inbox_id),
@@ -1164,6 +1169,7 @@ def build_daemon_from_config(
     attach: bool = True,
     ledger: RunLedger | None = None,
     runner_pilot: RunnerPilotRelay | None = None,
+    stage_host_node: bool = False,
     runner: RunnerHandle | None = None,
     limiter: ConcurrencyLimiter | None = None,
     memory_hub: GovernedMemoryHub | None = None,
@@ -1311,6 +1317,8 @@ def build_daemon_from_config(
     if config.runner.enabled and not demo:
         # A reload passes the running one, whose settings cannot change without a restart.
         daemon.runner = runner if runner is not None else open_runner(config)
+        if daemon.runner is not None and not stage_host_node:
+            daemon.runner.attach_notice_outbox(daemon.outbox)
 
     if has_configured_executor and not demo:
         # Instantiate all configured [executors.<id>] per project so AgentWorker can sticky-route.
@@ -1566,6 +1574,7 @@ def build_daemon_from_config(
             return built
 
         executors_by_project: dict[str, dict[str, ExecutorPort]] = {}
+        host_autonomous_executors: dict[str, dict[str, ExecutorPort]] = {}
         wt_mgr_by_project: dict[str, OrcaWorktreeManager] = {}
         for proj in config.projects.values():
             wt_mgr = OrcaWorktreeManager(
@@ -1597,11 +1606,56 @@ def build_daemon_from_config(
                 for exec_name in config.runner.executors:
                     executors_by_project[proj.name][exec_name] = daemon.runner.bridge(
                         exec_name, proj, host_slots=limiter)
-            executors_by_project[proj.name].update(_role_executors(
+            role_execs = _role_executors(
                 wt_mgr,
                 None if proj.terminal_backend == "orca" else f"project '{proj.name}' has terminal_backend = \"none\"",
                 proj,
-            ))
+            )
+            executors_by_project[proj.name].update(role_execs)
+            if daemon.runner is not None and config.runner.autonomous.roles:
+                local_auto: dict[str, ExecutorPort] = {}
+                for role_name in config.runner.autonomous.roles:
+                    role_exec = role_execs.get(role_name)
+                    if isinstance(role_exec, SDEExecutor):
+                        local_auto[role_name] = role_exec
+                        role_cfg = config.roles.get(role_name)
+                        bridge = daemon.runner.autonomous_bridge(
+                            role_name,
+                            proj,
+                            legacy=role_exec,
+                            interactive=bool(role_cfg.interactive) if role_cfg is not None else False,
+                        )
+                        if bridge is not None:
+                            executors_by_project[proj.name][role_name] = bridge
+                if local_auto:
+                    host_autonomous_executors[proj.name] = local_auto
+
+        if (
+            daemon.runner is not None
+            and config.runner.autonomous.roles
+            and config.runner.autonomous.include_host_node
+            and host_autonomous_executors
+        ):
+            host_runner_id = config.runner.runner_id if config.runner.runner_id != "local" else "host"
+            host_surface = "orca" if any(p.terminal_backend == "orca" for p in config.projects.values()) else "none"
+            handle = daemon.runner
+
+            def activate_host_node() -> None:
+                handle.attach_host_autonomous_node(
+                    AutonomousNodeDaemon(
+                        runner_id=host_runner_id,
+                        max_concurrent=config.runner.max_concurrent or config.runtime.max_concurrency,
+                        executors_by_project=host_autonomous_executors,
+                        worktree_backend=config.runner.worktree_backend,
+                        interactive_surface=host_surface,
+                        state_dir=(Path(config.runner.state_dir) if config.runner.state_dir else None),
+                    )
+                )
+
+            if stage_host_node:
+                daemon.activate_host_node = activate_host_node
+            else:
+                activate_host_node()
 
         default_mgr = OrcaWorktreeManager(
             workspace_store=daemon.workspaces,
@@ -1706,6 +1760,9 @@ def build_daemon_from_config(
             default_executor=PROTOCOL_CHECK_EXECUTOR_ID, hold=pilot_hold(runner_pilot, _pilot_executor)
         )
 
+        def _receipt_hold(event: Event) -> str | None:
+            return receipt_hold(event, daemon.sessions)
+
         def _cli_route(inbox_id: str) -> LimitRoute:
             if _on_pilot_route(inbox_id):
                 return pilot_route
@@ -1717,7 +1774,8 @@ def build_daemon_from_config(
                 return LimitRoute(binding=bound.binding, hold=workdir_holds[bound.rule.pattern])
             # Only project registries bridge the [runner] executors, so only there do they run on relay nodes.
             return LimitRoute(project=project.name, default_executor=project.default_agent,
-                              binding=project.route(inbox_id).binding, remote=limits.remote_executors)
+                              binding=project.route(inbox_id).binding, remote=limits.remote_executors,
+                              hold=_receipt_hold if config.runner.autonomous.roles else None)
 
         origin = event_origin_for(entrances)
         limit_keys = LimitKeyResolver(
@@ -1745,6 +1803,7 @@ def build_daemon_from_config(
             )
             return AgentWorker(
                 worker_id=worker_id,
+                receipt_transaction=daemon.db.transaction,
                 inbox=daemon.inbox,
                 timers=daemon.timers,
                 memory=daemon.partitions.memory_for(inbox_id),
@@ -1790,6 +1849,7 @@ def build_daemon_from_config(
                                          deliveries=deliveries)
             return AgentWorker(
                 worker_id=worker_id,
+                receipt_transaction=daemon.db.transaction,
                 inbox=daemon.inbox,
                 timers=daemon.timers,
                 memory=daemon.partitions.memory_for(inbox_id),
@@ -2140,6 +2200,7 @@ async def serve_configured(
                         ledger=daemon.ledger,
                         runner_pilot=next_pilot,
                         runner=daemon.runner,
+                        stage_host_node=True,
                         limiter=shared_limiter,
                         memory_hub=daemon.memory_hub,
                         collaboration=daemon.collaboration,
@@ -2179,6 +2240,9 @@ async def serve_configured(
                     daemon.memory_hub.is_projectless = projectless_inboxes(candidate)
                 if replacement.runner is not None:
                     replacement.runner.apply(candidate)
+                    replacement.runner.attach_notice_outbox(replacement.outbox)
+                if replacement.activate_host_node is not None:
+                    replacement.activate_host_node()
                 if replacement.forward_targets is not None:
                     replacement.forward_targets.activate(candidate)
                 if replacement.memory_access is not None:

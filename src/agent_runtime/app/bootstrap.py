@@ -38,6 +38,9 @@ from agent_runtime.adapters.storage_sqlite import (
     SQLiteTimerAdapter,
 )
 from agent_runtime.adapters.executor_cli.remote_dev import RemoteDevelopment
+from agent_runtime.adapters.executor_cli.sde import SDEExecutor
+from agent_runtime.adapters.autonomous_bridge import AutonomousRunnerBridge
+from agent_runtime.adapters.autonomous_node import AutonomousNodeDaemon
 from agent_runtime.adapters.runner_bridge import HostSlots, RunnerExecutorBridge
 from agent_runtime.app.config import (
     CollaborationConfig,
@@ -125,6 +128,7 @@ def build_runtime(
 
     worker = AgentWorker(
         worker_id=worker_id,
+        receipt_transaction=db.transaction,
         inbox=inbox,
         timers=timers,
         memory=memory,
@@ -192,9 +196,9 @@ class RunnerHandle:
             host_slots=host_slots if self._fallback is not None else None,
         )
 
-    def remote_development(self, project: ProjectConfig) -> RemoteDevelopment | None:
+    def remote_development(self, project: ProjectConfig, *, resume: bool = False) -> RemoteDevelopment | None:
         # The development turns of the SDE roles in [runner.sde]: on writable relay nodes, never on this host.
-        if not self._nodes or not self._link.sde.roles:
+        if not self._nodes or (not resume and not self._link.sde.roles):
             return None
         if project.delivery is None or not project.delivery.open_pr:
             # Nodes push hb/* and never open a PR themselves: only a project whose delivery pushes and opens PRs
@@ -204,6 +208,31 @@ class RunnerHandle:
         return RemoteDevelopment(runner=self._port, executor_id=sde.executor, project_key=project.name,
                                  timeout_seconds=sde.timeout_seconds, node_wait_seconds=self._link.node_wait_seconds,
                                  bash=sde.bash)
+
+    def autonomous_bridge(
+        self, executor_id: str, project: ProjectConfig, *, interactive: bool = False, legacy: SDEExecutor | None = None,
+    ) -> AutonomousRunnerBridge | None:
+        if not self._nodes or executor_id not in self._link.autonomous.roles:
+            return None
+        auto = self._link.autonomous
+        return AutonomousRunnerBridge(
+            runner=self._port,
+            executor_id=executor_id,
+            project_key=project.name,
+            legacy=legacy,
+            thin=self.remote_development(project, resume=True),
+            timeout_seconds=auto.timeout_seconds,
+            node_wait_seconds=self._link.node_wait_seconds,
+            node_wait_retry_seconds=auto.node_wait_retry_seconds,
+            interactive=interactive,
+        )
+
+    def attach_notice_outbox(self, outbox: SQLiteOutboxAdapter) -> None:
+        if isinstance(self._port, RunnerRelayHub):
+            self._port.notice_sink = outbox.receive_reviewer_notice
+
+    def attach_host_autonomous_node(self, daemon: AutonomousNodeDaemon) -> None:
+        pass
 
     def apply(self, config: HibernautConfig) -> None:
         pass
@@ -291,6 +320,7 @@ class RelayRunnerHandle(RunnerHandle):
         )
         self._address: tuple[str, int] | None = None
         self._bind_retry: asyncio.Task[None] | None = None
+        self._host_autonomous: AutonomousNodeDaemon | None = None
         self._fallback_daemon = _fallback_daemon(config) if link.fallback_command else None
         fallback = (
             InProcessRunnerClient(self._fallback_daemon, caller_id=RUNNER_CALLER_ID, bound_namespace=RUNNER_NAMESPACE)
@@ -298,6 +328,15 @@ class RelayRunnerHandle(RunnerHandle):
             else None
         )
         super().__init__(link, self._hub, fallback, nodes=True)
+
+    def attach_host_autonomous_node(self, daemon: AutonomousNodeDaemon) -> None:
+        if self._host_autonomous is not None:
+            self._host_autonomous.reconfigure_from(daemon)
+            daemon.close()
+            self._hub.refresh_local_node(self._host_autonomous.capabilities_sync().runner_id)
+            return
+        self._host_autonomous = daemon
+        self._hub.register_local_node(daemon)
 
     def apply(self, config: HibernautConfig) -> None:
         if self._fallback_daemon is not None:
@@ -352,6 +391,10 @@ class RelayRunnerHandle(RunnerHandle):
         self._address = None
         await self._hub.stop()
         self._affinity.close()
+        if self._host_autonomous is not None:
+            self._hub.unregister_local_node(self._host_autonomous.capabilities_sync().runner_id)
+            self._host_autonomous.close()
+            self._host_autonomous = None
         if self._fallback_daemon is not None:
             self._fallback_daemon.close()
 
