@@ -97,37 +97,57 @@ class SQLitePeerMailbox:
         now = datetime.now(UTC)
         with self._db.transaction() as conn:
             conn.execute(
-                "INSERT OR REPLACE INTO peer_stopped (receiver, task_id, attempt_id, inbox_id, reason, stopped_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO peer_stopped "
+                "(receiver, task_id, attempt_id, inbox_id, reason, stopped_at, swept) VALUES (?, ?, ?, ?, ?, ?, 0)",
                 (self.receiver, task_id, attempt_id, inbox_id, reason, now.isoformat()),
             )
-            conn.execute("DELETE FROM peer_stopped WHERE receiver = ? AND stopped_at < ?",
-                         (self.receiver, (now - _STOPPED_KEEP).isoformat()))
+            cutoff = (now - _STOPPED_KEEP).isoformat()
+            conn.execute("DELETE FROM peer_stopped WHERE receiver = ? AND stopped_at < ?", (self.receiver, cutoff))
+            conn.execute("DELETE FROM peer_handled WHERE receiver = ? AND handled_at < ?", (self.receiver, cutoff))
+
+    def mark_handled(self, msg_id: str, how: str) -> None:
+        # how: 'accepted' (a turn's result) or 'rejected' (answered with a resend); either way it is no stray.
+        with self._db.transaction() as conn:
+            conn.execute("INSERT OR IGNORE INTO peer_handled (msg_id, receiver, how, handled_at) VALUES (?, ?, ?, ?)",
+                         (msg_id, self.receiver, how, utc_now_iso()))
 
     def take_strays(self, ids_of: Callable[[str], tuple[str, str] | None]) -> list[StrayResult]:
-        # Open messages that name a stopped attempt (ids_of reads task_id and attempt_id from a body), oldest first;
-        # each is returned once and marked consumed, so no later turn of the task mistakes it for its own result.
+        # Messages that name a stopped attempt (ids_of reads task_id and attempt_id from a body) and that no turn
+        # accepted or answered, oldest first. Open ones are checked every time; the first sweep after a stop also checks
+        # those already consumed, since a turn's take() marks its whole batch and accepts only one. Each is returned once,
+        # marked consumed and recorded as a stray, so no later turn mistakes it for its own result.
         with self._db.transaction() as conn:
             stopped = {
                 (str(r["task_id"]), str(r["attempt_id"])): r
-                for r in conn.execute("SELECT task_id, attempt_id, inbox_id, reason, stopped_at FROM peer_stopped "
+                for r in conn.execute("SELECT task_id, attempt_id, inbox_id, reason, stopped_at, swept FROM peer_stopped "
                                       "WHERE receiver = ?", (self.receiver,)).fetchall()
             }
             if not stopped:
                 return []
-            rows = conn.execute(
-                "SELECT msg_id, kind, from_addr, body, record_json, ts FROM peer_messages "
-                "WHERE receiver = ? AND kind = 'user' AND consumed_at IS NULL ORDER BY ts, rowid",
-                (self.receiver,),
-            ).fetchall()
+            unhandled = ("SELECT msg_id, kind, from_addr, body, record_json, ts, rowid FROM peer_messages m "
+                         "WHERE receiver = ? AND kind = 'user' "
+                         "AND NOT EXISTS (SELECT 1 FROM peer_handled h WHERE h.msg_id = m.msg_id)")
+            rows = {r["msg_id"]: r for r in conn.execute(f"{unhandled} AND consumed_at IS NULL", (self.receiver,))}
+            for (task_id, attempt_id), row in stopped.items():
+                if row["swept"]:
+                    continue
+                # instr() narrows the scan to bodies naming the attempt; ids_of decides below.
+                for r in conn.execute(f"{unhandled} AND consumed_at IS NOT NULL AND instr(body, ?) > 0",
+                                      (self.receiver, attempt_id)):
+                    rows[r["msg_id"]] = r
+                conn.execute("UPDATE peer_stopped SET swept = 1 WHERE receiver = ? AND task_id = ? AND attempt_id = ?",
+                             (self.receiver, task_id, attempt_id))
             found: list[StrayResult] = []
             now = utc_now_iso()
-            for r in rows:
+            for r in sorted(rows.values(), key=lambda r: (float(r["ts"]), int(r["rowid"]))):
                 ids = ids_of(str(r["body"]))
                 hit = stopped.get(ids) if ids is not None else None
                 if ids is None or hit is None:
                     continue
-                conn.execute("UPDATE peer_messages SET consumed_at = ? WHERE msg_id = ?", (now, r["msg_id"]))
+                conn.execute("UPDATE peer_messages SET consumed_at = COALESCE(consumed_at, ?) WHERE msg_id = ?",
+                             (now, r["msg_id"]))
+                conn.execute("INSERT OR IGNORE INTO peer_handled (msg_id, receiver, how, handled_at) "
+                             "VALUES (?, ?, 'stray', ?)", (r["msg_id"], self.receiver, now))
                 record = PeerRecord(msg_id=str(r["msg_id"]), kind=str(r["kind"]), from_addr=r["from_addr"],
                                     body=str(r["body"]), ts=float(r["ts"]),
                                     record=cast(dict[str, Any], json.loads(r["record_json"])))

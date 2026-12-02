@@ -182,6 +182,9 @@ class PeerHandoff:
     def mark_stopped(self, task_id: str, attempt_id: str, inbox_id: str | None, reason: str) -> None:
         self.mailbox.mark_stopped(task_id, attempt_id, inbox_id, reason)
 
+    def handled(self, msg_id: str, how: str) -> None:
+        self.mailbox.mark_handled(msg_id, how)
+
     def strays(self) -> list[StrayResult]:
         # Results that arrived for attempts Hibernaut stopped; call after ingest().
         return self.mailbox.take_strays(result_ids)

@@ -621,6 +621,7 @@ class OrcaVisibleRunner:
             for reply in await asyncio.to_thread(peer.replies_at, addresses, since):
                 data, _ = parse_result(reply.body, schema, task_id=task_id, attempt_id=attempt)
                 if data is not None:
+                    await asyncio.to_thread(peer.handled, reply.msg_id, "accepted")
                     slot.record(str(saved.get("label")), {**saved, "result": data})
                     return RoleReply(data=data, native_session_id=native, handle=handle)
             slot.note(f"Orca terminal {handle} ended without a result for attempt {attempt}, so the turn ran again")
@@ -698,6 +699,7 @@ class OrcaVisibleRunner:
                 self._held(receipt.record, target, handle, inbox_id)
             for reply in await asyncio.to_thread(peer.replies, target, since):
                 data, error = parse_result(reply.body, schema, task_id=task_id, attempt_id=attempt)
+                await asyncio.to_thread(peer.handled, reply.msg_id, "accepted" if data is not None else "rejected")
                 if data is not None:
                     return data
                 resends += 1

@@ -435,8 +435,9 @@ def table_exists(conn: sqlite3.Connection, table: str) -> bool:
 
 
 def peer_message_rows(conn: sqlite3.Connection, limit: int = 20) -> list[dict[str, Any]]:
-    # The latest ccpeer messages; `stopped` marks a result for a task attempt Hibernaut had stopped (peer_stopped):
-    # Hibernaut reported it and did not take it as the task's result.
+    # The latest ccpeer messages, read only. `stopped_reason` marks a result for a task attempt Hibernaut had stopped
+    # (peer_stopped) that no turn accepted or answered (peer_handled): Hibernaut did not take it as the task's result,
+    # whether or not it has reported it yet.
     if not table_exists(conn, "peer_messages"):
         return []
     stopped: dict[tuple[str, str], str] = {}
@@ -448,6 +449,12 @@ def peer_message_rows(conn: sqlite3.Connection, limit: int = 20) -> list[dict[st
         "SELECT msg_id, receiver, kind, from_addr, body, ts, consumed_at "
         "FROM peer_messages ORDER BY ts DESC LIMIT ?", (limit,)
     ).fetchall()
+    answered: set[str] = set()
+    if pm_rows and table_exists(conn, "peer_handled"):
+        shown = [str(r["msg_id"]) for r in pm_rows]
+        answered = {str(r["msg_id"]) for r in conn.execute(
+            f"SELECT msg_id FROM peer_handled WHERE how IN ('accepted', 'rejected') "
+            f"AND msg_id IN ({', '.join('?' for _ in shown)})", shown).fetchall()}
     for r in pm_rows:
         body_raw = str(r["body"] or "").strip()
         body_parsed = _parse_json(body_raw)
@@ -476,7 +483,8 @@ def peer_message_rows(conn: sqlite3.Connection, limit: int = 20) -> list[dict[st
                 "summary": summary,
                 "ts_iso": datetime.fromtimestamp(float(r["ts"]), UTC).astimezone().isoformat(timespec="seconds"),
                 "consumed_at": r["consumed_at"],
-                "stopped_reason": stopped.get((task_id, attempt_id), "") if r["kind"] == "user" else "",
+                "stopped_reason": stopped.get((task_id, attempt_id), "")
+                if r["kind"] == "user" and str(r["msg_id"]) not in answered else "",
             }
         )
     return rows

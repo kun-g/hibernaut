@@ -70,6 +70,39 @@ class TestStopNotice(PeerCase):
         self.assertEqual([inbox for inbox, _ in self.notes], ["proj:stopped"])
         self.assertIn(late, self.notes[0][1])
 
+    async def test_a_second_result_taken_with_the_accepted_one_is_reported_after_the_stop(self):
+        # Two results land before Hibernaut reads the inbox: the turn accepts the first, its take() also marks the
+        # second consumed. Once the task stops, that second result is reported; the accepted one is not.
+        inbox = self.state / "hibernaut" / "inbox.jsonl"
+
+        def two_results(session, msg) -> None:
+            lines = []
+            for msg_id, status in (("first", "needs_input"), ("second", "done")):
+                body = {"task_id": msg.header["task_id"], "attempt_id": msg.header["attempt_id"], **DONE}
+                body["status"] = status
+                if status == "needs_input":
+                    body.update(question="除数为零时报错吗？", decision={
+                        "background": "正在做除法", "reason": "需要用户决定", "approve": "批准后报错",
+                        "reject": "拒绝则停止", "recommendation": "批准"})
+                lines.append(json.dumps({"msg_id": msg_id, "ts": time.time(), "type": "user",
+                                         "from_addr": session.address, "from_name": session.name,
+                                         "from_mode": "prompting", "body": json.dumps(body)}) + "\n")
+            # One write, so Hibernaut reads both in the same batch.
+            with open(inbox, "a", encoding="utf-8") as log:
+                log.write("".join(lines))
+
+        self.orca.scripts.append([two_results, None])
+        reply = await self.converse()
+        self.assertEqual(reply.data["status"], "needs_input")
+
+        await self.runner.tell_stopped("sess-1", "question declined", inbox_id="proj:x")
+        strays = await self.runner.report_strays()
+
+        self.assertEqual([s.record.msg_id for s in strays], ["second"])
+        self.assertEqual(len(self.notes), 1)
+        self.assertIn("second", self.notes[0][1])
+        self.assertEqual(await self.runner.report_strays(), [])
+
     async def test_a_result_of_a_later_attempt_of_the_same_task_is_not_a_stray(self):
         # Stopped, then a person follows up: the same session gets a new attempt, whose result is taken as usual.
         self.orca.scripts.append([result(), None, result(summary="continued")])
