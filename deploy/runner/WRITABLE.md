@@ -97,4 +97,12 @@ Hibernaut 的 SDE 角色列进 `[runner.sde] roles` 后，它的开发轮派到�
 3. **收回令牌**：删 `[runner.nodes.mm5]` 和两端令牌文件，重启 Hibernaut。
 4. **清理节点**：`git -C ~/runner-worker/hibernaut worktree list` 里的 `hb-*` 逐个确认提交已在 Hibernaut 推上去的分支里（`git branch -r --contains` 在 `git fetch` 之后有结果）再 `git worktree remove`。
 
-升级节点：`git -C ~/runner-worker/src-checkout pull` 后 `launchctl kickstart -k gui/$(id -u)/com.hibernaut.runner-worker`；Hibernaut 的自动更新不管节点。
+升级节点时，先更新 Runner 代码，再刷新节点的开发检出，最后重启节点服务。Hibernaut 的自动更新不管节点。
+
+```bash
+git -C ~/runner-worker/src-checkout pull
+git -C ~/runner-worker/hibernaut fetch origin
+launchctl kickstart -k gui/$(id -u)/com.hibernaut.runner-worker
+```
+
+新任务工作区从节点开发检出当时的 `origin/main` 创建，节点不会自动刷新这个引用，跳过 `fetch` 就可能从比主控更旧的提交开始。
