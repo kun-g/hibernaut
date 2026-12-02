@@ -37,7 +37,9 @@ from agent_runtime.adapters.storage_sqlite import (
     SQLiteSessionStoreAdapter,
     SQLiteTimerAdapter,
 )
+from agent_runtime.adapters.executor_cli.node_reclaim import NodeWorkspaceReclaimer
 from agent_runtime.adapters.executor_cli.remote_dev import RemoteDevelopment
+from agent_runtime.adapters.storage_sqlite.node_workspaces import SQLiteNodeWorkspaceStore
 from agent_runtime.adapters.executor_cli.sde import SDEExecutor
 from agent_runtime.adapters.autonomous_bridge import AutonomousRunnerBridge
 from agent_runtime.adapters.autonomous_node import AutonomousNodeDaemon
@@ -172,6 +174,7 @@ class RunnerHandle:
         self._nodes = nodes
         self._closed = False
         self.started = False
+        self._node_workspaces: SQLiteNodeWorkspaceStore | None = None
 
     @property
     def address(self) -> tuple[str, int] | None:
@@ -207,7 +210,20 @@ class RunnerHandle:
         sde = self._link.sde
         return RemoteDevelopment(runner=self._port, executor_id=sde.executor, project_key=project.name,
                                  timeout_seconds=sde.timeout_seconds, node_wait_seconds=self._link.node_wait_seconds,
-                                 bash=sde.bash)
+                                 bash=sde.bash, ledger=self._node_workspaces)
+
+    @property
+    def node_port(self) -> RunnerPort | None:
+        # The port to the writable relay nodes, when there are any.
+        return self._port if self._nodes else None
+
+    def attach_node_workspaces(self, store: SQLiteNodeWorkspaceStore) -> None:
+        self._node_workspaces = store
+
+    def attach_node_reclaim(self, reclaimer: NodeWorkspaceReclaimer) -> None:
+        # Work held back for a node that was away goes out when it connects.
+        if isinstance(self._port, RunnerRelayHub):
+            self._port.on_node_online = reclaimer.node_online
 
     def autonomous_bridge(
         self, executor_id: str, project: ProjectConfig, *, interactive: bool = False, legacy: SDEExecutor | None = None,

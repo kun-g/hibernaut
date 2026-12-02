@@ -403,6 +403,7 @@ class RunnerDaemon:
                 owner_scope=req.owner_scope,
                 work_key=req.work_key,
                 merged_head_sha=req.merged_head_sha,
+                keep_leftovers=req.keep_leftovers,
             )
         finally:
             for key in keys:

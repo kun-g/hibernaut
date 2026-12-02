@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from agent_runtime.adapters.delivery.pr_delivery import remote_env
+from agent_runtime.adapters.storage_sqlite.node_workspaces import SQLiteNodeWorkspaceStore
 from agent_runtime.adapters.runner_bridge import (
     Grant,
     ToolPolicy,
@@ -135,8 +136,11 @@ class RemoteDevelopment:
         node_wait_seconds: float,
         bash: BashPolicy = "policy",
         poll_interval: float = 0.05,
+        ledger: SQLiteNodeWorkspaceStore | None = None,
     ) -> None:
         self._runner = runner
+        # Which task worktrees are on a node, for the reclaim when the task ends (node_reclaim.py).
+        self._ledger = ledger
         # The executor as the nodes name it ([executors.<id>] of worker-runner.toml).
         self._executor_id = executor_id
         self._project_key = project_key
@@ -199,6 +203,8 @@ class RemoteDevelopment:
             metadata={**({SESSION_RUNNER_KEY: owner} if owner else {}), RETURN_BUNDLE_KEY: True,
                       TRACK_BRANCH_KEY: track_branch},
         )
+        # Before it is sent: a node may make the worktree whatever becomes of the answer.
+        await self._note(owner_scope, work_key)
         stop = asyncio.Event()
         run_task = asyncio.create_task(submit_waiting(self._runner, req, policy.authorize, stop, self._node_wait))
         interrupted = await follow_run((self._runner,), run_task, req.run_id, caps, stop, self._poll)
@@ -209,6 +215,8 @@ class RemoteDevelopment:
         except RunnerConnectionLostError as exc:
             raise NodeUnavailable(f"lost the connection to {exc.runner_id or 'the node'} during the turn",
                                   started=True) from None
+        if result.runner_id:
+            await self._note(owner_scope, work_key, result.runner_id)
         owned = f"{result.executor_session_id}@{result.runner_id}" if result.executor_session_id else native
         if policy.deferred is not None and result.status == "interrupted" and not interrupted:
             call, reason = policy.deferred
@@ -236,10 +244,21 @@ class RemoteDevelopment:
                           branch=ref.branch, head=ref.head_sha, dirty=bool(ref.dirty), bundle=bundle)
 
     async def reclaim(self, *, owner_scope: str, work_key: str, merged_head: str | None) -> ReclaimResult:
-        return await self._runner.reclaim_workspace(ReclaimRequest(
+        res = await self._runner.reclaim_workspace(ReclaimRequest(
             namespace=NAMESPACE, project_key=self._project_key, owner_scope=owner_scope, work_key=work_key,
             merged_head_sha=merged_head,
         ))
+        ledger = self._ledger
+        row = await asyncio.to_thread(ledger.get, owner_scope, work_key) if ledger is not None else None
+        if ledger is not None and row is not None and res.reclaimed:
+            await asyncio.to_thread(ledger.settle, row, reclaimed=True, runner_id=res.runner_id or "",
+                                    result=f"PR merged: {res.reason}")
+        return res
+
+    async def _note(self, owner_scope: str, work_key: str, runner_id: str = "") -> None:
+        if self._ledger is not None:
+            await asyncio.to_thread(self._ledger.note, owner_scope=owner_scope, work_key=work_key,
+                                    project_key=self._project_key, runner_id=runner_id)
 
 
 def _owned_session(native: str | None) -> tuple[str | None, str | None]:

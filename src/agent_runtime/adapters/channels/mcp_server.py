@@ -9,6 +9,7 @@ from agent_runtime import __version__
 from agent_runtime.adapters.channels.http_types import WebhookResponse
 from agent_runtime.adapters.delivery import abandoned_head
 from agent_runtime.adapters.executor_cli.abandon import abandon_delivery
+from agent_runtime.adapters.executor_cli.node_reclaim import NodeWorkspaceReclaimer
 from agent_runtime.adapters.executor_cli.worktree import OrcaWorktreeManager
 from agent_runtime.adapters.collaboration_bridge import CollaborationControlPlane
 from agent_runtime.adapters.ledger_bridge import RunLedger
@@ -79,7 +80,9 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "hibernaut_list_workspaces",
-        "description": "List managed hb-* dynamic worktrees tracked in SQLite workspaces table.",
+        "description": "List managed hb-* dynamic worktrees tracked in SQLite workspaces table, and in "
+        "node_workspaces the task worktrees on writable Runner nodes not yet reclaimed (active: the task may still "
+        "use it; pending: the task ended and the node has not reclaimed it yet, with the last result).",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -123,7 +126,9 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": "Give up the delivery of a task that will not be delivered (duplicate, fixed elsewhere) so "
         "its worktree can be reclaimed: refused while a session, queued event, open Run or open PR remains or the "
         "worktree has uncommitted changes. Records the reason, actor and HEAD; never pushes or touches the remote. "
-        "The reclaim then keeps that HEAD in refs/hb-abandoned/<branch>.",
+        "The reclaim then keeps that HEAD in refs/hb-abandoned/<branch>. A worktree of the task on a writable "
+        "node is reclaimed too (at once, or when the node reconnects); what only the node had is kept in "
+        "refs/hb-abandoned/<node>/<branch>.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -136,7 +141,8 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "hibernaut_close_session",
-        "description": "Close a Hibernaut session and trigger worktree reclaim check if no active references remain.",
+        "description": "Close a Hibernaut session and trigger worktree reclaim check if no active references remain "
+        "(the task's worktree on a writable node too).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -254,8 +260,10 @@ class MCPServerAdapter:
         memory: MemoryControlPlane | None = None,
         deliveries: SQLiteDeliveryStore | None = None,
         usage: SQLiteWorkUsage | None = None,
+        node_reclaim: NodeWorkspaceReclaimer | None = None,
     ) -> None:
         self._handler = handler
+        self._node_reclaim = node_reclaim
         self._deliveries = deliveries
         self._usage = usage
         self._memory = memory
@@ -499,7 +507,21 @@ class MCPServerAdapter:
                         "status": w.status,
                     }
                     for w in rows
-                ]
+                ],
+                "node_workspaces": [
+                    {
+                        "work_key": n.work_key,
+                        "owner_scope": n.owner_scope,
+                        "project_key": n.project_key,
+                        "runner_id": n.runner_id,
+                        "status": n.status,
+                        "cause": n.cause,
+                        "result": n.result,
+                        "attempts": n.attempts,
+                        "updated_at": n.updated_at,
+                    }
+                    for n in (self._node_reclaim.unreclaimed() if self._node_reclaim is not None else [])
+                ],
             }
 
         if tool_name == "hibernaut_get_held_return":
@@ -580,6 +602,9 @@ class MCPServerAdapter:
         res = abandon_delivery(work_key, reason=str(args["reason"]), actor=actor,
                                manager=self._manager_for(None, work_key), deliveries=self._deliveries,
                                activity=self._usage.activity)
+        if res.abandoned and self._node_reclaim is not None:
+            self._node_reclaim.request(work_key, owner_scope=None,
+                                       cause=f"delivery abandoned by {actor}: {str(args['reason']).strip()}")
         return {"abandoned": res.abandoned, "reason": res.reason, "head": res.head, "workdir": res.workdir}
 
     def _close_session(self, session_id: str) -> dict[str, Any]:
@@ -611,6 +636,9 @@ class MCPServerAdapter:
                     "reason": res.reason,
                     "workdir": res.workdir,
                 }
+                if self._node_reclaim is not None:
+                    self._node_reclaim.request(mgr.workspace_key(existing.inbox_id, work_key),
+                                               owner_scope=existing.inbox_id, cause=f"session {session_id} closed")
         finally:
             self._lock.release(existing.inbox_id, holder)
             # Events that arrived meanwhile found the lease taken.

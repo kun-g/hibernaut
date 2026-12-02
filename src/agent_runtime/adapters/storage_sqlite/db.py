@@ -202,6 +202,23 @@ CREATE INDEX IF NOT EXISTS idx_deliveries_pr ON deliveries (
     json_extract(record_json, '$.wait_repo'), json_extract(record_json, '$.pr_number')
 ) WHERE json_extract(record_json, '$.wait_repo') <> '';
 
+-- Task worktrees on writable Runner nodes (docs/runner.md §11): active while the task may still use it, pending
+-- once the task ended (abandoned, stopped, closed) until the node reclaims it, reclaimed after. Rows stay as the record.
+CREATE TABLE IF NOT EXISTS node_workspaces (
+    owner_scope TEXT NOT NULL,
+    work_key TEXT NOT NULL,
+    project_key TEXT NOT NULL,
+    runner_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    cause TEXT NOT NULL DEFAULT '',
+    result TEXT NOT NULL DEFAULT '',
+    kept_ref TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (owner_scope, work_key)
+);
+
 -- Unfinished Runs of resumable executors, at most one per session; the executor's own state is in run_dir.
 CREATE TABLE IF NOT EXISTS open_runs (
     session_id TEXT PRIMARY KEY,

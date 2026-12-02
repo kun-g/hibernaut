@@ -69,6 +69,11 @@ from agent_runtime.adapters.executor_cli.attempt_notes import AttemptNotes
 from agent_runtime.adapters.executor_cli.steward import GlobalScope, GroupRoster
 from agent_runtime.adapters.executor_cli.look_around_report import LookAroundReporter
 from agent_runtime.adapters.executor_cli.look_around_triage import LookAroundTriage
+from agent_runtime.adapters.executor_cli.node_reclaim import (
+    DEFAULT_RETRY_SECONDS as NODE_RECLAIM_RETRY_SECONDS,
+    NodeReclaimTarget,
+    NodeWorkspaceReclaimer,
+)
 from agent_runtime.adapters.executor_cli.reviewer_pool import ReviewerPool, SwitchNotice
 from agent_runtime.adapters.executor_cli.reclaim_sweep import (
     DEFAULT_SWEEP_INTERVAL_SECONDS,
@@ -76,6 +81,7 @@ from agent_runtime.adapters.executor_cli.reclaim_sweep import (
     WorktreeReclaimSweeper,
 )
 from agent_runtime.adapters.executor_cli.worktree import ReclaimResult, task_worktree_refusal
+from agent_runtime.adapters.storage_sqlite.node_workspaces import SQLiteNodeWorkspaceStore
 from agent_runtime.adapters.storage_sqlite.workspaces import WorkspaceRecord
 from agent_runtime.adapters.executor_cli.peer import DeveloperPeerResolver, registry_dirs
 from agent_runtime.adapters.executor_cli.claude_code import ClaudeCodeError
@@ -519,6 +525,7 @@ class AlwaysOnDaemon:
     switchboard_bridge: SwitchboardInboundBridge | None = None
     worktree_sweeper: WorktreeReclaimSweeper | None = None
     worktree_sweep_interval_seconds: float = DEFAULT_SWEEP_INTERVAL_SECONDS
+    node_reclaimer: NodeWorkspaceReclaimer | None = None
     gdrive_poll_interval_seconds: float = 30.0
     ingest_only: bool = False
     open_runs: SQLiteOpenRunStore | None = None
@@ -650,6 +657,12 @@ class AlwaysOnDaemon:
                         halt=halt,
                     )
                 )
+            if self.node_reclaimer is not None:
+                tasks.create_task(
+                    self.node_reclaimer.run_forever(
+                        interval_seconds=NODE_RECLAIM_RETRY_SECONDS, stop_event=stop_event, halt=halt,
+                    )
+                )
             if self.memory_gc is not None:
                 tasks.create_task(
                     self.memory_gc.run_forever(
@@ -757,11 +770,19 @@ def worktree_reclaimer(
     inbox_id: str,
     delivery: DeliveryConfig | None,
     deliveries: SQLiteDeliveryStore,
+    node_reclaim: NodeWorkspaceReclaimer | None = None,
 ) -> Callable[[str], ReclaimResult]:
-    # A task whose delivery merged its PR loses its local branch with the worktree (delivery.delete_branch).
+    # A task whose delivery merged its PR loses its local branch with the worktree (delivery.delete_branch). The
+    # worker calls it once the task's last session in the inbox closed (stopped, closed, withdrawn): its worktree on a
+    # writable node goes too, whatever the local gates decide, since the node hands back what only it had.
     def reclaim(work_key: str) -> ReclaimResult:
-        head = merged_head(delivery, deliveries, manager.workspace_key(inbox_id, work_key))
-        return manager.reclaim(work_key, notify_outbox=outbox, inbox_id=inbox_id, merged_head=head)
+        key = manager.workspace_key(inbox_id, work_key)
+        head = merged_head(delivery, deliveries, key)
+        try:
+            return manager.reclaim(work_key, notify_outbox=outbox, inbox_id=inbox_id, merged_head=head)
+        finally:
+            if node_reclaim is not None:
+                node_reclaim.request(key, owner_scope=inbox_id, cause=f"the task's sessions in {inbox_id} closed")
 
     return reclaim
 
@@ -1317,8 +1338,24 @@ def build_daemon_from_config(
     if config.runner.enabled and not demo:
         # A reload passes the running one, whose settings cannot change without a restart.
         daemon.runner = runner if runner is not None else open_runner(config)
+        node_port = daemon.runner.node_port if daemon.runner is not None else None
+        if daemon.runner is not None and node_port is not None:
+            node_workspaces = SQLiteNodeWorkspaceStore(daemon.db)
+            daemon.runner.attach_node_workspaces(node_workspaces)
+
+            def _node_target(project_key: str) -> NodeReclaimTarget | None:
+                project = config.projects.get(project_key)
+                if project is None:
+                    return None
+                return NodeReclaimTarget(Path(project.checkout),
+                                         project.delivery.remote if project.delivery is not None else "origin")
+
+            daemon.node_reclaimer = NodeWorkspaceReclaimer(store=node_workspaces, runner=node_port,
+                                                           target_for=_node_target)
         if daemon.runner is not None and not stage_host_node:
             daemon.runner.attach_notice_outbox(daemon.outbox)
+            if daemon.node_reclaimer is not None:
+                daemon.runner.attach_node_reclaim(daemon.node_reclaimer)
 
     if has_configured_executor and not demo:
         # Instantiate all configured [executors.<id>] per project so AgentWorker can sticky-route.
@@ -1846,7 +1883,7 @@ def build_daemon_from_config(
             wt_mgr = wt_mgr_by_project[project.name] if project is not None else default_mgr
             reclaim = worktree_reclaimer(wt_mgr, outbox=daemon.outbox, inbox_id=inbox_id,
                                          delivery=project.delivery if project is not None else None,
-                                         deliveries=deliveries)
+                                         deliveries=deliveries, node_reclaim=daemon.node_reclaimer)
             return AgentWorker(
                 worker_id=worker_id,
                 receipt_transaction=daemon.db.transaction,
@@ -1916,6 +1953,7 @@ def build_daemon_from_config(
             memory=MemoryControlPlane(memory_hub, daemon.ledger),
             deliveries=deliveries,
             usage=usage,
+            node_reclaim=daemon.node_reclaimer,
         )
 
     grouped = frozenset(group.inbox_id for group in config.feishu_groups)
@@ -2241,6 +2279,8 @@ async def serve_configured(
                 if replacement.runner is not None:
                     replacement.runner.apply(candidate)
                     replacement.runner.attach_notice_outbox(replacement.outbox)
+                    if replacement.node_reclaimer is not None:
+                        replacement.runner.attach_node_reclaim(replacement.node_reclaimer)
                 if replacement.activate_host_node is not None:
                     replacement.activate_host_node()
                 if replacement.forward_targets is not None:
