@@ -773,6 +773,9 @@ class WorktreeManager:
         except ValueError:
             return False
 
+    def snapshot_ref(self, work_key: str, branch: str, workdir: Path) -> WorktreeRef:
+        return self._build_ref(work_key, branch, workdir)
+
     def _build_ref(self, work_key: str, branch: str, workdir: Path) -> WorktreeRef:
         return WorktreeRef(
             work_key=work_key,
@@ -780,3 +783,21 @@ class WorktreeManager:
             head_sha=_git_head_sha(workdir),
             dirty=_git_is_dirty(workdir),
         )
+
+
+def push_task_branch(
+    workdir: Path,
+    branch: str,
+    *,
+    remote: str = "origin",
+    allowed_prefix: str = "hb/",
+) -> CommandOutput:
+    """Push a committed task branch under allowed_prefix without force. Never pushes main/master."""
+    clean_branch = branch.strip()
+    if not clean_branch or clean_branch in ("main", "master") or not clean_branch.startswith(allowed_prefix):
+        raise WorkspaceIsolationError(
+            f"refusing to push branch {clean_branch!r}: must start with {allowed_prefix!r} and never main/master"
+        )
+    if _git_is_dirty(workdir):
+        raise WorkspaceIsolationError("refusing to push branch with uncommitted changes in worktree")
+    return _run_cmd(["git", "push", remote, f"HEAD:refs/heads/{clean_branch}"], cwd=workdir)

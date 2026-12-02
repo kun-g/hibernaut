@@ -1,0 +1,1409 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>多机可写 SDE 集群接入 · 诊断与架构决策蓝图</title>
+  <style>
+    :root {
+      --bg-canvas: #FAF9F6;
+      --bg-card: #FFFFFF;
+      --bg-subtle: #F3F1EB;
+      --bg-elevated: #EAE7DE;
+      --bg-code: #F6F5F0;
+
+      --text-primary: #18181B;
+      --text-muted: #52525B;
+      --text-faint: #71717A;
+
+      --border: #E4E1D8;
+      --border-strong: #27272A;
+
+      --accent: #D95D24;
+      --accent-hover: #BF4E1A;
+      --accent-soft: rgba(217, 93, 36, 0.10);
+      --accent-border: rgba(217, 93, 36, 0.42);
+
+      --teal: #0F766E;
+      --teal-soft: rgba(15, 118, 110, 0.10);
+      --teal-border: rgba(15, 118, 110, 0.38);
+
+      --indigo: #4F46E5;
+      --indigo-soft: rgba(79, 70, 229, 0.10);
+      --indigo-border: rgba(79, 70, 229, 0.36);
+
+      --amber: #B45309;
+      --amber-soft: rgba(180, 83, 9, 0.10);
+      --amber-border: rgba(180, 83, 9, 0.34);
+
+      --rose: #BE123C;
+      --rose-soft: rgba(190, 18, 60, 0.09);
+      --rose-border: rgba(190, 18, 60, 0.35);
+
+      --zone-fill: #F4F2EC;
+      --svg-edge-idle: #A1A1AA;
+      --shadow-xs: 0 1px 2px rgba(24, 24, 27, 0.04);
+
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
+
+      --r-sm: 6px;
+      --r-md: 10px;
+      --r-lg: 14px;
+    }
+
+    [data-theme="dark"] {
+      --bg-canvas: #141413;
+      --bg-card: #1E1D1B;
+      --bg-subtle: #282623;
+      --bg-elevated: #32302C;
+      --bg-code: #181715;
+
+      --text-primary: #F4F3EE;
+      --text-muted: #A1A1AA;
+      --text-faint: #71717A;
+
+      --border: #2E2D2A;
+      --border-strong: #E4E4E7;
+
+      --accent: #F07B42;
+      --accent-hover: #FF945E;
+      --accent-soft: rgba(240, 123, 66, 0.14);
+      --accent-border: rgba(240, 123, 66, 0.45);
+
+      --teal: #2DD4BF;
+      --teal-soft: rgba(45, 212, 191, 0.13);
+      --teal-border: rgba(45, 212, 191, 0.38);
+
+      --indigo: #818CF8;
+      --indigo-soft: rgba(129, 140, 248, 0.14);
+      --indigo-border: rgba(129, 140, 248, 0.38);
+
+      --amber: #F59E0B;
+      --amber-soft: rgba(245, 158, 11, 0.14);
+      --amber-border: rgba(245, 158, 11, 0.36);
+
+      --rose: #FB7185;
+      --rose-soft: rgba(251, 113, 133, 0.13);
+      --rose-border: rgba(251, 113, 133, 0.38);
+
+      --zone-fill: #23221F;
+      --svg-edge-idle: #52525B;
+      --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: var(--bg-canvas);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    code.ic {
+      font-family: var(--font-mono);
+      font-size: 0.87em;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      padding: 1px 5px;
+      border-radius: 5px;
+      color: var(--text-primary);
+    }
+
+    .topbar {
+      position: sticky; top: 0; z-index: 40;
+      background: color-mix(in srgb, var(--bg-canvas) 90%, transparent);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      max-width: 1320px; margin: 0 auto; padding: 11px 20px;
+      display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; text-decoration: none; color: var(--text-primary); }
+    .brand-mark {
+      width: 30px; height: 30px; border-radius: 8px; background: var(--accent); color: #fff;
+      display: grid; place-items: center; font-family: var(--font-mono); font-weight: 800; font-size: 12px;
+    }
+    .brand-title { display: block; font-size: 14.5px; font-weight: 700; letter-spacing: -0.01em; }
+    .brand-sub { display: block; font-size: 11.5px; color: var(--text-muted); }
+
+    .nav-links { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+    .nav-links a {
+      text-decoration: none; color: var(--text-muted); font-size: 13px; font-weight: 500;
+      display: inline-flex; align-items: center; gap: 5px;
+    }
+    .nav-links a:hover { color: var(--accent); }
+    .nav-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); display: inline-block; }
+
+    .theme-btn {
+      display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--border);
+      background: var(--bg-card); color: var(--text-primary); border-radius: 999px;
+      padding: 5px 12px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+    }
+    .theme-btn:hover { border-color: var(--accent-border); }
+
+    main { max-width: 1320px; margin: 0 auto; padding: 24px 20px 80px; }
+    .sec { margin-bottom: 52px; scroll-margin-top: 76px; }
+    .sec-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 14px; flex-wrap: wrap; margin-bottom: 16px; }
+    .sec-kicker { font-family: var(--font-mono); font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--accent); margin-bottom: 4px; }
+    .sec-title { margin: 0 0 6px; font-size: 21px; font-weight: 750; letter-spacing: -0.02em; }
+    .sec-desc { margin: 0; font-size: 13.6px; color: var(--text-muted); max-width: 840px; }
+
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px; font-family: var(--font-mono);
+      font-size: 11.5px; font-weight: 700; padding: 4px 10px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--bg-card); color: var(--text-muted);
+    }
+    .badge-accent { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
+    .badge-teal { background: var(--teal-soft); border-color: var(--teal-border); color: var(--teal); }
+    .badge-amber { background: var(--amber-soft); border-color: var(--amber-border); color: var(--amber); }
+    .badge-rose { background: var(--rose-soft); border-color: var(--rose-border); color: var(--rose); }
+
+    .card { background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--r-lg); box-shadow: var(--shadow-xs); }
+
+    /* Workshop */
+    .workshop-shell { padding: 18px 20px; }
+    .q-strip { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 12px; margin-bottom: 16px; border-bottom: 1px solid var(--border); }
+    .q-tab {
+      flex: 0 0 auto; border: 1.5px solid var(--border); background: var(--bg-subtle); color: var(--text-primary);
+      border-radius: 10px; padding: 8px 13px; text-align: left; cursor: pointer; transition: all 0.15s ease;
+      font-family: var(--font-sans); min-width: 170px;
+    }
+    .q-tab:hover { border-color: var(--accent-border); }
+    .q-tab.active { border-color: var(--accent); background: var(--accent-soft); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 16%, transparent); }
+    .q-tab-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-family: var(--font-mono); font-size: 10.5px; font-weight: 700; color: var(--text-faint); }
+    .q-tab.active .q-tab-top { color: var(--accent); }
+    .q-status { font-size: 10px; padding: 1px 6px; border-radius: 999px; background: var(--bg-card); border: 1px solid var(--border); color: var(--text-muted); }
+    .q-status.now { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .q-status.done { background: var(--teal-soft); border-color: var(--teal-border); color: var(--teal); }
+    .q-status.diag { background: var(--rose-soft); border-color: var(--rose-border); color: var(--rose); }
+    .q-tab-title { font-size: 13px; font-weight: 700; margin-top: 3px; }
+
+    .ws-title { margin: 0 0 4px; font-size: 17px; font-weight: 750; }
+    .ws-sub { margin: 0 0 14px; font-size: 13px; color: var(--text-muted); }
+
+    .diagram-stage { background: var(--bg-subtle); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 14px; overflow-x: auto; }
+    .diagram-stage svg { width: 100%; min-width: 680px; height: auto; display: block; }
+    .diagram-caption { font-size: 12.2px; color: var(--text-muted); margin-top: 8px; }
+
+    .option-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; margin-bottom: 14px; }
+    .option-grid.cols-3 { grid-template-columns: repeat(3, 1fr); }
+    .option-grid.cols-1 { grid-template-columns: 1fr; }
+    @media (max-width: 920px) { .option-grid.cols-3 { grid-template-columns: 1fr; } }
+    @media (max-width: 780px) { .option-grid { grid-template-columns: 1fr; } }
+
+    .opt-card { border: 1.5px solid var(--border); background: var(--bg-card); border-radius: 11px; padding: 13px 15px; transition: all 0.15s ease; }
+    .opt-card.recommended { border-color: var(--teal-border); }
+    .opt-card.selected { border-color: var(--accent); background: color-mix(in srgb, var(--accent-soft) 55%, var(--bg-card)); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 16%, transparent); }
+    .opt-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+    .opt-title { font-size: 14px; font-weight: 750; }
+    .opt-list { margin: 6px 0 10px; padding-left: 17px; font-size: 12.6px; color: var(--text-muted); }
+    .opt-list li { margin-bottom: 4px; }
+    .opt-list strong { color: var(--text-primary); }
+
+    .pick-btn {
+      border: 1px solid var(--border); background: var(--bg-subtle); color: var(--text-primary);
+      border-radius: 7px; padding: 5px 11px; font-size: 12px; font-weight: 650; cursor: pointer;
+    }
+    .pick-btn:hover { border-color: var(--accent); color: var(--accent); }
+    .pick-btn.picked { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+    .decision-bar {
+      display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+      padding-top: 12px; border-top: 1px dashed var(--border); font-size: 12.5px; color: var(--text-muted);
+    }
+    .copy-btn {
+      border: 1px solid var(--accent-border); background: var(--accent-soft); color: var(--accent);
+      border-radius: 8px; padding: 6px 13px; font-size: 12.5px; font-weight: 650; cursor: pointer;
+    }
+    .copy-btn:hover { background: var(--accent); color: #fff; }
+
+    /* X-Ray */
+    .xray-grid { display: grid; grid-template-columns: minmax(380px, 1.08fr) minmax(380px, 1fr); gap: 18px; align-items: start; }
+    @media (max-width: 980px) { .xray-grid { grid-template-columns: 1fr; } }
+    .xray-map { padding: 18px; }
+    .xray-map-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+    .xray-map-title { font-size: 13.5px; font-weight: 700; display: flex; align-items: center; gap: 7px; }
+    .xray-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); display: inline-block; }
+    .dep-legend { display: flex; gap: 12px; font-size: 11.5px; color: var(--text-muted); flex-wrap: wrap; }
+    .dep-legend span { display: inline-flex; align-items: center; gap: 5px; }
+    .sw { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+
+    .zone { background: var(--zone-fill); border: 1px solid var(--border); border-radius: 12px; padding: 12px 13px; margin-bottom: 11px; }
+    .zone:last-child { margin-bottom: 0; }
+    .zone.ambient { border-style: dashed; border-color: var(--teal-border); background: color-mix(in srgb, var(--teal-soft) 55%, var(--bg-card)); }
+    .zone-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 9px; gap: 8px; flex-wrap: wrap; }
+    .zone-label { font-family: var(--font-mono); font-size: 11px; font-weight: 700; color: var(--text-muted); }
+    .zone-rule { font-size: 11px; color: var(--text-faint); }
+
+    .chip-grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+    @media (max-width: 560px) { .chip-grid-2 { grid-template-columns: 1fr; } }
+
+    .chip {
+      border: 1.5px solid var(--border); background: var(--bg-card); color: var(--text-primary);
+      border-radius: 10px; padding: 9px 11px; text-align: left; cursor: pointer; transition: all 0.16s ease;
+      font-family: var(--font-sans);
+    }
+    .chip:hover { border-color: var(--accent-border); transform: translateY(-1px); }
+    .chip-kicker { font-family: var(--font-mono); font-size: 10.5px; font-weight: 700; color: var(--text-faint); }
+    .chip-name { font-size: 13px; font-weight: 700; margin-top: 2px; }
+    .chip-sub { font-size: 11px; color: var(--text-muted); margin-top: 2px; line-height: 1.35; }
+    .chip.active { border-color: var(--accent); background: var(--accent-soft); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent); }
+    .chip.active .chip-kicker { color: var(--accent); }
+    .chip.is-upstream { border-color: var(--teal); background: var(--teal-soft); }
+    .chip.is-upstream .chip-kicker { color: var(--teal); }
+    .chip.is-downstream { border-color: var(--indigo); background: var(--indigo-soft); }
+    .chip.is-downstream .chip-kicker { color: var(--indigo); }
+    .chip.is-dim { opacity: 0.42; }
+
+    .inspector { padding: 18px 20px; position: sticky; top: 72px; }
+    @media (max-width: 980px) { .inspector { position: static; } }
+    .insp-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; margin-bottom: 12px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+    .insp-kicker { font-family: var(--font-mono); font-size: 11px; font-weight: 700; color: var(--accent); }
+    .insp-title { font-size: 18px; font-weight: 750; margin: 3px 0 4px; }
+    .insp-purpose { font-size: 13px; color: var(--text-muted); margin: 0; }
+
+    .tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); margin-bottom: 14px; overflow-x: auto; }
+    .tab-btn {
+      border: none; background: transparent; color: var(--text-muted); font-family: var(--font-sans);
+      font-size: 12.8px; font-weight: 600; padding: 8px 12px; cursor: pointer;
+      border-bottom: 2px solid transparent; white-space: nowrap;
+    }
+    .tab-btn.active { color: var(--accent); border-bottom-color: var(--accent); }
+
+    .kv-block { background: var(--bg-subtle); border: 1px solid var(--border); border-radius: 10px; padding: 11px 13px; margin-bottom: 11px; font-size: 12.8px; }
+    .kv-label { font-family: var(--font-mono); font-size: 11px; font-weight: 700; color: var(--text-faint); margin-bottom: 5px; }
+    .rel-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+    .rel-chip {
+      font-family: var(--font-mono); font-size: 11.5px; font-weight: 600; padding: 3px 9px;
+      border-radius: 999px; cursor: pointer; border: 1px solid var(--border); background: var(--bg-card); color: var(--text-primary);
+    }
+    .rel-chip.up { background: var(--teal-soft); border-color: var(--teal-border); color: var(--teal); }
+    .rel-chip.down { background: var(--indigo-soft); border-color: var(--indigo-border); color: var(--indigo); }
+    .bullet-list { margin: 6px 0 0; padding-left: 18px; font-size: 12.8px; }
+    .bullet-list li { margin-bottom: 5px; }
+
+    pre.code-box {
+      margin: 0; padding: 13px 14px; background: var(--bg-code); border: 1px solid var(--border);
+      border-radius: 10px; font-family: var(--font-mono); font-size: 11.6px; line-height: 1.55;
+      overflow-x: auto; color: var(--text-primary); user-select: text;
+    }
+    .code-meta { font-family: var(--font-mono); font-size: 11px; color: var(--text-faint); margin-bottom: 6px; }
+
+    .sc-strip { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 6px; margin-bottom: 10px; }
+    .sc-pill { flex: 0 0 auto; border: 1px solid var(--border); background: var(--bg-subtle); color: var(--text-primary); border-radius: 8px; padding: 6px 10px; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+    .sc-pill.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+    .trace-rail { display: flex; gap: 10px; overflow-x: auto; padding: 4px 2px 10px; }
+    .trace-card { flex: 0 0 238px; border: 1px solid var(--border); border-radius: 10px; padding: 10px 11px; background: var(--bg-subtle); }
+    .trace-card.hit { border-color: var(--accent); background: var(--accent-soft); }
+    .trace-step { font-family: var(--font-mono); font-size: 10.5px; font-weight: 700; color: var(--accent); }
+    .trace-title { font-size: 12.8px; font-weight: 700; margin: 2px 0 6px; }
+    .trace-desc { font-size: 11.8px; color: var(--text-muted); margin: 0 0 8px; }
+    .trace-item { border: 1px solid var(--border); background: var(--bg-card); border-radius: 7px; padding: 6px 8px; margin-bottom: 5px; font-size: 11.3px; cursor: pointer; }
+    .trace-item-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-family: var(--font-mono); font-weight: 600; }
+    .trace-item-body { display: none; margin-top: 5px; padding-top: 5px; border-top: 1px dashed var(--border); font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); user-select: text; }
+    .trace-item.open .trace-item-body { display: block; }
+    .tag-mini { font-size: 10px; padding: 1px 5px; border-radius: 4px; background: var(--bg-subtle); color: var(--text-muted); }
+
+    .tbl-wrap { overflow-x: auto; }
+    table.ed-tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
+    table.ed-tbl th, table.ed-tbl td { text-align: left; padding: 12px 14px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    table.ed-tbl th { font-size: 12px; color: var(--text-muted); background: var(--bg-subtle); font-weight: 700; }
+    table.ed-tbl tr:last-child td { border-bottom: none; }
+    .jump-btn { border: 1px solid var(--accent-border); background: var(--accent-soft); color: var(--accent); border-radius: 7px; padding: 4px 10px; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+    .jump-btn:hover { background: var(--accent); color: #fff; }
+
+    .er-pills { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+    .er-pill { border: 1px solid var(--border); background: var(--bg-subtle); color: var(--text-primary); border-radius: 999px; padding: 5px 12px; font-family: var(--font-mono); font-size: 11.8px; font-weight: 600; cursor: pointer; }
+    .er-pill.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+    .er-note { background: var(--bg-subtle); border: 1px solid var(--border); border-radius: 10px; padding: 11px 14px; font-size: 13px; color: var(--text-muted); margin-top: 12px; }
+    .er-note strong { color: var(--text-primary); }
+
+    .repo-grid { display: grid; grid-template-columns: 1.15fr 1fr; gap: 16px; }
+    @media (max-width: 880px) { .repo-grid { grid-template-columns: 1fr; } }
+    .split-card { border: 1px solid var(--border); background: var(--bg-subtle); border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
+    .split-card:last-child { margin-bottom: 0; }
+    .split-k { font-family: var(--font-mono); font-size: 11px; font-weight: 700; color: var(--accent); }
+    .split-t { font-size: 13.5px; font-weight: 700; margin: 2px 0 4px; }
+    .split-d { font-size: 12.5px; color: var(--text-muted); margin: 0; }
+
+    .toast {
+      position: fixed; bottom: 20px; right: 20px; background: var(--border-strong); color: var(--bg-canvas);
+      padding: 9px 15px; border-radius: 9px; font-size: 12.8px; font-weight: 600;
+      opacity: 0; pointer-events: none; transform: translateY(8px); transition: all 0.2s ease; z-index: 60;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="#sec-workshop" class="brand">
+        <span class="brand-mark">SDE</span>
+        <span>
+          <span class="brand-title">多机可写 SDE 集群接入 · 现状诊断与架构蓝图</span>
+          <span class="brand-sub">让 MBP + Mac Mini 真正接入集群接软件开发任务（突破只读限制）</span>
+        </span>
+      </a>
+      <nav class="nav-links" aria-label="快捷导航">
+        <a href="#sec-workshop"><span class="nav-dot"></span>W0 诊断 &amp; W1–W4 拍板</a>
+        <a href="#sec-xray">01 透视台</a>
+        <a href="#sec-scenarios">02 演练场景</a>
+        <a href="#sec-er">03 契约关联图</a>
+        <a href="#sec-repo">04 改造路线</a>
+      </nav>
+      <button type="button" id="theme-toggle" class="theme-btn">
+        <span id="theme-icon">☾</span>
+        <span id="theme-label">深色</span>
+      </button>
+    </div>
+  </header>
+
+  <main>
+    <!-- SECTION 00: DIAGNOSIS + W1-W4 WORKSHOP -->
+    <section id="sec-workshop" class="sec">
+      <div class="sec-head">
+        <div>
+          <div class="sec-kicker">Workshop · 现状 4 道硬锁诊断 &amp; 多机开发集群 W1–W4 拍板台</div>
+          <h2 class="sec-title">为什么现在 MBP 和 Mac Mini 只能跑只读、接不了软件开发？</h2>
+          <p class="sec-desc"><strong>W1–W4 已全部锁定定稿</strong>：单主控 + 多台可写 Runner · 远端推 <code class="ic">hb/*</code> 分支主控评审合并 · <code class="ic">workspace_write_guard</code> + <code class="ic">PermissionPort</code> · <strong>一步到位支持远端 Orca 终端 + 已接任务留原机硬亲和（暂不做负载分层）</strong>。</p>
+        </div>
+        <span class="badge badge-teal" id="decision-progress">W1–W4 已选定 4 / 4 项（已定稿）</span>
+      </div>
+
+      <div class="card workshop-shell">
+        <div class="q-strip" id="q-strip"></div>
+        <div id="workshop-body"></div>
+      </div>
+    </section>
+
+    <!-- SECTION 01: X-RAY EXPLORER -->
+    <section id="sec-xray" class="sec">
+      <div class="sec-head">
+        <div>
+          <div class="sec-kicker">Section 01 · Distributed SDE Cluster X-Ray</div>
+          <h2 class="sec-title">多机可写开发集群双向透视台：点击任意组件穿透上下游与边界</h2>
+          <p class="sec-desc">展示“控制面集中排期与审批 + 多台 Mac（MBP / Mac Mini）并行写代码跑测试”的目标拓扑，与现有 <code class="ic">RunnerRelayHub</code>、<code class="ic">PermissionPort</code>、<code class="ic">Ledger</code> 无缝衔接。</p>
+        </div>
+        <span class="badge badge-teal">青色上游 · 靛蓝下游</span>
+      </div>
+
+      <div class="xray-grid">
+        <div class="card xray-map">
+          <div class="xray-map-head">
+            <div class="xray-map-title"><span class="xray-dot"></span>多机 SDE 开发集群拓扑（点击卡片透视）</div>
+            <div class="dep-legend">
+              <span><i class="sw" style="background:var(--accent)"></i>当前选中</span>
+              <span><i class="sw" style="background:var(--teal)"></i>上游调用方</span>
+              <span><i class="sw" style="background:var(--indigo)"></i>下游依赖</span>
+            </div>
+          </div>
+
+          <div class="zone">
+            <div class="zone-head">
+              <span class="zone-label">CONTROL PLANE · 主控节点（排期 · 审批 · 评审 · 交付）</span>
+              <span class="zone-rule">唯一状态真值 · 管 PR 合并与权限门禁</span>
+            </div>
+            <div class="chip-grid-2">
+              <button type="button" class="chip" data-id="sde_orch">
+                <div class="chip-kicker">ORCH · 多轮状态机</div>
+                <div class="chip-name">SDE 编排器（解耦本机盘）</div>
+                <div class="chip-sub">开发→评审→返工→PRDelivery 经 RunnerPort</div>
+              </button>
+              <button type="button" class="chip" data-id="relay_hub">
+                <div class="chip-kicker">HUB · 多机调度</div>
+                <div class="chip-name">RunnerRelayHub</div>
+                <div class="chip-sub">私网 TLS · 按节点令牌 · 写工作区亲和</div>
+              </button>
+            </div>
+          </div>
+
+          <div class="zone">
+            <div class="zone-head">
+              <span class="zone-label">WRITABLE NODES · 你的电脑 + Mac Mini 算力池</span>
+              <span class="zone-rule">跑可写 worker_service · 多槽位 · 独立 worktree</span>
+            </div>
+            <div class="chip-grid-2">
+              <button type="button" class="chip" data-id="mm5_node">
+                <div class="chip-kicker">NODE 01 · 常驻主力</div>
+                <div class="chip-name">Mac Mini (always_on)</div>
+                <div class="chip-sub">多槽位可写 · 优先接新 SDE 开发任务</div>
+              </button>
+              <button type="button" class="chip" data-id="mbp_node">
+                <div class="chip-kicker">NODE 02 · 随身算力</div>
+                <div class="chip-name">你的 MacBook Pro</div>
+                <div class="chip-sub">可写 + 可选 Orca 终端 · 开盖自动并网</div>
+              </button>
+            </div>
+          </div>
+
+          <div class="zone">
+            <div class="zone-head">
+              <span class="zone-label">NODE RUNTIME · 可写节点核心组件（突破只读锁）</span>
+              <span class="zone-rule">从 agent_service 只读锁升级为 worker_service</span>
+            </div>
+            <div class="chip-grid-2">
+              <button type="button" class="chip" data-id="worker_svc">
+                <div class="chip-kicker">SERVICE · 节点入口</div>
+                <div class="chip-name">runner.worker_service</div>
+                <div class="chip-sub">放开 Edit/Write/Bash · 多槽 · hb-* 写 worktree</div>
+              </button>
+              <button type="button" class="chip" data-id="write_guard">
+                <div class="chip-kicker">GUARD · 写权限守卫</div>
+                <div class="chip-name">workspace_write_guard</div>
+                <div class="chip-sub">路径锁死 hb-* · Bash 走 PermissionPort 门禁</div>
+              </button>
+            </div>
+          </div>
+
+          <div class="zone ambient">
+            <div class="zone-head">
+              <span class="zone-label">DELIVERY &amp; SECURITY · 代码回流与凭据边界</span>
+              <span class="zone-rule">远端不持合并权 · 账本统一记真实执行机</span>
+            </div>
+            <div class="chip-grid-2">
+              <button type="button" class="chip" data-id="git_sync">
+                <div class="chip-kicker">SYNC · 分支/Bundle 交付</div>
+                <div class="chip-name">分支推送 / Bundle 回传</div>
+                <div class="chip-sub">远端产出提交 → 评审与 PRDelivery 统一闭环</div>
+              </button>
+              <button type="button" class="chip" data-id="ledger_ops">
+                <div class="chip-kicker">AMBIENT · 账本与回放</div>
+                <div class="chip-name">Observability / Ledger</div>
+                <div class="chip-sub">记录 mm5 / mbp 节点耗时、工具审批与日志</div>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card inspector">
+          <div class="insp-top">
+            <div>
+              <div class="insp-kicker" id="insp-kicker"></div>
+              <h3 class="insp-title" id="insp-title"></h3>
+              <p class="insp-purpose" id="insp-purpose"></p>
+            </div>
+            <span class="badge" id="insp-style"></span>
+          </div>
+          <div class="tabs" role="tablist">
+            <button type="button" class="tab-btn active" data-tab="arch">架构透视</button>
+            <button type="button" class="tab-btn" data-tab="code">现状与改造点</button>
+            <button type="button" class="tab-btn" data-tab="change">演进与权衡</button>
+            <button type="button" class="tab-btn" data-tab="scenarios">演练场景</button>
+          </div>
+          <div id="insp-body"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 02: SCENARIOS -->
+    <section id="sec-scenarios" class="sec">
+      <div class="sec-head">
+        <div>
+          <div class="sec-kicker">Section 02 · Multi-Machine SDE Runtime Scenarios</div>
+          <h2 class="sec-title">多机软件开发运行场景清单</h2>
+          <p class="sec-desc">点击右侧按钮跳转到 Section 01 透视台逐步演练“主控派单 → MBP/Mac Mini 写代码 → 评审返工 → PR 合并”。</p>
+        </div>
+      </div>
+      <div class="card tbl-wrap">
+        <table class="ed-tbl">
+          <thead>
+            <tr>
+              <th>编号</th>
+              <th>场景名称</th>
+              <th>涉及组件</th>
+              <th>核心验证点</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="scenarios-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- SECTION 03: ER DIAGRAM -->
+    <section id="sec-er" class="sec">
+      <div class="sec-head">
+        <div>
+          <div class="sec-kicker">Section 03 · Multi-Machine SDE Key-Reference Diagram</div>
+          <h2 class="sec-title">多机开发关键键关联图（按 Key 高亮）</h2>
+          <p class="sec-desc">把“谁在写代码（runner_id）”、“写到哪个提交（head_sha）”、“哪台机有目录（work_key）”与“谁来评审合并”干净串起来。</p>
+        </div>
+      </div>
+      <div class="card" style="padding:18px 20px;">
+        <div class="er-pills" id="er-pills">
+          <button type="button" class="er-pill active" data-er="all">全部关联</button>
+          <button type="button" class="er-pill" data-er="work_key">work_key · 写目录亲和</button>
+          <button type="button" class="er-pill" data-er="runner_id">runner_id · MBP / Mac Mini</button>
+          <button type="button" class="er-pill" data-er="commit">branch &amp; head_sha · 跨机评审交付</button>
+          <button type="button" class="er-pill" data-er="tool_gate">tool.authorize · 写工具门禁</button>
+        </div>
+        <div style="overflow-x:auto;">
+          <svg id="er-svg" viewBox="0 0 960 385" role="img" aria-label="多机 SDE 关键键关联图"></svg>
+        </div>
+        <div class="er-note" id="er-note"></div>
+      </div>
+    </section>
+
+    <!-- SECTION 04: ROADMAP -->
+    <section id="sec-repo" class="sec">
+      <div class="sec-head">
+        <div>
+          <div class="sec-kicker">Section 04 · Minimal Unblocking Roadmap</div>
+          <h2 class="sec-title">从“只读节点”升级到“多机可写 SDE 集群”的最小改造路线</h2>
+          <p class="sec-desc">不需要推倒重来：现有 <code class="ic">RunnerRelayHub</code>、私网 TLS、按节点令牌、<code class="ic">tool_gate</code> 和 <code class="ic">WorktreeManager</code> 底座都已就位，只需解开 3 层锁。</p>
+        </div>
+      </div>
+      <div class="repo-grid">
+        <div class="card" style="padding:16px 18px;">
+          <div class="code-meta">涉及改造的文件清单（基于 main 8c3ec09）</div>
+          <pre class="code-box">hibernaut/
+├── src/runner/
+│   ├── worker_service.py            # [新增] 可写多槽节点服务入口（替代只读 agent_service）
+│   ├── workspace_guard.py           # [扩展] 新增 workspace_write_refusal（锁死 hb-* + Bash 守卫）
+│   ├── orca_terminal.py             # [迁入] 一步到位迁入 Orca 可见终端驱动，支持 interactive=true
+│   └── worktree.py                  # [扩展] 支持跑完提交并推送受限 hb/* 分支上报 head_sha
+├── src/agent_runtime/
+│   ├── adapters/executor_cli/
+│   │   └── sde.py                   # [解耦] 开发轮执行口切至 RunnerPort，评审与 PRDelivery 留主控
+│   ├── adapters/runner_bridge.py    # [扩展] 写任务已绑定原机离线保 pending 等重连（暂不做负载分层）
+│   └── app/bootstrap.py             # [扩展] [runner] 支持把 sde 角色执行器切到多机集群
+└── deploy/runner/
+    └── WRITABLE.md                  # [新增] MBP + Mac Mini 可写节点部署与令牌配置指南</pre>
+        </div>
+        <div class="card" style="padding:16px 18px;">
+          <div class="code-meta">三步渐进落地（每步独立可验收）</div>
+          <div class="split-card">
+            <div class="split-k">PHASE 1 · 解锁可写节点</div>
+            <div class="split-t">新增 <code class="ic">runner.worker_service</code> + <code class="ic">workspace_write_guard</code></div>
+            <p class="split-d">让 Mac Mini 和 MBP 可以接可写任务（多槽位、`Edit/Write/Bash`、本地 `hb-*` worktree 写提交），全程经 <code class="ic">tool_gate</code> 授权。</p>
+          </div>
+          <div class="split-card">
+            <div class="split-k">PHASE 2 · 打通代码回流与交付</div>
+            <div class="split-t">远端提交 → 独立评审 → <code class="ic">PRDelivery</code> 闭环</div>
+            <p class="split-d">按 W2 拍板方案（推受限 `hb/*` 分支或回传 `git bundle`），让评审者和主控交付拿得到远端写出的代码。</p>
+          </div>
+          <div class="split-card">
+            <div class="split-k">PHASE 3 · 接入 SDE 角色与双机调度</div>
+            <div class="split-t"><code class="ic">SDEExecutor</code> 切走 <code class="ic">RunnerPort</code> + 节点亲和/标签策略</div>
+            <p class="split-d">在 <code class="ic">hibernaut.toml</code> 声明 Mac Mini（常驻优先）与 MBP（随身算力），实现真正的多机并行软件开发。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const QUESTIONS = [
+      {
+        id: 'w0',
+        code: 'W0',
+        title: '现状诊断：4 道硬锁',
+        isDiag: true,
+        summary: '当前 main (8c3ec09) 的 Runner 底座其实已经支持写 worktree 和工具审批，但上层为了先稳妥跑通只读试点，人为加了 4 道硬锁，把 MBP 和 Mac Mini 困在了“只读查询”。',
+        caption: '看清这 4 道锁的位置后，右侧 W1–W4 就是按顺序拆锁的 4 个关键决策。',
+        svg: `
+          <svg viewBox="0 0 860 278" role="img" aria-label="现状 4 道硬锁诊断图">
+            <rect x="10" y="10" width="840" height="258" rx="11" fill="var(--bg-card)" stroke="var(--rose-border)" stroke-width="1.5"/>
+            <text x="24" y="34" font-size="12" font-weight="700" font-family="var(--font-mono)" fill="var(--rose)">现状代码核查（main 8c3ec09）：为什么 MBP 和 Mac Mini 现在接不到软件开发任务？</text>
+
+            <!-- Lock 1 -->
+            <rect x="24" y="50" width="396" height="94" rx="9" fill="var(--rose-soft)" stroke="var(--rose-border)"/>
+            <text x="38" y="72" font-size="11.8" font-weight="700" fill="var(--rose)">硬锁 1 · 节点入口写死了只读 + 单槽</text>
+            <text x="38" y="92" font-size="10.5" font-family="var(--font-mono)" fill="var(--text-primary)">src/runner/agent_service.py</text>
+            <text x="38" y="110" font-size="10.8" fill="var(--text-muted)">强制 readonly_only=true、max_concurrent=1</text>
+            <text x="38" y="128" font-size="10.8" fill="var(--text-muted)">CLI 写死 --tools Read,Grep,Glob（无 Edit/Write/Bash）</text>
+
+            <!-- Lock 2 -->
+            <rect x="440" y="50" width="396" height="94" rx="9" fill="var(--rose-soft)" stroke="var(--rose-border)"/>
+            <text x="454" y="72" font-size="11.8" font-weight="700" fill="var(--rose)">硬锁 2 · SDEExecutor 绕开了 RunnerPort</text>
+            <text x="454" y="92" font-size="10.5" font-family="var(--font-mono)" fill="var(--text-primary)">adapters/executor_cli/sde.py + app/bootstrap.py</text>
+            <text x="454" y="110" font-size="10.8" fill="var(--text-muted)">[runner] 目前只替换普通 LocalCLIExecutor，明确跳过 SDE</text>
+            <text x="454" y="128" font-size="10.8" fill="var(--text-muted)">SDE 直接读本机盘跑 claude_code / orca / PRDelivery</text>
+
+            <!-- Lock 3 -->
+            <rect x="24" y="158" width="396" height="94" rx="9" fill="var(--amber-soft)" stroke="var(--amber-border)"/>
+            <text x="38" y="180" font-size="11.8" font-weight="700" fill="var(--amber)">硬锁 3 · 跨机代码回流与交付未打通</text>
+            <text x="38" y="200" font-size="10.5" font-family="var(--font-mono)" fill="var(--text-primary)">PRDelivery / CoderReviewerExecutor</text>
+            <text x="38" y="218" font-size="10.8" fill="var(--text-muted)">远端机写完提交在它自己盘上，主控机读不到它的 diff</text>
+            <text x="38" y="236" font-size="10.8" fill="var(--text-muted)">尚未定义是“远端推 hb/* 分支”还是“回传 git bundle”</text>
+
+            <!-- Lock 4 -->
+            <rect x="440" y="158" width="396" height="94" rx="9" fill="var(--amber-soft)" stroke="var(--amber-border)"/>
+            <text x="454" y="180" font-size="11.8" font-weight="700" fill="var(--amber)">硬锁 4 · 节点离线 60s 失败 &amp; 缺常驻优先级</text>
+            <text x="454" y="200" font-size="10.5" font-family="var(--font-mono)" fill="var(--text-primary)">docs/runner.md §7 (node_wait_seconds = 60)</text>
+            <text x="454" y="218" font-size="10.8" fill="var(--text-muted)">节点离线超 60s 直接失败；未区分常驻 Mac Mini 与会合盖的 MBP</text>
+            <text x="454" y="236" font-size="10.8" fill="var(--text-muted)">且远端尚未决定是全 headless 还是支持本机 Orca 终端</text>
+          </svg>
+        `,
+        options: [
+          {
+            key: 'INFO',
+            badge: '好消息',
+            title: '底层 70% 基础设施已经跑通，不需要重做底座',
+            points: [
+              '<strong>已有现成能力</strong>：<code class="ic">RunnerRelayHub</code>（私网 TLS + 按节点令牌）、<code class="ic">WorktreeManager</code>（写 worktree + 三道保险）、<code class="ic">tool_gate</code>（逐次工具审批）、<code class="ic">[runner.local]</code>（远端单不占本机槽）与 <code class="ic">Ledger</code> 均已在 <code class="ic">main</code> 跑通。',
+              '<strong>接下来只需拍板 W1–W4</strong>：确定集群形态后，就能精准拆掉这 4 道锁。'
+            ]
+          }
+        ]
+      },
+      {
+        id: 'w1',
+        code: 'W1',
+        title: '多机开发集群形态（最核心）',
+        summary: '要让你的 MBP 和 Mac Mini 都能接软件开发任务，有 3 条完全不同的工程路径，请先拍板走哪一条：',
+        caption: '方案 A 是我们原先设计的“单控制面 + 多台可写 Runner”；方案 C 则是“多台独立 HB 节点连同一 Switchboard/Taskboard 抢单”。',
+        svg: `
+          <svg viewBox="0 0 860 282" role="img" aria-label="W1 多机开发集群三种形态对比图">
+            <!-- Plan A -->
+            <rect x="10" y="8" width="840" height="82" rx="10" fill="var(--bg-card)" stroke="var(--teal-border)" stroke-width="1.5"/>
+            <text x="24" y="29" font-size="11.8" font-weight="700" font-family="var(--font-mono)" fill="var(--teal)">方案 A（薄 Runner 集群 · 推荐）· 单 HB 主控编排 SDE，MBP / Mac Mini 跑可写 worker_service 接单</text>
+            <text x="24" y="50" font-size="11" fill="var(--text-primary)">主控机管任务队列、评审回路、审批与 PR 合并 → 经 RunnerRelayHub 派发可写 Run 给 Mac Mini / MBP</text>
+            <text x="24" y="70" font-size="10.5" fill="var(--text-muted)">优点：一个大脑统一管状态、账本、权限与槽位，最贴合蓝图；代价：需把 sde.py 的执行口切到 RunnerPort。</text>
+
+            <!-- Plan B -->
+            <rect x="10" y="100" width="840" height="82" rx="10" fill="var(--bg-card)" stroke="var(--indigo-border)" stroke-width="1.3"/>
+            <text x="24" y="121" font-size="11.8" font-weight="700" font-family="var(--font-mono)" fill="var(--indigo)">方案 B（最快见效 · 过渡期）· 先解锁可写 worker_service 跑普通编码 Agent，SDE 重回路暂留主控</text>
+            <text x="24" y="142" font-size="11" fill="var(--text-primary)">不改 sde.py，先让 MBP / Mac Mini 接 [runner] executors 里的可写 claude/grok 开发单（写代码 + 跑测试）</text>
+            <text x="24" y="162" font-size="10.5" fill="var(--text-muted)">优点：1 个 PR 就能立刻让 Mac Mini 写代码；缺点：带自动评审+PRDelivery 的 sde 角色还不能跑在远端机上。</text>
+
+            <!-- Plan C -->
+            <rect x="10" y="192" width="840" height="82" rx="10" fill="var(--bg-card)" stroke="var(--amber-border)" stroke-width="1.3"/>
+            <text x="24" y="213" font-size="11.8" font-weight="700" font-family="var(--font-mono)" fill="var(--amber)">方案 C（多 HB 自治节点）· MBP 和 Mac Mini 各自跑完整 HB，连公网 Switchboard + Taskboard 分工</text>
+            <text x="24" y="234" font-size="11" fill="var(--text-primary)">不经 RunnerPort：每台 Mac 用自己的原生 SDEExecutor + Orca 终端 + PRDelivery，按项目或 Inbox 分流</text>
+            <text x="24" y="254" font-size="10.5" fill="var(--text-muted)">优点：零改造 sde.py，两台机都能原生开 Orca 终端；缺点：运维多套 HB 实例、无法细粒度跨机共用同一项目队列。</text>
+          </svg>
+        `,
+        options: [
+          {
+            key: 'A',
+            badge: '推荐',
+            title: '方案 A：单主控 + 多台可写 Runner（完整拆解 SDE）',
+            points: [
+              '<strong>统一大脑</strong>：审批、账本、槽位、权限策略全收口在主控机，MBP / Mac Mini 纯做可写算力节点。',
+              '<strong>跨项目复用</strong>：未来 Workshop 或新 VPS 直接接同一套 <code class="ic">worker_service</code>。'
+            ]
+          },
+          {
+            key: 'B',
+            badge: '快路径',
+            title: '方案 B：先跑通可写 worker_service，再迁 SDE',
+            points: [
+              '<strong>两步走最稳</strong>：PR 1 先解锁可写节点跑普通编码任务；PR 2 再把 <code class="ic">sde.py</code> 切过来（本质是方案 A 的分步落地）。'
+            ]
+          },
+          {
+            key: 'C',
+            badge: '替代架构',
+            title: '方案 C：每台 Mac 跑独立 HB，靠 Switchboard/Taskboard 分工',
+            points: [
+              '<strong>零改造现有 SDE + Orca</strong>：两台机立刻满血跑完整开发/评审/PR，但两台机按项目切分、状态库独立。'
+            ]
+          }
+        ]
+      },
+      {
+        id: 'w2',
+        code: 'W2',
+        title: '远端写完代码怎么评审与交 PR',
+        summary: '如果走单主控 + 远端可写节点（方案 A/B），代码提交在 Mac Mini / MBP 的磁盘上，主控机怎么做独立评审与 PRDelivery？',
+        caption: '核心取舍：远端机要不要有“推 `hb/*` 临时分支”的受限写权限？',
+        svg: `
+          <svg viewBox="0 0 860 250" role="img" aria-label="W2 远端代码回流与交付对比图">
+            <rect x="10" y="10" width="840" height="114" rx="11" fill="var(--bg-card)" stroke="var(--teal-border)" stroke-width="1.5"/>
+            <text x="24" y="33" font-size="12" font-weight="700" font-family="var(--font-mono)" fill="var(--teal)">方案 A（推荐 · 零额外传输）· 远端节点把任务分支推到远端 hb/*，主控拉分支做评审与 PRDelivery</text>
+            <rect x="24" y="48" width="246" height="62" rx="8" fill="var(--teal-soft)" stroke="var(--teal-border)"/>
+            <text x="38" y="70" font-size="11.5" font-weight="700" fill="var(--teal)">1. Mac Mini / MBP 写代码</text>
+            <text x="38" y="90" font-size="10.5" fill="var(--text-primary)">本地 commit + 跑测试</text>
+            <text x="38" y="104" font-size="10.2" font-family="var(--font-mono)" fill="var(--text-muted)">push hb/issue-42 (非强推)</text>
+
+            <rect x="292" y="48" width="260" height="62" rx="8" fill="var(--bg-subtle)" stroke="var(--border)"/>
+            <text x="306" y="70" font-size="11.5" font-weight="700" fill="var(--text-primary)">2. 任意在线节点独立评审</text>
+            <text x="306" y="90" font-size="10.5" fill="var(--text-muted)">fetch hb/issue-42 算真实 diff</text>
+            <text x="306" y="104" font-size="10.2" fill="var(--text-muted)">不依赖原开发机持续在线</text>
+
+            <rect x="574" y="48" width="260" height="62" rx="8" fill="var(--indigo-soft)" stroke="var(--indigo-border)"/>
+            <text x="588" y="70" font-size="11.5" font-weight="700" fill="var(--indigo)">3. 主控 PRDelivery 统一发布</text>
+            <text x="588" y="90" font-size="10.5" fill="var(--text-primary)">开 PR / 等 CI / 合并 main</text>
+            <text x="588" y="104" font-size="10.2" fill="var(--text-muted)">远端节点绝不持有合并权限</text>
+
+            <rect x="10" y="138" width="840" height="98" rx="11" fill="var(--bg-card)" stroke="var(--border)"/>
+            <text x="24" y="161" font-size="12" font-weight="700" font-family="var(--font-mono)" fill="var(--amber)">方案 B（极致零凭据）· 远端节点完全无 Git 写权限，跑完打 git bundle 经 Relay 回传主控机</text>
+            <rect x="24" y="174" width="810" height="48" rx="8" fill="var(--amber-soft)" stroke="var(--amber-border)"/>
+            <text x="38" y="194" font-size="11.2" font-weight="600" fill="var(--text-primary)">优点：远端节点零 GitHub 写凭据；缺点：大仓库/二进制文件 bundle 经 WS 传输偏重，且返工轮需反向同步提交</text>
+            <text x="38" y="212" font-size="10.5" fill="var(--text-muted)">适合未来不可信公网 VPS；对你自己的 Mac Mini + MBP，方案 A（只允许推 hb/* 分支）简洁得多。</text>
+          </svg>
+        `,
+        options: [
+          {
+            key: 'A',
+            badge: '推荐',
+            title: '方案 A：远端推 hb/* 任务分支，主控统一评审与合并',
+            points: [
+              '<strong>天然解耦多机</strong>：开发在 Mac Mini 写完推 <code class="ic">hb/*</code>，评审和 <code class="ic">PRDelivery</code> 随时可拉分支执行，不依赖传输大 bundle。',
+              '<strong>权限收敛</strong>：用 GitHub Ruleset / 受限凭据把远端限制在只可推 <code class="ic">hb/*</code>，严禁推 <code class="ic">main</code> 或合并 PR。'
+            ]
+          },
+          {
+            key: 'B',
+            badge: '备选',
+            title: '方案 B：远端零 Git 写权限，git bundle 经 Relay 回传',
+            points: [
+              '<strong>安全隔离最强</strong>：远端完全不能写 GitHub，但需要补 bundle 回传与返工同步协议。'
+            ]
+          }
+        ]
+      },
+      {
+        id: 'w3',
+        code: 'W3',
+        title: '可写工具（Edit / Write / Bash）安全边界',
+        summary: '一旦把 Edit / Write / Bash 放开给远端节点，如何确保 Agent 只能改本次任务的 hb-* worktree，不能乱动你电脑上的其他目录或窃取令牌？',
+        caption: '复用现有两道防线：节点侧 workspace_write_guard（硬拦截越界）+ 主控侧 PermissionPort（策略放行/审批）。',
+        svg: `
+          <svg viewBox="0 0 860 250" role="img" aria-label="W3 可写工具安全边界图解">
+            <rect x="10" y="10" width="840" height="114" rx="11" fill="var(--bg-card)" stroke="var(--teal-border)" stroke-width="1.5"/>
+            <text x="24" y="33" font-size="12" font-weight="700" font-family="var(--font-mono)" fill="var(--teal)">方案 A（推荐）· 节点 workspace_write_guard 锁死目录 + 主控 PermissionPort 审 Bash + 专用低权系统账号</text>
+
+            <rect x="24" y="48" width="252" height="62" rx="8" fill="var(--teal-soft)" stroke="var(--teal-border)"/>
+            <text x="38" y="70" font-size="11.5" font-weight="700" fill="var(--teal)">1. 文件工具硬锁 hb-*</text>
+            <text x="38" y="90" font-size="10.5" fill="var(--text-primary)">Read/Edit/Write 解析符号链接</text>
+            <text x="38" y="104" font-size="10.2" fill="var(--text-muted)">越出本次 worktree 直接节点拒</text>
+
+            <rect x="296" y="48" width="260" height="62" rx="8" fill="var(--indigo-soft)" stroke="var(--indigo-border)"/>
+            <text x="310" y="70" font-size="11.5" font-weight="700" fill="var(--indigo)">2. Bash 经 tool_gate 走主控</text>
+            <text x="310" y="90" font-size="10.5" fill="var(--text-primary)">pytest/ruff/git commit 自动放行</text>
+            <text x="310" y="104" font-size="10.2" fill="var(--text-muted)">强推/删库/未知高危命令 defer 问人</text>
+
+            <rect x="576" y="48" width="258" height="62" rx="8" fill="var(--bg-subtle)" stroke="var(--border)"/>
+            <text x="590" y="70" font-size="11.5" font-weight="700" fill="var(--text-primary)">3. 环境变量白名单</text>
+            <text x="590" y="90" font-size="10.5" fill="var(--text-muted)">沿用 CHILD_ENV_ALLOWLIST</text>
+            <text x="590" y="104" font-size="10.2" fill="var(--text-muted)">子进程读不到 Relay 令牌与密钥</text>
+
+            <rect x="10" y="138" width="840" height="98" rx="11" fill="var(--bg-card)" stroke="var(--border)"/>
+            <text x="24" y="161" font-size="12" font-weight="700" font-family="var(--font-mono)" fill="var(--amber)">方案 B · 叠加 macOS sandbox-exec / Docker 容器强隔离</text>
+            <rect x="24" y="174" width="810" height="48" rx="8" fill="var(--amber-soft)" stroke="var(--amber-border)"/>
+            <text x="38" y="194" font-size="11.2" font-weight="600" fill="var(--text-primary)">内核级拦住 Bash 里的任意文件写入，但容器内复现 macOS 工具链（Xcode / uv / 本地 CLI 订阅）配置成本高</text>
+            <text x="38" y="212" font-size="10.5" fill="var(--text-muted)">对你自己的 MBP / Mac Mini，先落方案 A，未来接公网 VPS 再加容器隔离更务实。</text>
+          </svg>
+        `,
+        options: [
+          {
+            key: 'A',
+            badge: '推荐',
+            title: '方案 A：workspace_write_guard + PermissionPort 门禁 + 白名单环境',
+            points: [
+              '<strong>直接复用已有代码</strong>：<code class="ic">tool_gate</code> 和 <code class="ic">workspace_guard.py</code> 已经跑通，只需把只读守卫扩展为写守卫 + Bash 规则。',
+              '<strong>不破坏本机开发环境</strong>：Mac Mini 和 MBP 上原有的 Python / Node / uv 工具链零配置直接用。'
+            ]
+          },
+          {
+            key: 'B',
+            badge: '备选',
+            title: '方案 B：强制 Docker / sandbox-exec 容器化执行',
+            points: [
+              '<strong>OS 级防越界最强</strong>：适合不可信机器，但在 macOS 上会导致本地工具链与订阅 CLI 难复用。'
+            ]
+          }
+        ]
+      },
+      {
+        id: 'w4',
+        code: 'W4',
+        title: '双机分工、MBP 合盖与交互方式',
+        summary: 'Mac Mini 是 7×24 常驻主机，你的 MBP 会移动和合盖：新开发任务怎么分配，以及远端开发需不需要开可见 Orca 终端？',
+        caption: '给节点打标签（always_on vs workstation）即可自然区分常驻主力与随身算力。',
+        svg: `
+          <svg viewBox="0 0 860 250" role="img" aria-label="W4 双机分工与交互方式图解">
+            <rect x="10" y="10" width="840" height="114" rx="11" fill="var(--bg-card)" stroke="var(--teal-border)" stroke-width="1.5"/>
+            <text x="24" y="33" font-size="12" font-weight="700" font-family="var(--font-mono)" fill="var(--teal)">方案 A（推荐）· 远端开发默认 headless，按节点标签：常驻 Mac Mini 优先接单，MBP 做弹性扩容</text>
+
+            <rect x="24" y="48" width="256" height="62" rx="8" fill="var(--teal-soft)" stroke="var(--teal-border)"/>
+            <text x="38" y="70" font-size="11.5" font-weight="700" fill="var(--teal)">Mac Mini (tier=always_on)</text>
+            <text x="38" y="90" font-size="10.5" fill="var(--text-primary)">多槽位（如 2–3 槽），接默认后台 SDE</text>
+            <text x="38" y="104" font-size="10.2" fill="var(--text-muted)">7×24 在线，不因合盖中断任务</text>
+
+            <rect x="298" y="48" width="256" height="62" rx="8" fill="var(--indigo-soft)" stroke="var(--indigo-border)"/>
+            <text x="312" y="70" font-size="11.5" font-weight="700" fill="var(--indigo)">MBP (tier=workstation)</text>
+            <text x="312" y="90" font-size="10.5" fill="var(--text-primary)">Mac Mini 满载或任务显式指定时接单</text>
+            <text x="312" y="104" font-size="10.2" fill="var(--text-muted)">合盖离线后该 work_key 暂停等待重连</text>
+
+            <rect x="572" y="48" width="262" height="62" rx="8" fill="var(--bg-subtle)" stroke="var(--border)"/>
+            <text x="586" y="70" font-size="11.5" font-weight="700" fill="var(--text-primary)">headless 日志回传</text>
+            <text x="586" y="90" font-size="10.5" fill="var(--text-muted)">远端不强依赖 Orca 桌面窗口</text>
+            <text x="586" y="104" font-size="10.2" fill="var(--text-muted)">需要人工介入时走飞书/Outbox 审批</text>
+
+            <rect x="10" y="138" width="840" height="98" rx="11" fill="var(--bg-card)" stroke="var(--border)"/>
+            <text x="24" y="161" font-size="12" font-weight="700" font-family="var(--font-mono)" fill="var(--amber)">方案 B · 远端节点同步支持本机 Orca 可见终端（人在哪台机前就能直接插手）</text>
+            <rect x="24" y="174" width="810" height="48" rx="8" fill="var(--amber-soft)" stroke="var(--amber-border)"/>
+            <text x="38" y="194" font-size="11.2" font-weight="600" fill="var(--text-primary)">体验最顺手（尤其在自己 MBP 上能直接看到 Agent 干活），但需额外把 orca.py 终端驱动迁入 src/runner/</text>
+            <text x="38" y="212" font-size="10.5" fill="var(--text-muted)">可先落方案 A（headless 跑通多机开发），后续再增量给 MBP 节点加上 Orca 交互驱动。</text>
+          </svg>
+        `,
+        options: [
+          {
+            key: 'A',
+            badge: '推荐',
+            title: '方案 A：远端默认 headless + Mac Mini 常驻优先，MBP 弹性扩容',
+            points: [
+              '<strong>最快上线</strong>：不用等 Orca 终端驱动迁入，Mac Mini 和 MBP 立刻都能接可写开发单。',
+              '<strong>防合盖断活</strong>：默认新开发任务优先打给常驻 Mac Mini，MBP 仅在满载或显式指定时承接。'
+            ]
+          },
+          {
+            key: 'B',
+            badge: '已定稿',
+            title: '方案 B（已锁定）：一步到位迁入 Orca 可见终端 + 已接任务硬亲和留原机',
+            points: [
+              '<strong>可视化接管一步到位</strong>：把 <code class="ic">orca.py</code> 终端驱动迁入 <code class="ic">src/runner/</code>，派到 MBP / Mac Mini 的 SDE 任务均支持在目标机开 Orca 终端随时人工接管。',
+              '<strong>已接任务留原机</strong>：建目录后严格硬亲和原节点（离线保 <code class="ic">pending</code> 等重连续跑），暂不引入复杂负载/常驻标签分层。'
+            ]
+          }
+        ]
+      }
+    ];
+
+    const MODULES = {
+      sde_orch: {
+        kicker: 'ORCH · 控制面多轮编排',
+        title: 'SDE 编排器（解耦本机盘）',
+        style: '控制面状态机',
+        purpose: '保留开发→评审→返工→PRDelivery 状态机与 Suspend 检查点，但把“跑一次开发”和“跑一次评审”改成调用 RunnerPort。',
+        upstream: [],
+        downstream: ['relay_hub', 'git_sync', 'ledger_ops'],
+        rules: [
+          '不再假定代码 worktree 一定在主控机本地磁盘上。',
+          '审批挂起（Suspend）时立即释放远端 Runner 槽位，不空占 MBP / Mac Mini 算力。'
+        ],
+        codeMeta: '现状 sde.py vs 目标解耦',
+        code: `# 现状：sde.py 直接调用本机 run_claude_code(workdir) + 本机 git diff
+# 目标：sde.py 调 runner_port.run(RunRequest(readonly=False, ...))
+#       拿到 RunResult(worktree_ref.branch, head_sha) 后驱动评审与 PRDelivery`,
+        changes: [{ when: '新增第 3 台执行机（如 Linux VPS）', action: 'SDE 编排器零改动，自动享受新增算力。' }]
+      },
+      relay_hub: {
+        kicker: 'HUB · 多机调度与亲和',
+        title: 'RunnerRelayHub',
+        style: '已有底座（扩展路由）',
+        purpose: '现已支持私网 TLS、按节点令牌与写工作区串行派发；新增节点标签优先级（always_on > workstation）与写任务离线策略。',
+        upstream: ['sde_orch'],
+        downstream: ['mm5_node', 'mbp_node'],
+        rules: [
+          '未绑定 work_key 的新写任务优先派给 always_on（Mac Mini）空闲槽位，满载再溢出到 MBP。',
+          '已绑定 work_key 的写任务严格回原节点，不双机分叉建目录。'
+        ],
+        codeMeta: 'hibernaut.toml · 节点角色标签扩展',
+        code: `[runner.nodes.mac-mini]
+token_file = "/etc/hb/mm5.token"
+address = "100.64.0.12"
+role = "always_on"     # 优先接新开发任务
+
+[runner.nodes.my-mbp]
+token_file = "/etc/hb/mbp.token"
+address = "100.64.0.15"
+role = "workstation"   # 满载扩容或显式指定`,
+        changes: [{ when: '未来接入 Token 供应方路由', action: '在选节点时叠加 available_providers 交集过滤即可。' }]
+      },
+      mm5_node: {
+        kicker: 'NODE 01 · 常驻主力节点',
+        title: 'Mac Mini (always_on)',
+        style: '可写多槽节点',
+        purpose: '7×24 常驻在线的软件开发主力机，跑 worker_service（2–3 并发槽位），承接绝大多数后台 SDE 与测试任务。',
+        upstream: ['relay_hub'],
+        downstream: ['worker_svc'],
+        rules: [
+          '按项目维护独立 hb-* 写 worktree，与本机其他工作互不干扰。',
+          '远端开发单不占用主控机的 [runner.local] 槽位（PR #206 已实现）。'
+        ],
+        codeMeta: 'mm5-worker.toml 示例',
+        code: `[runner]
+runner_id = "mac-mini"
+max_concurrent = 3
+readonly_only = false
+worktree_backend = "git"`,
+        changes: [{ when: '需要更大并发', action: '直接调高 max_concurrent 并在控制面同步放宽 agent max_concurrency。' }]
+      },
+      mbp_node: {
+        kicker: 'NODE 02 · 随身弹性算力',
+        title: '你的 MacBook Pro',
+        style: '弹性可写节点',
+        purpose: '开盖连上私网即自动并入集群，既可在 Mac Mini 满载时分担开发单，也可接收你显式指定在 MBP 上跑的任务。',
+        upstream: ['relay_hub'],
+        downstream: ['worker_svc'],
+        rules: [
+          '合盖断线后安全取消在途子进程并回收进程组（已有加固），不留孤儿进程。',
+          '开盖自动重连并经 hello 上报 ready_work_keys 对账，续跑未结案目录。'
+        ],
+        codeMeta: 'mbp-worker.toml 示例',
+        code: `[runner]
+runner_id = "my-mbp"
+max_concurrent = 2
+readonly_only = false`,
+        changes: [{ when: '希望在 MBP 上边看边接管', action: '后续可为 MBP 节点启用 Orca 交互终端驱动。' }]
+      },
+      worker_svc: {
+        kicker: 'SERVICE · 解锁可写节点入口',
+        title: 'runner.worker_service',
+        style: '新增独立入口',
+        purpose: '与只读的 runner.agent_service 平行，专门面向可写软件开发节点：支持多槽位、Edit/Write/Bash 工具与 hb-* 写 worktree。',
+        upstream: ['mm5_node', 'mbp_node'],
+        downstream: ['write_guard', 'git_sync'],
+        rules: [
+          '保留 runner.agent_service 的严格只读定位不变，避免破坏已有只读查询节点的安全契约。',
+          '每次启动仍坚持 CHILD_ENV_ALLOWLIST 环境变量白名单，子进程零长期密钥。'
+        ],
+        codeMeta: 'python -m runner.worker_service --config worker.toml',
+        code: `# 对比 agent_service.py：
+# - readonly_only = false（允许建 hb-* 写 worktree）
+# - max_concurrent >= 1（支持多槽并行开发）
+# - tools = Read,Grep,Glob,Edit,Write,MultiEdit,Bash
+# - tool_guard = workspace_write_refusal`,
+        changes: [{ when: '接入 grok / codex 等其他开发 CLI', action: '在 worker_service 的 [executors.*] 放开对应 driver 模板即可。' }]
+      },
+      write_guard: {
+        kicker: 'GUARD · 写权限双保险',
+        title: 'workspace_write_guard',
+        style: '节点 + 主控双门禁',
+        purpose: '在节点侧把 Edit/Write/Read 路径死锁在本次 hb-* worktree 内，并把 Bash 命令全部送交主控 PermissionPort 审定。',
+        upstream: ['worker_svc'],
+        downstream: [],
+        rules: [
+          '解析符号链接后越出本次 worktree 的任何文件读写直接节点拒，根本不到主控。',
+          'Bash 禁止 git push --force、gh pr merge 等高危指令；未知危险命令走 defer 审批卡。'
+        ],
+        codeMeta: 'src/runner/workspace_guard.py · 写守卫扩展',
+        code: `WORKSPACE_WRITE_TOOLS = ("Read", "Grep", "Glob", "Edit", "Write", "MultiEdit", "Bash")
+# 1. 文件类工具：校验 file_path 规范化后位于 workdir 内
+# 2. Bash：经 tool.authorize 帧交由 HB PermissionPort.check() 裁决`,
+        changes: [{ when: '上公网不可信 VPS', action: '在 write_guard 外再套一层 Docker / bubblewrap 容器隔离。' }]
+      },
+      git_sync: {
+        kicker: 'SYNC · 跨机代码回流',
+        title: '分支推送 / Bundle 回传',
+        style: '交付闭环桥',
+        purpose: '解决“代码写在 Mac Mini 盘上、评审和 PRDelivery 在主控机”的跨机可见性问题。',
+        upstream: ['sde_orch', 'worker_svc'],
+        downstream: [],
+        rules: [
+          '推荐（W2-A）：远端节点开发提交后推 hb/<task> 到远端仓库（受限凭据禁推 main），评审与主控拉分支闭环。',
+          '备选（W2-B）：远端节点零 Git 写凭据，导出 git bundle 经 Relay 回传主控机。'
+        ],
+        codeMeta: 'RunResult.worktree_ref 契约字段（已存在）',
+        code: `"worktree_ref": {
+  "work_key": "github:kun-g/hibernaut#210",
+  "branch": "hb/issue-210",
+  "head_sha": "a1b2c3d4...",
+  "dirty": false
+}`,
+        changes: [{ when: '任务结案且 PR 已合并', action: '主控传 merged_head_sha 调 reclaim_workspace 回收远端 hb-* 目录。' }]
+      },
+      ledger_ops: {
+        kicker: 'AMBIENT · 全集群可观测',
+        title: 'Observability / Ledger',
+        style: '已有底座',
+        purpose: '统一记录每轮开发与评审实际落在 mac-mini 还是 my-mbp、耗时、失败分类与节点日志引用。',
+        upstream: ['sde_orch'],
+        downstream: [],
+        rules: [
+          '已由 PR #70/#72 打通 RunTelemetry 与 RunCancelled，多机开发天然复用，零重复建设。'
+        ],
+        codeMeta: 'RunRecord 追踪字段',
+        code: `runner_id = "mac-mini" | "my-mbp"
+log_ref   = "=== runner log === path=... sha256=..."`,
+        changes: [{ when: '查看双机算力负载', action: '直接由现有 src/dashboard 按 runner_id 聚合展示。' }]
+      }
+    };
+
+    const SCENARIOS = [
+      {
+        id: 'mm5_sde',
+        code: '01',
+        name: '新 SDE 开发单自动派发常驻 Mac Mini → 评审 → 主控开 PR',
+        mods: ['sde_orch', 'relay_hub', 'mm5_node', 'worker_svc', 'write_guard', 'git_sync'],
+        verify: '主控不占本机槽，Mac Mini 隔离写代码并推 hb/*，评审与 PRDelivery 无缝闭环',
+        steps: [
+          { step: 'STEP 00', title: '主控路由选中 Mac Mini', mod: 'relay_hub', desc: '收到新 SDE 任务，Mac Mini 标 always_on 且有空槽，自动选中并写入亲和表。', items: [{ kind: '选机', title: 'select_node -> mac-mini', body: 'role="always_on", available_slots=3' }] },
+          { step: 'STEP 01', title: 'Mac Mini 写代码 + 跑测试', mod: 'worker_svc', desc: '建 hb-issue-210 worktree，Edit/Write 锁目录，Bash 跑 pytest 经 tool_gate 放行。', items: [{ kind: '守卫', title: 'workspace_write_guard', body: 'Edit/Write 限 hb-issue-210\npytest -> PermissionPort=allow' }] },
+          { step: 'STEP 02', title: '推送分支 & 回传 head_sha', mod: 'git_sync', desc: '提交本地改动并推送 hb/issue-210，RunResult 带回 head_sha 与测试证据。', items: [{ kind: '回流', title: 'worktree_ref', body: 'branch="hb/issue-210"\nhead_sha="9c8d7e..."' }] },
+          { step: 'STEP 03', title: '独立评审 + PRDelivery 合并', mod: 'sde_orch', desc: '评审拉 hb/issue-210 审完给 pass，主控 PRDelivery 开 PR、等 CI 并合并。', items: [{ kind: '交付', title: 'PRDelivery -> merged', body: '随后传 merged_head_sha 回收 Mac Mini 目录' }] }
+        ]
+      },
+      {
+        id: 'mbp_overflow',
+        code: '02',
+        name: 'Mac Mini 满载 → 自动溢出到开盖的 MBP 并行开发',
+        mods: ['relay_hub', 'mm5_node', 'mbp_node', 'ledger_ops'],
+        verify: '双机真正形成算力池，主控本机槽位零占用',
+        steps: [
+          { step: 'STEP 00', title: 'Mac Mini 3 槽全满', mod: 'mm5_node', desc: '3 个并发 SDE 任务占满 Mac Mini，第 4 个新任务到达。', items: [{ kind: '槽位', title: 'mac-mini available=0', body: '触发溢出选机' }] },
+          { step: 'STEP 01', title: '溢出派发到 MBP', mod: 'mbp_node', desc: '你的 MBP 在线且有空槽，自动接下第 4 单，账本记 runner_id="my-mbp"。', items: [{ kind: '并网', title: 'select_node -> my-mbp', body: '双机合计 5 并发，主控零负载' }] }
+        ]
+      },
+      {
+        id: 'mbp_lid_close',
+        code: '03',
+        name: 'MBP 开发中途合盖离线 → 安全回收进程 → 开盖续跑',
+        mods: ['mbp_node', 'relay_hub', 'sde_orch'],
+        verify: '不留孤儿进程、不跨机分叉建目录、开盖无缝续接',
+        steps: [
+          { step: 'STEP 00', title: 'MBP 合盖断线', mod: 'mbp_node', desc: 'Agent 检测到断线，取消在途 Run 并杀进程组回收；主控保留 work_key → my-mbp 亲和。', items: [{ kind: '防分叉', title: '写亲和锁定 my-mbp', body: '绝不把同一 work_key 错派给 Mac Mini' }] },
+          { step: 'STEP 01', title: '开盖重连对账续跑', mod: 'relay_hub', desc: 'MBP 重连上报 ready_work_keys，主控按原 hb-* 目录与 --resume 接着干完。', items: [{ kind: '续接', title: 'hello 对账 + resume', body: '本地已写代码零丢失' }] }
+        ]
+      },
+      {
+        id: 'guard_block',
+        code: '04',
+        name: '远端 Agent 尝试越界改宿主机文件或强推 → 双门禁拦截',
+        mods: ['worker_svc', 'write_guard', 'sde_orch'],
+        verify: '放开写能力不等于放开整台电脑，越界零容忍',
+        steps: [
+          { step: 'STEP 00', title: '尝试编辑 ~/.zshrc', mod: 'write_guard', desc: 'workspace_write_guard 发现目标路径不在本次 hb-* 内，当场拒绝。', items: [{ kind: '节点拒', title: 'path outside worktree', body: '未触碰宿主机任何个人文件' }] },
+          { step: 'STEP 01', title: '尝试 git push --force', mod: 'sde_orch', desc: 'Bash 经 tool_gate 发主控 PermissionPort，命中高危规则返回 block/defer。', items: [{ kind: '主控拒', title: 'PermissionPort=block', body: '阻断破坏性 git 操作' }] }
+        ]
+      }
+    ];
+
+    let activeQId = 'w4';
+    const DECISIONS = { w1: 'A', w2: 'A', w3: 'A', w4: 'B' };
+
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.add('show');
+      clearTimeout(window.__toastTimer);
+      window.__toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+    }
+
+    function updateProgressBadge() {
+      const pickable = QUESTIONS.filter(q => !q.isDiag);
+      const done = pickable.filter(q => DECISIONS[q.id]).length;
+      const badge = document.getElementById('decision-progress');
+      badge.textContent = `W1–W4 已选定 ${done} / ${pickable.length} 项`;
+      badge.className = done === pickable.length ? 'badge badge-teal' : 'badge badge-accent';
+    }
+
+    function renderWorkshop() {
+      const qStrip = document.getElementById('q-strip');
+      qStrip.innerHTML = QUESTIONS.map(q => {
+        const isAct = q.id === activeQId;
+        const picked = DECISIONS[q.id];
+        let stCls = '';
+        let stTxt = '待拍板';
+        if (q.isDiag) { stCls = 'diag'; stTxt = '现状诊断'; }
+        else if (picked) { stCls = 'done'; stTxt = `已选 ${picked}`; }
+        else if (isAct) { stCls = 'now'; stTxt = '当前讨论'; }
+        return `
+          <button type="button" class="q-tab ${isAct ? 'active' : ''}" data-qid="${q.id}">
+            <div class="q-tab-top">
+              <span>${q.code}</span>
+              <span class="q-status ${stCls}">${stTxt}</span>
+            </div>
+            <div class="q-tab-title">${q.title}</div>
+          </button>
+        `;
+      }).join('');
+
+      qStrip.querySelectorAll('.q-tab').forEach(btn => {
+        btn.addEventListener('click', () => {
+          activeQId = btn.dataset.qid;
+          renderWorkshop();
+        });
+      });
+
+      const q = QUESTIONS.find(x => x.id === activeQId);
+      const picked = DECISIONS[q.id] || null;
+      const isMulti = !q.isDiag && q.options.length > 1;
+      const gridCls = q.options.length === 3 ? 'cols-3' : (q.options.length === 1 ? 'cols-1' : '');
+      const optsHtml = q.options.map(opt => {
+        const isSel = picked === opt.key;
+        const isRec = opt.badge === '推荐' || opt.badge === '好消息';
+        const isAlt = opt.badge === '替代架构' || opt.badge === '备选';
+        const badgeCls = isRec ? 'badge-teal' : (isAlt ? 'badge-amber' : '');
+        const btnHtml = isMulti
+          ? `<button type="button" class="pick-btn ${isSel ? 'picked' : ''}" data-qid="${q.id}" data-key="${opt.key}">${isSel ? '✓ 已选定方案 ' + opt.key : '倾向方案 ' + opt.key}</button>`
+          : `<button type="button" class="pick-btn" id="goto-w1-btn">开始拍板 W1（集群形态）→</button>`;
+        return `
+          <div class="opt-card ${isRec ? 'recommended' : ''} ${isSel ? 'selected' : ''}">
+            <div class="opt-head">
+              <div class="opt-title">${opt.title}</div>
+              <span class="badge ${badgeCls}">${opt.badge}</span>
+            </div>
+            <ul class="opt-list">${opt.points.map(p => `<li>${p}</li>`).join('')}</ul>
+            ${btnHtml}
+          </div>
+        `;
+      }).join('');
+
+      const pickable = QUESTIONS.filter(x => !x.isDiag);
+      const allSummary = pickable.map(x => `${x.code}=${DECISIONS[x.id] ? '方案 ' + DECISIONS[x.id] : '待定'}`).join(' · ');
+
+      document.getElementById('workshop-body').innerHTML = `
+        <h3 class="ws-title">${q.code} · ${q.title}</h3>
+        <p class="ws-sub">${q.summary}</p>
+        <div class="diagram-stage">
+          ${q.svg}
+          <div class="diagram-caption"><strong>要点：</strong>${q.caption}</div>
+        </div>
+        <div class="option-grid ${gridCls}">${optsHtml}</div>
+        <div class="decision-bar">
+          <div><strong>W1–W4 当前选择：</strong><code class="ic">${allSummary}</code></div>
+          <button type="button" class="copy-btn" id="copy-decisions-btn">复制 W1–W4 决策摘要发回对话</button>
+        </div>
+      `;
+
+      const gotoW1 = document.getElementById('goto-w1-btn');
+      if (gotoW1) {
+        gotoW1.addEventListener('click', () => {
+          activeQId = 'w1';
+          renderWorkshop();
+        });
+      }
+
+      document.querySelectorAll('.pick-btn[data-qid]').forEach(b => {
+        b.addEventListener('click', () => {
+          const qid = b.dataset.qid;
+          const k = b.dataset.key;
+          DECISIONS[qid] = (DECISIONS[qid] === k) ? null : k;
+          updateProgressBadge();
+          renderWorkshop();
+        });
+      });
+
+      document.getElementById('copy-decisions-btn').addEventListener('click', () => {
+        const lines = ['多机可写 SDE 集群（MBP + Mac Mini）W1–W4 拍板结果：'];
+        pickable.forEach(x => {
+          const k = DECISIONS[x.id];
+          const opt = x.options.find(o => o.key === k);
+          lines.push(`- ${x.code} · ${x.title}：${opt ? opt.title : '待讨论'}`);
+        });
+        const text = lines.join('\n');
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(() => showToast('已复制 W1–W4 决策摘要')).catch(() => fallbackCopy(text));
+        } else {
+          fallbackCopy(text);
+        }
+      });
+
+      updateProgressBadge();
+    }
+
+    function fallbackCopy(text) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); showToast('已复制 W1–W4 决策摘要'); } catch (e) { showToast('复制失败，请手动记录'); }
+      document.body.removeChild(ta);
+    }
+
+    let activeMod = 'worker_svc';
+    let activeTab = 'arch';
+    let activeScenarioIdx = 0;
+
+    function escapeHtml(s) {
+      return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    function selectMod(id) {
+      activeMod = id;
+      const m = MODULES[id];
+      document.querySelectorAll('.chip').forEach(ch => {
+        const cid = ch.dataset.id;
+        ch.classList.remove('active', 'is-upstream', 'is-downstream', 'is-dim');
+        if (cid === id) ch.classList.add('active');
+        else if (m.upstream.includes(cid)) ch.classList.add('is-upstream');
+        else if (m.downstream.includes(cid)) ch.classList.add('is-downstream');
+        else ch.classList.add('is-dim');
+      });
+      renderInspector();
+    }
+
+    function selectTab(tab) {
+      activeTab = tab;
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+      renderInspector();
+    }
+
+    function selectScenario(idx) {
+      activeScenarioIdx = idx;
+      activeTab = 'scenarios';
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === 'scenarios'));
+      renderInspector();
+    }
+
+    function renderInspector() {
+      const m = MODULES[activeMod];
+      document.getElementById('insp-kicker').textContent = m.kicker;
+      document.getElementById('insp-title').textContent = m.title;
+      document.getElementById('insp-purpose').textContent = m.purpose;
+      document.getElementById('insp-style').textContent = m.style;
+
+      const body = document.getElementById('insp-body');
+      if (activeTab === 'arch') {
+        const upHtml = m.upstream.length
+          ? m.upstream.map(u => `<button type="button" class="rel-chip up" data-jump="${u}">↑ ${MODULES[u].title}</button>`).join('')
+          : '<span style="font-size:12px;color:var(--text-faint)">最上游入口</span>';
+        const downHtml = m.downstream.length
+          ? m.downstream.map(d => `<button type="button" class="rel-chip down" data-jump="${d}">↓ ${MODULES[d].title}</button>`).join('')
+          : '<span style="font-size:12px;color:var(--text-faint)">底层守卫或终端底座</span>';
+
+        body.innerHTML = `
+          <div class="kv-block"><div class="kv-label">上游调用方（青色高亮 · 点击跳转）</div><div class="rel-chips">${upHtml}</div></div>
+          <div class="kv-block"><div class="kv-label">下游依赖（靛蓝高亮 · 点击跳转）</div><div class="rel-chips">${downHtml}</div></div>
+          <div class="kv-block"><div class="kv-label">核心职责与边界</div><ul class="bullet-list">${m.rules.map(r => `<li>${r}</li>`).join('')}</ul></div>
+        `;
+        body.querySelectorAll('[data-jump]').forEach(btn => btn.addEventListener('click', () => selectMod(btn.dataset.jump)));
+      } else if (activeTab === 'code') {
+        body.innerHTML = `<div class="code-meta">${m.codeMeta}</div><pre class="code-box">${escapeHtml(m.code)}</pre>`;
+      } else if (activeTab === 'change') {
+        body.innerHTML = m.changes.map(c => `
+          <div class="kv-block">
+            <div class="kv-label">演进触发条件</div>
+            <div style="font-weight:700;margin-bottom:5px;">${c.when}</div>
+            <div style="color:var(--text-muted)">${c.action}</div>
+          </div>
+        `).join('');
+      } else {
+        const strip = SCENARIOS.map((sc, i) => `
+          <button type="button" class="sc-pill ${i === activeScenarioIdx ? 'active' : ''}" data-scidx="${i}">${sc.code} · ${sc.name.slice(0, 13)}</button>
+        `).join('');
+        const sc = SCENARIOS[activeScenarioIdx];
+        const rail = sc.steps.map(st => `
+          <div class="trace-card ${st.mod === activeMod ? 'hit' : ''}">
+            <div class="trace-step">${st.step} · ${MODULES[st.mod].title}</div>
+            <div class="trace-title">${st.title}</div>
+            <p class="trace-desc">${st.desc}</p>
+            ${st.items.map(it => `
+              <div class="trace-item">
+                <div class="trace-item-head"><span>${it.title}</span><span class="tag-mini">${it.kind}</span></div>
+                <div class="trace-item-body">${escapeHtml(it.body).replace(/\n/g, '<br>')}</div>
+              </div>
+            `).join('')}
+          </div>
+        `).join('');
+        body.innerHTML = `
+          <div class="sc-strip">${strip}</div>
+          <div style="font-size:12px;color:var(--text-muted);margin-bottom:8px;"><strong>验证目标：</strong>${sc.verify}（点击 Trace 条目展开）</div>
+          <div class="trace-rail">${rail}</div>
+        `;
+        body.querySelectorAll('.sc-pill').forEach(p => p.addEventListener('click', () => selectScenario(Number(p.dataset.scidx))));
+        body.querySelectorAll('.trace-item').forEach(it => it.addEventListener('click', () => it.classList.toggle('open')));
+      }
+    }
+
+    document.querySelectorAll('.chip').forEach(ch => ch.addEventListener('click', () => selectMod(ch.dataset.id)));
+    document.querySelectorAll('.tab-btn').forEach(btn => btn.addEventListener('click', () => selectTab(btn.dataset.tab)));
+
+    const tbody = document.getElementById('scenarios-tbody');
+    tbody.innerHTML = SCENARIOS.map((sc, i) => `
+      <tr>
+        <td><code class="ic">${sc.code}</code></td>
+        <td><strong>${sc.name}</strong></td>
+        <td>${sc.mods.map(k => `<code class="ic">${MODULES[k].title}</code>`).join(' ')}</td>
+        <td>${sc.verify}</td>
+        <td><button type="button" class="jump-btn" data-jump-sc="${i}">在透视台演练 →</button></td>
+      </tr>
+    `).join('');
+    tbody.querySelectorAll('[data-jump-sc]').forEach(b => b.addEventListener('click', () => {
+      selectScenario(Number(b.dataset.jumpSc));
+      document.getElementById('sec-xray').scrollIntoView({ behavior: 'smooth' });
+    }));
+
+    const ER_NOTES = {
+      all: '<strong>多机 SDE 关键键总览：</strong>控制面与多台 Mac 之间仍保持零共享数据库，靠 4 个核心键串联写目录亲和、节点分工、工具门禁与跨机交付。',
+      work_key: '<strong>work_key（写目录亲和键）：</strong>同一开发任务始终回到建 <code class="ic">hb-*</code> 目录的那台 Mac（MBP 或 Mac Mini），防双机分叉。',
+      runner_id: '<strong>runner_id（节点与角色标签键）：</strong>区分常驻 <code class="ic">mac-mini</code> 与随身 <code class="ic">my-mbp</code>，同时写入账本与会话续接键。',
+      commit: '<strong>branch &amp; head_sha（跨机评审与交付键）：</strong>远端写完代码推 <code class="ic">hb/*</code> 分支并回传 <code class="ic">head_sha</code>，主控评审与 PRDelivery 据此闭环。',
+      tool_gate: '<strong>tool.authorize（写工具审批键）：</strong>远端 <code class="ic">Edit/Write</code> 先过节点路径守卫，<code class="ic">Bash</code> 经 Relay 帧实时走主控 <code class="ic">PermissionPort</code>。'
+    };
+
+    function selectErKey(key) {
+      document.querySelectorAll('.er-pill').forEach(b => b.classList.toggle('active', b.dataset.er === key));
+      document.getElementById('er-note').innerHTML = ER_NOTES[key];
+      const on = g => key === 'all' || g.includes(key);
+
+      function box(x, y, w, h, title, sub, rows, groups) {
+        const op = on(groups) ? '1' : '0.28';
+        const rowsSvg = rows.map((r, i) => {
+          const ry = y + 50 + i * 20;
+          const hl = key !== 'all' && r.g && r.g.includes(key);
+          return `<text x="${x + 12}" y="${ry}" font-size="10.5" font-family="var(--font-mono)" font-weight="${hl ? '700' : '500'}" fill="${hl ? 'var(--accent)' : 'var(--text-primary)'}">${r.t}</text>`;
+        }).join('');
+        return `
+          <g style="opacity:${op};transition:opacity 0.18s">
+            <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="11" fill="var(--bg-card)" stroke="${on(groups) && key !== 'all' ? 'var(--accent)' : 'var(--border)'}" stroke-width="${on(groups) && key !== 'all' ? '1.8' : '1.2'}"/>
+            <rect x="${x}" y="${y}" width="${w}" height="32" rx="11" fill="var(--bg-subtle)"/>
+            <text x="${x + 12}" y="${y + 20}" font-size="11.8" font-weight="700" font-family="var(--font-mono)" fill="var(--text-primary)">${title}</text>
+            <text x="${x + w - 10}" y="${y + 20}" text-anchor="end" font-size="10" fill="var(--text-faint)">${sub}</text>
+            ${rowsSvg}
+          </g>
+        `;
+      }
+
+      document.getElementById('er-svg').innerHTML = `
+        ${box(14, 18, 220, 146, 'SDE & Affinity', '主控机', [
+          { t: 'PK  work_key (任务目录键)', g: ['work_key'] },
+          { t: 'MAP work_key -> runner_id', g: ['work_key', 'runner_id'] },
+          { t: 'TAG always_on | workstation', g: ['runner_id'] },
+          { t: 'DEL branch · head_sha · PR', g: ['commit'] }
+        ], ['work_key', 'runner_id', 'commit'])}
+
+        ${box(262, 18, 224, 146, 'RunnerRelayHub', '私网 TLS', [
+          { t: 'PK  runner_id · conn_epoch', g: ['runner_id'] },
+          { t: 'CMD run.submit (readonly=false)', g: ['work_key'] },
+          { t: 'RPC tool.authorize (Bash)', g: ['tool_gate'] },
+          { t: 'RES worktree_ref (head_sha)', g: ['commit'] }
+        ], ['runner_id', 'work_key', 'tool_gate', 'commit'])}
+
+        ${box(514, 18, 212, 146, 'worker_service', 'Mac Mini / MBP', [
+          { t: 'DIR hb-issue-N (写 worktree)', g: ['work_key'] },
+          { t: 'GRD workspace_write_guard', g: ['tool_gate'] },
+          { t: 'GIT commit + push hb/*', g: ['commit'] },
+          { t: 'SLT max_concurrent = 2..3', g: ['runner_id'] }
+        ], ['work_key', 'tool_gate', 'commit', 'runner_id'])}
+
+        ${box(752, 18, 194, 146, 'Remote Repo & PR', 'GitHub / GitLab', [
+          { t: 'REF refs/heads/hb/*', g: ['commit'] },
+          { t: 'CHK 独立评审拉取 diff', g: ['commit'] },
+          { t: 'PR  主控 PRDelivery 合并', g: ['commit'] },
+          { t: 'REC merged_head_sha 回收', g: ['commit', 'work_key'] }
+        ], ['commit', 'work_key'])}
+
+        ${box(220, 218, 520, 144, 'Observability / Ledger & PermissionPort', '主控治理底座', [
+          { t: 'PERM tool.authorize -> allow | block | defer (Bash 逐次门禁)', g: ['tool_gate'] },
+          { t: 'RUN  runner_id (mac-mini | my-mbp) · duration_ms · error_kind', g: ['runner_id'] },
+          { t: 'LOG  log_ref 指向执行机日志路径与 sha256', g: ['runner_id'] }
+        ], ['tool_gate', 'runner_id'])}
+
+        <line x1="234" y1="90" x2="262" y2="90" stroke="${on(['work_key','runner_id']) ? 'var(--accent)' : 'var(--svg-edge-idle)'}" stroke-width="1.6"/>
+        <line x1="486" y1="90" x2="514" y2="90" stroke="${on(['runner_id','tool_gate']) ? 'var(--teal)' : 'var(--svg-edge-idle)'}" stroke-width="1.6"/>
+        <line x1="726" y1="90" x2="752" y2="90" stroke="${on(['commit']) ? 'var(--accent)' : 'var(--svg-edge-idle)'}" stroke-width="1.6"/>
+        <path d="M 374 164 L 374 218" fill="none" stroke="${on(['tool_gate','runner_id']) ? 'var(--indigo)' : 'var(--svg-edge-idle)'}" stroke-width="1.6" stroke-dasharray="4 3"/>
+      `;
+    }
+
+    document.querySelectorAll('.er-pill').forEach(p => p.addEventListener('click', () => selectErKey(p.dataset.er)));
+
+    document.getElementById('theme-toggle').addEventListener('click', () => {
+      const root = document.documentElement;
+      const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      root.setAttribute('data-theme', next);
+      document.getElementById('theme-icon').textContent = next === 'dark' ? '☀' : '☾';
+      document.getElementById('theme-label').textContent = next === 'dark' ? '浅色' : '深色';
+    });
+
+    renderWorkshop();
+    selectMod('worker_svc');
+    selectErKey('all');
+  </script>
+</body>
+</html>

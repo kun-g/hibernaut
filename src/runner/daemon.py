@@ -39,11 +39,13 @@ from runner.protocol import (
 )
 from runner.supervisor import ChildEnvError, ProcessSupervisor, build_child_env
 from runner.tool_gate import ToolGate, ToolGateBinding
+from runner.orca_terminal import OrcaTerminalError, OrcaTerminalSession
 from runner.worktree import (
     GitWorktreeBackend,
     OrcaWorktreeBackend,
     WorkspaceIsolationError,
     WorktreeManager,
+    push_task_branch,
     worktree_fingerprint,
 )
 
@@ -110,6 +112,7 @@ class RunnerDaemon:
         stream_pipe: StreamPipe | None = None,
         hook_arm_timeout_seconds: float = 60.0,
         tool_guard: ToolGuard | None = None,
+        orca_terminal: OrcaTerminalSession | None = None,
     ) -> None:
         self._config = config
         self._tool_guard = tool_guard
@@ -122,6 +125,15 @@ class RunnerDaemon:
         self._supervisor = supervisor or ProcessSupervisor(
             runner_id=config.runner_id,
             logs_dir=config.logs_dir,
+        )
+        self._orca_terminal: OrcaTerminalSession | None = (
+            orca_terminal
+            if orca_terminal is not None
+            else (
+                OrcaTerminalSession(runner_id=config.runner_id, logs_dir=config.logs_dir)
+                if config.interactive_surface == "orca"
+                else None
+            )
         )
         # How long a CLI may run before its tool hook reports in. Cursor takes up to 15 s to start a session.
         self._hook_arm_timeout = hook_arm_timeout_seconds
@@ -481,18 +493,38 @@ class RunnerDaemon:
                 return self._refused(req, started_at, start_mono, "permission_denied", str(exc))
             if gate is not None:
                 arm_watch = asyncio.create_task(self._stop_unless_armed(gate, entry))
-            sup_out = await self._supervisor.execute(
-                run_id=req.run_id,
-                argv=spec.argv,
-                cwd=resolved.workdir,
-                env=child_env,
-                stdin_text=spec.stdin_text,
-                timeout_seconds=req.timeout_seconds,
-                idle_timeout_seconds=spec.idle_timeout_seconds,
-                cancel_event=entry.cancel_event,
-                grace_seconds=entry.grace_seconds,
-                on_stdout_line=_on_line,
-            )
+            if req.interactive:
+                if self._orca_terminal is None:
+                    return self._refused(
+                        req, started_at, start_mono, "config_error", "interactive=true requires an Orca terminal surface"
+                    )
+                title = f"{req.executor_id} · {req.work_key}"
+                try:
+                    sup_out = await self._orca_terminal.execute(
+                        run_id=req.run_id,
+                        title=title,
+                        argv=spec.argv,
+                        cwd=resolved.workdir,
+                        env=child_env,
+                        stdin_text=spec.stdin_text,
+                        timeout_seconds=req.timeout_seconds,
+                        cancel_event=entry.cancel_event,
+                    )
+                except OrcaTerminalError as exc:
+                    return self._refused(req, started_at, start_mono, "config_error", str(exc))
+            else:
+                sup_out = await self._supervisor.execute(
+                    run_id=req.run_id,
+                    argv=spec.argv,
+                    cwd=resolved.workdir,
+                    env=child_env,
+                    stdin_text=spec.stdin_text,
+                    timeout_seconds=req.timeout_seconds,
+                    idle_timeout_seconds=spec.idle_timeout_seconds,
+                    cancel_event=entry.cancel_event,
+                    grace_seconds=entry.grace_seconds,
+                    on_stdout_line=_on_line,
+                )
         finally:
             if arm_watch is not None:
                 arm_watch.cancel()
@@ -565,6 +597,28 @@ class RunnerDaemon:
             error_summary = f"executor {req.executor_id!r} did not load its tool authorization hook; result discarded"
             parsed = ParsedCLIOutput()
 
+        final_wt_ref = resolved.ref
+        if not req.readonly and resolved.workdir.exists():
+            final_wt_ref = await _to_thread_to_completion(
+                self._worktrees.snapshot_ref, req.work_key, resolved.branch, resolved.workdir
+            )
+            if status == "succeeded" and bool(req.metadata.get("push_branch")):
+                try:
+                    push_out = await _to_thread_to_completion(
+                        push_task_branch,
+                        resolved.workdir,
+                        resolved.branch,
+                        allowed_prefix=f"{policy.prefix}/",
+                    )
+                    if push_out.returncode != 0:
+                        status = "failed"
+                        error_kind = "tool_error"
+                        error_summary = f"push_branch failed: {(push_out.stderr or push_out.stdout).strip()[:400]}"
+                except WorkspaceIsolationError as exc:
+                    status = "failed"
+                    error_kind = "permission_denied"
+                    error_summary = str(exc)
+
         return RunResult(
             run_id=req.run_id,
             runner_id=self._config.runner_id,
@@ -578,7 +632,7 @@ class RunnerDaemon:
             final_text=parsed.final_text,
             structured_output=parsed.structured_output,
             log_ref=sup_out.log_ref,
-            worktree_ref=resolved.ref,
+            worktree_ref=final_wt_ref,
             started_at=started_at,
             ended_at=utc_now_iso(),
             duration_ms=max(0, int((time.monotonic() - start_mono) * 1000)),
