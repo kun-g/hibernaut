@@ -307,6 +307,8 @@ def resolve_executor_id(
 
 CONFIG_TIMER_PREFIX = "config:"
 LOOK_AROUND = "look-around"
+# Report metadata: answers no conversation; Switchboard sends it where approval cards go.
+NOTIFY_APPROVER_KEY = "notify_approver"
 
 
 def is_look_around(event: Event) -> bool:

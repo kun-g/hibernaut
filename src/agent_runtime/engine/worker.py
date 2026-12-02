@@ -28,6 +28,8 @@ from agent_runtime.core.models import (
     HeldReturn,
     InboxBinding,
     InboxRoute,
+    LOOK_AROUND,
+    NOTIFY_APPROVER_KEY,
     NewEventPolicy,
     OpenRun,
     RunDetached,
@@ -1636,6 +1638,9 @@ class AgentWorker:
         )
         final_spec = run_spec(consumed, active_session)
         final_key = self._reported_key(final_corr, final_spec)
+        if inspection and final_key is None:
+            # A channel takes no result without a key; this one keys only the report, never the session.
+            final_key = f"{LOOK_AROUND}:{batch[0].external_id}"
         handed_over = False
         if not carries_forwards(outcome):
             forwards.reset()
@@ -1668,6 +1673,8 @@ class AgentWorker:
         report_metadata = self._report_metadata(
             consumed, final_key, executor.executor_id, run_id, trace_id, final_spec
         )
+        if inspection:
+            report_metadata |= {NOTIFY_APPROVER_KEY: True, "title": "巡视报告"}
         # What is said about work handed on stays in the Run's own records.
         handed_on = final_spec is not None and final_spec.handed_on
         returned = handed_on and isinstance(outcome, Emit)
@@ -2140,8 +2147,8 @@ class AgentWorker:
                     # Even a replay or a later routing change must never run the ordinary executor.
                     if not isinstance(executor, LookAroundPort):
                         raise RuntimeError("look-around requires a global Steward")
-                    await executor.look_around(batch[0], caps)
-                    return Silent()
+                    report = await executor.look_around(batch[0], caps)
+                    return Silent() if report is None else Emit(messages=(report,))
                 if resumable is not None and handle is not None:
                     if resume:
                         return await resumable.resume(batch, session_ref, caps, handle)
