@@ -1,6 +1,6 @@
 # 多机可写 SDE 节点部署（macOS）
 
-Hibernaut 的 SDE 角色列进 `[runner.sde] roles` 后，它的开发轮派到另一台 Mac 上的可写节点（`python -m runner.worker_service`）：节点在 `hb-*` worktree 里改代码、提交，Run 结束后把 `hb/*` 分支推到 `origin`；Hibernaut 把这条分支取回本机任务工作区，评审、修复轮、PR 交付和审批都在本机。需求见 [`docs/requirements/writable-sde.md`](../../docs/requirements/writable-sde.md)，设计见 [`docs/runner.md`](../../docs/runner.md) §11。**默认关闭**；下面每一步由人在部署机上做，代码合入不会改线上配置，也不会启动服务。
+Hibernaut 的 SDE 角色列进 `[runner.sde] roles` 后，它的开发轮派到另一台 Mac 上的可写节点（`python -m runner.worker_service`）：节点在 `hb-*` worktree 里改代码、提交，Run 结束后把 `hb/*` 分支推到 `origin`；Hibernaut 把这条分支取回本机任务工作区，评审、PR 交付和审批都在本机；评审或交付打回后的修复轮也是开发轮，同样派到节点。需求见 [`docs/requirements/writable-sde.md`](../../docs/requirements/writable-sde.md)，设计见 [`docs/runner.md`](../../docs/runner.md) §11。**默认关闭**；下面每一步由人在部署机上做，代码合入不会改线上配置，也不会启动服务。
 
 | | 远端只读 Agent 节点（[`REMOTE.md`](REMOTE.md)） | 可写 SDE 节点（本文） |
 | :--- | :--- | :--- |
