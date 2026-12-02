@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import sys
+import time
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from runner.cli_drivers import TemplateCLIDriver
 from runner.config import NamespacePolicy, ProjectCheckout, RunnerConfig
 from runner.daemon import RunnerDaemon
-from runner.orca_terminal import OrcaCLIDriver, OrcaTerminalSession
+from runner import orca_terminal
+from runner.orca_terminal import OrcaCLIDriver, OrcaTerminalSession, SubprocessOrcaRunner
 from runner.protocol import RunRequest
 from tests.support.runner_writable_sde import SHELL_ONLY_VAR, FakeOrca, init_repo_with_remote
 
@@ -101,3 +108,108 @@ def test_orca_terminal_driver_runs_interactive_and_refuses_when_unavailable(tmp_
     assert res_bad.status == "refused"
     assert res_bad.error_kind == "config_error"
     broken_daemon.close()
+
+
+def _session(tmp_path: Path, orca: FakeOrca) -> OrcaTerminalSession:
+    return OrcaTerminalSession(
+        runner_id="my-mbp", logs_dir=tmp_path / "logs", orca=orca, poll_interval=0.01, liveness_interval=0.05
+    )
+
+
+def _execute(session: OrcaTerminalSession, tmp_path: Path, argv: list[str], **kw: Any) -> Any:
+    return asyncio.run(
+        session.execute(
+            run_id="run_x",
+            title="sde · t",
+            argv=argv,
+            cwd=tmp_path,
+            env={"PATH": os.environ["PATH"]},
+            stdin_text=None,
+            timeout_seconds=kw.pop("timeout_seconds", 20.0),
+            cancel_event=asyncio.Event(),
+            **kw,
+        )
+    )
+
+
+def test_a_long_stream_still_hands_over_its_final_result_line(tmp_path: Path) -> None:
+    script = (
+        "import json\n"
+        "for i in range(4000): print(json.dumps({'type': 'assistant', 'pad': 'x' * 100}))\n"
+        "print(json.dumps({'type': 'result', 'result': 'final reply'}))\n"
+    )
+    lines: list[str] = []
+    out = _execute(_session(tmp_path, FakeOrca()), tmp_path, [sys.executable, "-c", script], on_stdout_line=lines.append)
+    assert out.status == "succeeded"
+    assert len(out.stdout_excerpt.encode()) < 4000 * 100
+    assert '"final reply"' not in out.stdout_excerpt
+    assert lines[-1] == json.dumps({"type": "result", "result": "final reply"})
+
+
+def test_a_terminal_that_disappears_fails_the_run_and_is_closed(tmp_path: Path) -> None:
+    orca = FakeOrca(run_command=False, listing="absent")
+    out = _execute(_session(tmp_path, orca), tmp_path, [sys.executable, "-c", "pass"])
+    assert out.status == "failed"
+    assert orca.closed_handles == ["term_01"]
+
+
+def test_an_unanswered_listing_is_not_taken_for_a_gone_terminal(tmp_path: Path) -> None:
+    orca = FakeOrca(run_command=False, listing="error")
+    out = _execute(_session(tmp_path, orca), tmp_path, [sys.executable, "-c", "pass"], timeout_seconds=0.5)
+    assert orca.list_calls >= 2
+    assert out.status == "timed_out"
+    assert orca.closed_handles == ["term_01"]
+
+
+def test_a_stuck_orca_call_is_cut_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "orca"
+    fake.write_text("#!/bin/sh\nexec sleep 30\n", encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(orca_terminal, "_ORCA_CALL_TIMEOUT_S", 0.5)
+    started = time.monotonic()
+    rc, _, err = asyncio.run(SubprocessOrcaRunner().run(("terminal", "list"), cwd=tmp_path))
+    assert rc == 124 and "did not answer" in err
+    assert time.monotonic() - started < 10
+
+
+def test_an_interactive_run_replies_with_the_final_result_of_a_long_stream(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    init_repo_with_remote(repo)
+    cfg = RunnerConfig(
+        runner_id="my-mbp",
+        max_concurrent=1,
+        worktree_backend="git",
+        interactive_surface="orca",
+        readonly_only=False,
+        namespaces={"hb": NamespacePolicy(namespace="hb", prefix="hb", allowed_callers=("hibernaut",))},
+        projects={"hibernaut": ProjectCheckout(project_key="hibernaut", checkout_path=repo)},
+        state_dir=tmp_path / "state",
+        logs_dir=tmp_path / "logs",
+    )
+    script = (
+        "import json\n"
+        "for i in range(4000): print(json.dumps({'type': 'assistant', 'pad': 'x' * 100}))\n"
+        "print(json.dumps({'type': 'result', 'result': 'final reply'}))\n"
+    )
+    driver = OrcaCLIDriver(
+        base=TemplateCLIDriver(
+            executor_id="sde", driver_kind="custom", command=sys.executable, args=("-c", script),
+            supports_stream_json=True,
+        ),
+    )
+    daemon = RunnerDaemon(cfg, drivers={"sde": driver}, orca_terminal=_session(tmp_path, FakeOrca()))
+    res = asyncio.run(
+        daemon.run(
+            RunRequest(
+                run_id="run_long", namespace="hb", project_key="hibernaut", owner_scope="proj:hb",
+                work_key="gh#212", executor_id="sde", readonly=False, interactive=True, prompt="go",
+            ),
+            caller_id="hibernaut",
+        )
+    )
+    daemon.close()
+    assert res.status == "succeeded"
+    assert res.final_text == "final reply"

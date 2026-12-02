@@ -370,9 +370,9 @@
         <div>
           <div class="sec-kicker">Workshop · 现状 4 道硬锁诊断 &amp; 多机开发集群 W1–W4 拍板台</div>
           <h2 class="sec-title">为什么现在 MBP 和 Mac Mini 只能跑只读、接不了软件开发？</h2>
-          <p class="sec-desc"><strong>W1–W4 已全部锁定定稿</strong>：单主控 + 多台可写 Runner · 远端推 <code class="ic">hb/*</code> 分支主控评审合并 · <code class="ic">workspace_write_guard</code> + <code class="ic">PermissionPort</code> · <strong>一步到位支持远端 Orca 终端 + 已接任务留原机硬亲和（暂不做负载分层）</strong>。</p>
+          <p class="sec-desc"><strong>W1–W4（交付包提出的目标形态，未经确认；实际行为以 docs/runner.md §11 为准）</strong>：单主控 + 多台可写 Runner · 远端推 <code class="ic">hb/*</code> 分支主控评审合并 · <code class="ic">workspace_write_guard</code> + <code class="ic">PermissionPort</code> · <strong>一步到位支持远端 Orca 终端 + 已接任务留原机硬亲和（暂不做负载分层）</strong>。</p>
         </div>
-        <span class="badge badge-teal" id="decision-progress">W1–W4 已选定 4 / 4 项（已定稿）</span>
+        <span class="badge badge-teal" id="decision-progress">W1–W4 已选定 4 / 4 项（待确认）</span>
       </div>
 
       <div class="card workshop-shell">
@@ -859,8 +859,8 @@
           },
           {
             key: 'B',
-            badge: '已定稿',
-            title: '方案 B（已锁定）：一步到位迁入 Orca 可见终端 + 已接任务硬亲和留原机',
+            badge: '待确认',
+            title: '方案 B（待确认）：一步到位迁入 Orca 可见终端 + 已接任务硬亲和留原机',
             points: [
               '<strong>可视化接管一步到位</strong>：把 <code class="ic">orca.py</code> 终端驱动迁入 <code class="ic">src/runner/</code>，派到 MBP / Mac Mini 的 SDE 任务均支持在目标机开 Orca 终端随时人工接管。',
               '<strong>已接任务留原机</strong>：建目录后严格硬亲和原节点（离线保 <code class="ic">pending</code> 等重连续跑），暂不引入复杂负载/常驻标签分层。'

@@ -509,6 +509,7 @@ class RunnerDaemon:
                         stdin_text=spec.stdin_text,
                         timeout_seconds=req.timeout_seconds,
                         cancel_event=entry.cancel_event,
+                        on_stdout_line=_on_line,
                     )
                 except OrcaTerminalError as exc:
                     return self._refused(req, started_at, start_mono, "config_error", str(exc))

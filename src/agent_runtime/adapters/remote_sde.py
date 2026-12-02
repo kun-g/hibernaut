@@ -197,7 +197,8 @@ class RemoteSDEExecutor:
 
         branch = result.worktree_ref.branch if result.worktree_ref else None
         head_sha = result.worktree_ref.head_sha if result.worktree_ref else None
-        summary = result.stdout_excerpt.strip()
+        # final_text is the CLI's own reply; the excerpt only keeps the start of a long stream.
+        summary = (result.final_text or result.stdout_excerpt).strip()
         if result.structured_output and isinstance(result.structured_output.get("summary"), str):
             summary = str(result.structured_output["summary"])
 

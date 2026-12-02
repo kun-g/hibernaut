@@ -27,5 +27,5 @@ ca_file = "/Users/you/.config/hibernaut/runner-ca.pem"
 [executors.sde]
 cli = "claude"
 command = "/Users/you/.local/bin/claude"
-interactive = true                  # Opens visible Orca terminal on this node for human takeover
+interactive = true                  # Runs the CLI in an Orca terminal on this node (output goes to files; no takeover)
 idle_timeout_seconds = 300

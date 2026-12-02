@@ -9,7 +9,7 @@ import shlex
 import shutil
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Protocol, cast
@@ -33,6 +33,8 @@ from runner.tool_gate import ToolGateBinding
 
 _POLL_INTERVAL_S: Final = 0.2
 _LIVENESS_INTERVAL_S: Final = 5.0
+# Every `orca` call is bounded, so a stuck Orca cannot hold the Run past its hard timeout.
+_ORCA_CALL_TIMEOUT_S: Final = 90.0
 
 
 class OrcaTerminalError(RuntimeError):
@@ -58,7 +60,14 @@ class SubprocessOrcaRunner:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        out, err = await proc.communicate()
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=_ORCA_CALL_TIMEOUT_S)
+        except TimeoutError:
+            return (124, "", f"orca {' '.join(args[:2])} did not answer in {_ORCA_CALL_TIMEOUT_S:.0f}s")
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
         return (
             proc.returncode if proc.returncode is not None else 1,
             out.decode("utf-8", errors="replace"),
@@ -122,6 +131,7 @@ class OrcaTerminalSession:
         stdin_text: str | None,
         timeout_seconds: float,
         cancel_event: asyncio.Event,
+        on_stdout_line: Callable[[str], None] | None = None,
     ) -> SupervisedRunOutput:
         if not self.available():
             raise OrcaTerminalError("orca binary is not installed on this node")
@@ -188,8 +198,10 @@ class OrcaTerminalSession:
                     break
                 if now - last_live_check >= self._liveness_interval:
                     last_live_check = now
-                    if not await self._is_alive(handle, cwd) and not exit_path.exists():
+                    # A failed `list` is not proof the terminal is gone; only a listing without it is.
+                    if await self._is_alive(handle, cwd) is False and not exit_path.exists():
                         status = "failed"
+                        await self._close_terminal(handle, cwd)
                         break
                 await asyncio.sleep(self._poll_interval)
         except asyncio.CancelledError:
@@ -197,6 +209,10 @@ class OrcaTerminalSession:
             raise
 
         stdout_bytes = stdout_path.read_bytes() if stdout_path.exists() else b""
+        if on_stdout_line is not None:
+            # Like the supervisor's line callback: the caller keeps the final `type=result` line past the excerpt.
+            for line in stdout_bytes.decode("utf-8", errors="replace").splitlines():
+                on_stdout_line(line)
         stderr_bytes = stderr_path.read_bytes() if stderr_path.exists() else b""
         exit_code: int | None = None
         if exit_path.exists():
@@ -231,12 +247,31 @@ class OrcaTerminalSession:
             timeout_kind=timeout_kind,
         )
 
-    async def _is_alive(self, handle: str, cwd: Path) -> bool:
-        rc, out, _ = await self._orca.run(("terminal", "list", "--json"), cwd=cwd)
-        return rc == 0 and handle in out
+    async def _is_alive(self, handle: str, cwd: Path) -> bool | None:
+        # None: Orca did not answer, so whether the terminal is alive is unknown.
+        rc, out, _ = await self._orca.run(
+            ("terminal", "list", "--worktree", f"path:{cwd}", "--limit", "500", "--json"), cwd=cwd
+        )
+        if rc != 0:
+            return None
+        try:
+            parsed: object = json.loads(out)
+        except ValueError:
+            return None
+        result = cast(dict[str, Any], parsed).get("result") if isinstance(parsed, dict) else None
+        terminals = cast(dict[str, Any], result).get("terminals") if isinstance(result, dict) else None
+        if not isinstance(terminals, list):
+            return None
+        return any(
+            isinstance(t, dict) and cast(dict[str, Any], t).get("handle") == handle
+            for t in cast(list[object], terminals)
+        )
 
     async def _close_terminal(self, handle: str, cwd: Path) -> None:
-        await self._orca.run(("terminal", "close", "--terminal", handle), cwd=cwd)
+        try:
+            await self._orca.run(("terminal", "close", "--terminal", handle, "--json"), cwd=cwd)
+        except OrcaTerminalError:
+            pass
 
 
 def _parse_handle(raw: str) -> str | None:
