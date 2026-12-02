@@ -26,6 +26,7 @@ _log = logging.getLogger(__name__)
 STAGING, PRODUCTION = "release.staging", "release.production"
 
 _BODY = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+-[0-9]+")
+_PRODUCT_VERSION = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
 _PREFIX = re.compile(r"[a-z]{1,10}")
 _SHA = re.compile(r"[0-9a-f]{40}")
 _WORKFLOW = re.compile(r"[A-Za-z0-9._-]{1,100}\.ya?ml")
@@ -61,7 +62,7 @@ def prefix_problem(staging: str, production: str) -> str | None:
 
 @dataclass(frozen=True, slots=True)
 class ReleaseConfig:
-    # Tags are <prefix><version>-<n>; a production tag goes only on the commit its staging twin is on.
+    # A production tag goes only on the commit of its staging twin.
     staging_prefix: str = "c"
     production_prefix: str = "v"
     # The GitHub Actions workflow a pushed tag starts, whose run decides whether the deployment went through.
@@ -224,12 +225,15 @@ class ReleaseTagTools:
         return "staging" if name.startswith(self._config.staging_prefix) else None
 
     def _checked(self, tag: str) -> tuple[str, str]:
-        # The environment and version of a tag written exactly as <prefix><version>-<n>; anything else is refused.
         c = self._config
         environment = self._environment_of(tag)
         prefix = c.production_prefix if environment == "production" else c.staging_prefix
         body = tag[len(prefix):] if environment is not None and tag.startswith(prefix) else ""
-        if not _BODY.fullmatch(body):
+        if self._repo.lower() == "lambdatheory/auradesk":
+            if not (_PRODUCT_VERSION.fullmatch(body) or _BODY.fullmatch(body)):
+                raise ToolError(f"release_tag: expected {c.staging_prefix}X.Y.Z or {c.production_prefix}X.Y.Z "
+                                "(old releases use X.Y.Z-n)")
+        elif not _BODY.fullmatch(body):
             raise ToolError(f"release_tag: {tag!r} is neither {c.staging_prefix}<version>-<n> nor "
                             f"{c.production_prefix}<version>-<n>, e.g. {c.staging_prefix}0.9.47-1 (lower case, no "
                             "refs/tags/)")
@@ -261,7 +265,8 @@ class ReleaseTagTools:
     def run(self, call: PlannedCall, approval: ReleaseApproval | None = None) -> str:
         tag, commit, environment = str(call.args["tag"]), str(call.args["commit"]), str(call.args["environment"])
         # Judged from the tag itself, not from what the call says: a production tag never goes out as staging.
-        if self._checked(tag)[0] != environment:
+        tag_environment, tag_body = self._checked(tag)
+        if tag_environment != environment:
             raise ToolError(f"release_tag: {tag} is not a {environment} tag")
         if not _SHA.fullmatch(commit):
             raise ToolError(f"release_tag: {commit!r} is not a commit")
@@ -269,6 +274,12 @@ class ReleaseTagTools:
             self._approved(tag, commit, approval)
         if self._run([self._git, "cat-file", "-e", f"{commit}^{{commit}}"], self._checkout).returncode != 0:
             self._git_out("fetch", "-q", self._remote, commit)
+        if self._repo.lower() == "lambdatheory/auradesk":
+            version, suffix, _ = tag_body.partition("-")
+            expected = f'var Version = "v{version}"' if suffix else f'const Version = "{version}"'
+            source = self._git_out("show", f"{commit}:backend/internal/version/version.go")
+            if expected not in source.splitlines():
+                raise ToolError(f"release_tag: {tag} does not match the product version at {commit[:12]}")
         tagger = self._git_out("var", "GIT_COMMITTER_IDENT")
         body = f"object {commit}\ntype commit\ntag {tag}\ntagger {tagger}\n\n{environment} {tag} (Hibernaut)\n"
         tag_object = self._write_tag(body)
