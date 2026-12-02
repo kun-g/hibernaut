@@ -12,7 +12,7 @@ import tomllib
 import warnings
 from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
@@ -603,6 +603,8 @@ class CollaborationConfig:
     taskboard: CollaborationTaskboardConfig = field(default_factory=CollaborationTaskboardConfig)
     hub: CollaborationHubConfig = field(default_factory=CollaborationHubConfig)
     experts: tuple[ExpertProfile, ...] = ()
+    # From when each day the look-around's report is due, a time of day with its UTC offset; None sends none.
+    look_around_report_at: time | None = time(8, 30, tzinfo=timezone(timedelta(hours=8)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1471,7 +1473,8 @@ def parse_collaboration(
         if experts_raw is not None:
             raise ValueError("[experts] needs [collaboration] enabled = true")
         return CollaborationConfig()
-    section = _Table(raw, "collaboration", frozenset({"enabled", "chief_inbox", "expert_budget_chars", "taskboard", "hub"}))
+    section = _Table(raw, "collaboration", frozenset({"enabled", "chief_inbox", "expert_budget_chars", "taskboard", "hub",
+                                                      "look_around_report_at"}))
     if not section.flag("enabled", False):
         if experts_raw is not None:
             raise ValueError("[experts] needs [collaboration] enabled = true")
@@ -1501,7 +1504,24 @@ def parse_collaboration(
             reviewer=hub.text("reviewer", defaults.hub.reviewer),
         ),
         experts=_parse_experts({} if experts_raw is None else experts_raw, agents),
+        look_around_report_at=_report_at(section.raw.get("look_around_report_at"), defaults.look_around_report_at),
     )
+
+
+def _report_at(raw: object, default: time | None) -> time | None:
+    if raw is None:
+        return default
+    if raw == "":
+        return None
+    try:
+        at = time.fromisoformat(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        at = None
+    # A time of day without an offset would move with the host's timezone.
+    if not isinstance(at, time) or at.utcoffset() is None:
+        raise ValueError('collaboration.look_around_report_at must be a time of day with a UTC offset, such as '
+                         '"08:30+08:00", or "" for no report')
+    return at
 
 
 def _parse_experts(raw: Any, agents: Mapping[str, AgentConfig]) -> tuple[ExpertProfile, ...]:

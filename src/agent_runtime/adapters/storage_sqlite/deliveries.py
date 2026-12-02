@@ -18,6 +18,16 @@ class SQLiteDeliveryStore:
         data: object = json.loads(str(row["record_json"]))
         return cast(dict[str, Any], data) if isinstance(data, dict) else None
 
+    def merged(self) -> list[tuple[str, dict[str, Any]]]:
+        # (work_key, record) of every delivery whose PR was merged, for evidence that a task is already done.
+        rows = self._db.fetchall("SELECT work_key, record_json FROM deliveries WHERE state = 'merged' ORDER BY work_key")
+        out: list[tuple[str, dict[str, Any]]] = []
+        for row in rows:
+            data: object = json.loads(str(row["record_json"]))
+            if isinstance(data, dict):
+                out.append((str(row["work_key"]), cast(dict[str, Any], data)))
+        return out
+
     def pr_wait(self, repo: str, number: int, branch: str, head: str) -> dict[str, Any] | None:
         rows = self._db.fetchall(
             "SELECT record_json FROM deliveries WHERE json_extract(record_json, '$.wait_repo') = ? "

@@ -18,6 +18,36 @@ class SuggestionStore:
             db.execute("""CREATE TABLE IF NOT EXISTS suggestions (
                 title_key TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, title TEXT NOT NULL, detail TEXT NOT NULL,
                 visible_until REAL NOT NULL, dismissed_until REAL)""")
+            # What the look-around did since its last report, and the days a report was taken for.
+            db.execute("CREATE TABLE IF NOT EXISTS handled (id INTEGER PRIMARY KEY AUTOINCREMENT, line TEXT NOT NULL, "
+                       "at REAL NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS reports (day TEXT PRIMARY KEY, taken_at REAL NOT NULL)")
+            db.commit()
+
+    def log_handled(self, lines: Sequence[str]) -> None:
+        with closing(sqlite3.connect(self._path)) as db, db:
+            now = self._clock()
+            # Reports switched off must not let the log grow without end.
+            db.execute("DELETE FROM handled WHERE at <= ?", (now - timedelta(days=14).total_seconds(),))
+            db.executemany("INSERT INTO handled (line, at) VALUES (?, ?)", [(line, now) for line in lines])
+
+    def reported(self, day: str) -> bool:
+        with closing(sqlite3.connect(self._path)) as db:
+            return db.execute("SELECT 1 FROM reports WHERE day = ?", (day,)).fetchone() is not None
+
+    def handled_lines(self) -> tuple[int, list[str]]:
+        # (the last row read, the handled lines not yet in a delivered report); read only.
+        with closing(sqlite3.connect(self._path)) as db:
+            rows = db.execute("SELECT id, line FROM handled ORDER BY id").fetchall()
+        return (int(rows[-1][0]) if rows else 0), [str(row[1]) for row in rows]
+
+    def mark_reported(self, day: str, upto: int) -> None:
+        # Only once the report is in the Outbox: until then the day stays open and its lines stay for a resend.
+        # Lines logged after the report was read (above upto) wait for the next one.
+        with closing(sqlite3.connect(self._path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("INSERT INTO reports VALUES (?, ?) ON CONFLICT(day) DO NOTHING", (day, self._clock()))
+            db.execute("DELETE FROM handled WHERE id <= ?", (upto,))
 
     def publish(self, suggestions: Sequence[tuple[str, str]]) -> None:
         if not suggestions:

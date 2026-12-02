@@ -361,6 +361,10 @@ class MCPServerAdapter:
             return None
         return self._error_response(req_id, -32601, f"Method not found: {method}")
 
+    def call_tool(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        # The same tool a local operator calls over MCP, for Hibernaut's own housekeeping in this process.
+        return self._dispatch_tool(tool_name, args, False)
+
     def _handle_tool_call(self, req_id: Any, params: dict[str, Any], remote: bool) -> dict[str, Any]:
         tool_name = str(params.get("name") or "")
         raw_args = params.get("arguments")
@@ -550,6 +554,8 @@ class MCPServerAdapter:
                 "reclaimed": res.reclaimed,
                 "reason": res.reason,
                 "workdir": res.workdir,
+                "branch": res.branch,
+                "kept_ref": res.kept_ref,
             }
 
         if tool_name == "hibernaut_abandon_delivery":

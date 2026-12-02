@@ -20,7 +20,9 @@ def test_configured_steward_checks_read_only_and_publishes_only_to_hub(tmp_path,
         "launchers": {"fake": {"command": fake_command(tmp_path)}},
         "executors": {"claude-code": {"launcher": "fake"}},
         "agents": {"chief": {"role": "steward", "executor": "claude-code"}},
-        "collaboration": {"enabled": True, "hub": {"enabled": True, "listen_port": 0, "base_path": "/hub"}},
+        # Due all day long, so the first look-around of the day takes the report.
+        "collaboration": {"enabled": True, "hub": {"enabled": True, "listen_port": 0, "base_path": "/hub"},
+                          "look_around_report_at": "00:00+00:00"},
         "timers": [{"name": "look-around", "inbox_id": "user:main", "interval_seconds": 600}],
     }
     forbidden = ["write_memory", "memory_propose_write", "forward_to_inbox", "dokploy", "create_repo", "Bash"]
@@ -44,7 +46,10 @@ def test_configured_steward_checks_read_only_and_publishes_only_to_hub(tmp_path,
             timer, = daemon.timers.fetch_due("2099-01-01T00:00:00+00:00")
             assert daemon.scheduler.tick(timer.due_at) == 1
             await daemon.pool.wait_until_idle(15)
-            assert daemon.outbox.fetch_pending() == []
+            # Nothing but the one morning report, to where approvals go.
+            for message in daemon.outbox.fetch_pending():
+                assert message.inbox_id == "user:main" and message.metadata["notify_approver"] is True
+                assert message.content.startswith("巡视报告 ")
             status, result = hub_call(daemon, "suggestions")
             assert status == 200
             return result["suggestions"]
@@ -70,6 +75,8 @@ def test_configured_steward_checks_read_only_and_publishes_only_to_hub(tmp_path,
                 assert {"--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"} <= set(argv)
                 assert "--resume" not in argv
             assert [error for error, _ in calls[-1]["answers"]] == [False, *([True] * len(forbidden))]
+            [report] = daemon.outbox.fetch_pending()
+            assert report.content.endswith("：没有要你定的事。")
             events = daemon.inbox.list_events(inbox_id="user:main")
             assert len(events) == 4 and all(e.source == "timer:look-around" and e.status == "done" for e in events)
         finally:

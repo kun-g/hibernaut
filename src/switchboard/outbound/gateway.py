@@ -164,6 +164,9 @@ class OutboundGateway:
             origin = self._origin(key)
             if origin is None and event.source == "taskboard" and meta.get("notify_kind"):
                 origin = self._notify_fallback()
+            if origin is None and meta.get("notify_approver") is True:
+                # A report for the person who decides approvals (the look-around's morning report).
+                origin = self._approval_destination()
             if origin is None:
                 return None
             channel, target = origin
@@ -192,6 +195,10 @@ class OutboundGateway:
         if config.notify_target:
             channel = config.notify_channel or config.approval_channel
             return channel, address_target(channel, config.notify_target)
+        return self._approval_destination()
+
+    def _approval_destination(self) -> tuple[str, dict[str, Any]] | None:
+        config = self._config
         if config.approval_target:
             return config.approval_channel, address_target(config.approval_channel, config.approval_target)
         return None

@@ -9,7 +9,7 @@ Hibernaut 是常驻型 Agent（Always-on Agent）的运行时：平时休眠、�
 | 功能 | 做什么 |
 | :--- | :--- |
 | 多入口接单 | `POST /events`、经 Switchboard 转入的 GitHub 和飞书事件、审批卡片回调、MCP、Google Drive 任务队列、定时器；重复事件只执行一次 |
-| 定时检查建议 | 在示例配置中启用协作 Hub 和 `look-around` 定时器，绑定 `user:main` 的全局 Steward 会只读检查最近运行。工作台显示每轮最多 5 条建议，3 天过期，可驳回；同标题驳回后 30 天内不再出现。 |
+| 定时检查建议 | 在示例配置中启用协作 Hub 和 `look-around` 定时器，绑定 `user:main` 的全局 Steward 会只读检查最近运行。工作台显示每轮最多 5 条建议，3 天过期，可驳回；同标题驳回后 30 天内不再出现。巡视前宿主先收掉明确的单子：没有 main 上缺的改动、同一 Drive 任务或 issue 已有合并 PR（按 `work_key`、分支或任务 ID 对，不看编号）或已经停下的，经 `hibernaut_close_session`、`hibernaut_abandon_delivery`、`hibernaut_reclaim_workspace` 放弃并回收，`HEAD` 留在 `refs/hb-abandoned/<branch>`；有 main 上缺的改动的不动。每天 `[collaboration] look_around_report_at`（默认 08:30 北京时间）之后的第一次巡视发一份报告到审批卡所在的地方：已处理、要你定（附推荐）、其他建议，没事也发一行。 |
 | 按 Inbox 并发 | 每个 `inbox_id` 一条串行队列，不同 Inbox 并行；同一个 Issue、Drive 文件或飞书话题的事件接着同一会话和 worktree 做 |
 | 多 Agent 选路 | Agent（角色、Skill、模型、权限边界）与底层执行器（claude / cursor-agent / grok / dsh 等 CLI、Claude Code 启动器）分开配置；Inbox 与 Agent 多对多绑定，按事件指定、会话、Inbox 规则、Inbox 默认、项目与全局默认五级选择；事件指定的 Agent 不在 Inbox 白名单里就明确拒绝 |
 | Steward 与转投 | 项目前台 `steward`：在主检出（或 `workdir`）的 Orca 终端里一次性只读运行，跑完即关，没有 Orca 终端就挂起等人批准重试，不作 daemon 子进程；自己答复或用 `forward_to_inbox` 转投给别的 Agent（同项目、最多主动转投 3 次、回投不计、逐次过权限门禁）；单步活由接手的 Agent 直接回复来源，多步活的结果回投给 Steward 汇总。开发结果直接回复或经 Steward 汇总时，飞书单聊和群话题都收到中文短答复和已有的 PR 链接，完整报告可在 hb 查看 |

@@ -13,7 +13,15 @@ from switchboard.addressing import address_target, reply_target
 from switchboard.envelope import CanonicalEvent
 from switchboard.ports import DeliverStatus
 
-from agent_runtime.core.models import Event, PR_WAKE_SOURCE, CLOSEOUT_SOURCE, TASK_CONTEXT_KEY, TASK_SYNC_KIND, delivery_chat_reply
+from agent_runtime.core.models import (
+    CLOSEOUT_SOURCE,
+    NOTIFY_APPROVER_KEY,
+    PR_WAKE_SOURCE,
+    TASK_CONTEXT_KEY,
+    TASK_SYNC_KIND,
+    Event,
+    delivery_chat_reply,
+)
 from agent_runtime.core.ports import ChannelPort
 from agent_runtime.engine.handler import ApprovalRefused
 
@@ -51,6 +59,7 @@ _PASSTHROUGH_REPORT_KEYS = (
     "stage",
     "trace_id",
     "hop_count",
+    NOTIFY_APPROVER_KEY,
 )
 
 _OUTCOME_BY_KIND: Mapping[str, str] = {

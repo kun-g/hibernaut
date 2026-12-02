@@ -197,7 +197,10 @@ class QuestionAdvisorPort(Protocol):
 
 @runtime_checkable
 class LookAroundPort(Protocol):
-    async def look_around(self, event: Event, caps: RunCapabilities) -> None: ...
+    # The report for the person who decides approvals when one is due, else None.
+    async def look_around(self, event: Event, caps: RunCapabilities) -> str | None: ...
+    # Called once the report look_around returned for event is in the Outbox; a report never confirmed is due again.
+    def report_delivered(self, event: Event) -> None: ...
 
 
 class ExecutorPort(Protocol):
