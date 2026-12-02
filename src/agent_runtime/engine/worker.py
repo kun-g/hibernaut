@@ -351,6 +351,7 @@ class AgentWorker:
         outbox: OutboxPort,
         lock: LockPort,
         sessions: SessionStorePort,
+        receipt_transaction: Callable[[], contextlib.AbstractContextManager[object]] = contextlib.nullcontext,
         executor: ExecutorPort | None = None,
         executors: Mapping[str, ExecutorPort] | None = None,
         project_default_executor: str | None = None,
@@ -411,6 +412,7 @@ class AgentWorker:
         self._code_version = code_version
         self._lock = lock
         self._sessions = sessions
+        self._receipt_transaction = receipt_transaction
         self._lease_ttl_seconds = lease_ttl_seconds
         self._max_retries = max_retries
         self._new_event_policy: NewEventPolicy = new_event_policy
@@ -1721,24 +1723,34 @@ class AgentWorker:
                 "brief": outcome.question_brief, "question": outcome.prompt, "findings": "",
                 "parents": list(final_spec.question_parents),
             }, final_spec.question_inbox)
-        final_session_id = self._apply_outcome(
-            inbox_id,
-            active_session,
-            outcome,
-            final_corr,
-            final_work_key,
-            executor,
-            report_metadata=report_metadata,
-            task_link=final_link,
-            superseded=_superseded([previous_link, claimed_link], final_link, released),
-            claim_with_result=final_link is not None
-            and (claimed_link is None or claimed_link.task_id != final_link.task_id),
-            forward=final_spec,
-            handed_over=handed_over,
-            awaiting_returns=awaiting,
-            returned=returned,
-            task_held=held is not None and bool(held_fields), consultation=consultation,
-        )
+        receipt_suspend = isinstance(outcome, Suspend) and all(is_receipt_resume(evt) for evt in batch)
+        # Serialize close acceptance with the checkpoint and its approval card, after all asynchronous cleanup.
+        with self._receipt_transaction() if receipt_suspend else contextlib.nullcontext():
+            if receipt_suspend and self._receipt_superseded(active_session, include_held_closes=True):
+                # The accepted close owns the session even when its inbox event is waiting for a slot.
+                self._inbox.mark_done(batch_ids)
+                folded_ids = [evt.event_id for evt in folded_events]
+                self._inbox.requeue_processing(folded_ids)
+                _drop_registration()
+                return _BatchEnd(ids=batch_ids + folded_ids, interrupted=True)
+            final_session_id = self._apply_outcome(
+                inbox_id,
+                active_session,
+                outcome,
+                final_corr,
+                final_work_key,
+                executor,
+                report_metadata=report_metadata,
+                task_link=final_link,
+                superseded=_superseded([previous_link, claimed_link], final_link, released),
+                claim_with_result=final_link is not None
+                and (claimed_link is None or claimed_link.task_id != final_link.task_id),
+                forward=final_spec,
+                handed_over=handed_over,
+                awaiting_returns=awaiting,
+                returned=returned,
+                task_held=held is not None and bool(held_fields), consultation=consultation,
+            )
         if inspection and isinstance(outcome, Emit) and isinstance(executor, LookAroundPort):
             # Only now is the report in the Outbox; a Run lost before this point leaves it due again.
             try:
@@ -1769,13 +1781,13 @@ class AgentWorker:
                 await self._close_finished(final_session_id)
         return _BatchEnd(ids=all_done_ids, report=report)
 
-    def _receipt_superseded(self, session: SessionRef) -> bool:
+    def _receipt_superseded(self, session: SessionRef, *, include_held_closes: bool = False) -> bool:
         current = self._sessions.get(session.session_id)
         if current is None or current.status != "suspended" or current.pending_request_id != session.pending_request_id:
             return True
         closes = [event for event in self._inbox.fetch_pending(session.inbox_id) if is_session_close(event)
                   and self._welcome(session.inbox_id, event) and self._matches_pending_approval(event)]
-        return session.session_id in self._closing_sessions(self._runnable(closes))
+        return session.session_id in self._closing_sessions(closes if include_held_closes else self._runnable(closes))
 
     async def _execute_batch(
         self,

@@ -128,6 +128,7 @@ def build_runtime(
 
     worker = AgentWorker(
         worker_id=worker_id,
+        receipt_transaction=db.transaction,
         inbox=inbox,
         timers=timers,
         memory=memory,

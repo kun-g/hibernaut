@@ -907,6 +907,7 @@ def build_daemon(
         if executors_factory is not None:
             return AgentWorker(
                 worker_id=worker_id,
+                receipt_transaction=db.transaction,
                 inbox=inbox,
                 timers=timers,
                 memory=partitions.memory_for(inbox_id),
@@ -933,6 +934,7 @@ def build_daemon(
         executor = executor_factory(inbox_id) if executor_factory is not None else default_executor
         return AgentWorker(
             worker_id=worker_id,
+            receipt_transaction=db.transaction,
             inbox=inbox,
             timers=timers,
             memory=partitions.memory_for(inbox_id),
@@ -1801,6 +1803,7 @@ def build_daemon_from_config(
             )
             return AgentWorker(
                 worker_id=worker_id,
+                receipt_transaction=daemon.db.transaction,
                 inbox=daemon.inbox,
                 timers=daemon.timers,
                 memory=daemon.partitions.memory_for(inbox_id),
@@ -1846,6 +1849,7 @@ def build_daemon_from_config(
                                          deliveries=deliveries)
             return AgentWorker(
                 worker_id=worker_id,
+                receipt_transaction=daemon.db.transaction,
                 inbox=daemon.inbox,
                 timers=daemon.timers,
                 memory=daemon.partitions.memory_for(inbox_id),

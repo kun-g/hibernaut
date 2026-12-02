@@ -163,7 +163,7 @@ python3 scripts/run_updating.py --config hibernaut.toml
 | [`docs/taskboard.md`](docs/taskboard.md) | Taskboard 完整设计方案：职责边界、5 态状态机、DAG 解锁与异常传播、Flow 展开、与 Switchboard 的 Schema 契约、DDL 与门禁 |
 | [`docs/observability-ledger-design.md`](docs/observability-ledger-design.md) | 执行账本（Observability / Ledger）设计基线：定位与边界、双层数据契约、错误分类与分流、日志与计费、重放与 Memory 闸门；接线见架构文档 §11 |
 | [`docs/runner.md`](docs/runner.md) | Runner 执行面设计（v1.0 定稿）：`RunnerPort` 协议与双模传输、多节点注册与亲和、worktree 三道保险、CLI 驱动与看门狗；交互蓝图 [`docs/runner_blueprint.html`](docs/runner_blueprint.html) |
-| [自治执行节点](docs/requirements/autonomous-runner-v2.md) | 在 Relay 节点本地完成开发、评审和 PR 交付，审批由主控处理。通过 `[runner.autonomous].roles` 为 SDE 角色启用。同一 SDE 的旧审批沿用原工作区。跨角色首轮派至节点，断线后按原 Run 查询回执。 |
+| [自治执行节点](docs/requirements/autonomous-runner-v2.md) | 在 Relay 节点本地完成开发、评审和 PR 交付，审批由主控处理。通过 `[runner.autonomous].roles` 为 SDE 角色启用。同一 SDE 的旧审批沿用原工作区。跨角色首轮派至节点，断线后按原 Run 查询回执；主控已接受关闭时，迟到回执不会触发审批卡。 |
 | [`docs/glossary.md`](docs/glossary.md) | 术语表（术语以它为准） |
 | [`docs/requirements/system-steward.md`](docs/requirements/system-steward.md) | 系统 Steward 的需求（R/C 编号） |
 | [`AGENTS.md`](AGENTS.md) | 开发规范与提交门禁 |
