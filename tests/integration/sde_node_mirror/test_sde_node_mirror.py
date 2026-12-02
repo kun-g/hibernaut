@@ -1,6 +1,6 @@
-# This host takes the node's pushed head into the task's local worktree: a fast-forward, a move when nothing of the
-# task is here yet, a merge after the delivery step's own commits, and nothing on a conflict. Before a turn it sends
-# its own commits up the same branch, never forced and never off hb/*.
+# This host takes the node's head, sent back as a git bundle, into the task's local worktree: a fast-forward, a move
+# when nothing of the task is here yet, a merge after the delivery step's own commits, and nothing on a conflict.
+# Before a turn it sends its own commits up the same branch, never forced and never off hb/*.
 from __future__ import annotations
 
 import subprocess
@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from agent_runtime.adapters.executor_cli.remote_dev import RemoteDevError, mirror, publish
+from runner.worktree import bundle_task_commits
 
 
 @pytest.fixture(autouse=True)
@@ -48,44 +49,51 @@ def _world(tmp_path: Path) -> tuple[Path, Path, str]:
     return node, host, base
 
 
-def _push(node: Path) -> str:
-    _git(node, "push", "-q", "origin", "HEAD:refs/heads/hb/issue-1")
-    return _git(node, "rev-parse", "HEAD")
+def _send(node: Path) -> tuple[str, bytes | None]:
+    # What the node returns after a turn: its HEAD and the commits no origin branch holds.
+    _git(node, "fetch", "-q", "origin")
+    dest = node.parent / "turn.bundle"
+    dest.unlink(missing_ok=True)
+    bundle = dest.read_bytes() if bundle_task_commits(node, dest) else None
+    return _git(node, "rev-parse", "HEAD"), bundle
 
 
-def _mirror(host: Path, head: str, base: str) -> str:
-    return mirror(host, remote="origin", branch="hb/issue-1", head=head, base=base, runner_id="mm5")
+def _mirror(host: Path, sent: tuple[str, bytes | None], base: str) -> str:
+    head, bundle = sent
+    return mirror(host, remote="origin", branch="hb/issue-1", head=head, bundle=bundle, base=base, runner_id="mm5")
 
 
 def test_fast_forward_then_nothing_new(tmp_path: Path) -> None:
     node, host, base = _world(tmp_path)
     _commit(node, "one")
-    head = _push(node)
-    assert _mirror(host, head, base).startswith("fast-forwarded")
-    assert _git(host, "rev-parse", "HEAD") == head
-    assert _mirror(host, head, base) == "up to date"
+    sent = _send(node)
+    assert sent[1] is not None
+    assert _mirror(host, sent, base).startswith("fast-forwarded")
+    assert _git(host, "rev-parse", "HEAD") == sent[0]
+    assert _mirror(host, sent, base) == "up to date"
+    # Nothing reached origin: this host pushes, before the next turn or on delivery.
+    assert _git(tmp_path / "origin.git", "for-each-ref", "refs/heads/hb") == ""
 
 
 def test_a_node_on_an_older_base_moves_a_branch_with_no_task_commits(tmp_path: Path) -> None:
     node, host, _ = _world(tmp_path)
     newer = _commit(host, "main moved on")  # this host's base is ahead of the node's
     _commit(node, "one")
-    head = _push(node)
-    assert _mirror(host, head, newer).startswith("moved")
-    assert _git(host, "rev-parse", "HEAD") == head
+    sent = _send(node)
+    assert _mirror(host, sent, newer).startswith("moved")
+    assert _git(host, "rev-parse", "HEAD") == sent[0]
 
 
 def test_delivery_commits_here_are_merged_with_the_node_work(tmp_path: Path) -> None:
     node, host, base = _world(tmp_path)
     _commit(node, "one")
-    first = _push(node)
-    _mirror(host, first, base)
+    _mirror(host, _send(node), base)
     _commit(host, "VERSION", "1.1.0\n")
     _commit(node, "two")
-    second = _push(node)
+    second = _send(node)
     assert _mirror(host, second, base).startswith("merged")
     assert (host / "two").exists() and (host / "VERSION").exists()
-    assert _git(host, "merge-base", "--is-ancestor", second, "HEAD") == ""
+    assert _git(host, "merge-base", "--is-ancestor", second[0], "HEAD") == ""
     # No identity anywhere: the merge commit names Hibernaut instead of failing.
     assert _git(host, "log", "-1", "--format=%cn <%ce>") == "hibernaut <hibernaut@localhost>"
 
@@ -95,23 +103,21 @@ def test_the_merge_commit_takes_the_repository_identity(tmp_path: Path) -> None:
     subprocess.run(["git", "config", "user.name", "delivery-bot"], cwd=host, check=True)
     subprocess.run(["git", "config", "user.email", "bot@example.invalid"], cwd=host, check=True)
     _commit(node, "one")
-    _mirror(host, _push(node), base)
+    _mirror(host, _send(node), base)
     _commit(host, "VERSION", "1.1.0\n")
     _commit(node, "two")
-    assert _mirror(host, _push(node), base).startswith("merged")
+    assert _mirror(host, _send(node), base).startswith("merged")
     assert _git(host, "log", "-1", "--format=%an <%ae>") == "delivery-bot <bot@example.invalid>"
 
 
 def test_a_conflict_leaves_the_worktree_as_it_was(tmp_path: Path) -> None:
     node, host, base = _world(tmp_path)
     _commit(node, "one")
-    first = _push(node)
-    _mirror(host, first, base)
+    _mirror(host, _send(node), base)
     mine = _commit(host, "same", "here\n")
     _commit(node, "same", "node\n")
-    second = _push(node)
     with pytest.raises(RemoteDevError, match="cannot take in"):
-        _mirror(host, second, base)
+        _mirror(host, _send(node), base)
     assert _git(host, "rev-parse", "HEAD") == mine
     assert _git(host, "status", "--porcelain") == ""
 
@@ -130,23 +136,28 @@ def test_publish_sends_only_commits_the_remote_branch_lacks(tmp_path: Path) -> N
     assert _publish(host, base) == ""
 
 
-def test_publish_leaves_a_branch_the_node_pushed_past_this_host(tmp_path: Path) -> None:
-    node, host, base = _world(tmp_path)
+def _push(clone: Path) -> str:
+    _git(clone, "push", "-q", "origin", "HEAD:refs/heads/hb/issue-1")
+    return _git(clone, "rev-parse", "HEAD")
+
+
+def test_publish_leaves_a_branch_already_past_this_host(tmp_path: Path) -> None:
+    other, host, base = _world(tmp_path)
     mine = _commit(host, "version")
     _publish(host, base)
-    _git(node, "pull", "-q", "--ff-only", "origin", "hb/issue-1")
-    _commit(node, "work")
-    ahead = _push(node)
-    # The node's result never arrived; the next turn's result takes its push in.
+    _git(other, "pull", "-q", "--ff-only", "origin", "hb/issue-1")
+    _commit(other, "work")
+    ahead = _push(other)
+    # Never overwritten: the next turn's result is taken in on top of it.
     assert _publish(host, base) == ""
     assert _git(host, "rev-parse", "HEAD") == mine
     assert _git(tmp_path / "origin.git", "rev-parse", "hb/issue-1") == ahead
 
 
 def test_publish_refuses_a_diverged_branch_and_a_branch_off_hb(tmp_path: Path) -> None:
-    node, host, base = _world(tmp_path)
-    _commit(node, "work")
-    pushed = _push(node)
+    other, host, base = _world(tmp_path)
+    _commit(other, "work")
+    pushed = _push(other)
     _commit(host, "version")
     with pytest.raises(RemoteDevError, match="lacks; not pushed"):
         _publish(host, base)

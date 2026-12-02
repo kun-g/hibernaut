@@ -1,4 +1,4 @@
-# Before a Run that pushes its branch the node fast-forwards to what reached the remote branch (the delivery's
+# Before a Run that returns a bundle the node fast-forwards to what this host pushed to the task branch (the delivery's
 # commits); it never merges or forces, and reports a branch that diverged.
 from __future__ import annotations
 

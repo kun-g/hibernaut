@@ -1,5 +1,6 @@
-# The SDE develops on a writable node: the node commits in its hb-* worktree and pushes hb/*, this host takes the
-# commits into the task's own worktree, and a fix round continues the node's session on the same branch.
+# The SDE develops on a writable node: the node commits in its hb-* worktree and sends the commits back as a bundle,
+# this host takes them into the task's own worktree and is the one that pushes hb/*, and a fix round continues the
+# node's session on the same branch.
 from __future__ import annotations
 
 import asyncio
@@ -14,6 +15,8 @@ from tests.support.sde_on_node import (
     NodeWorld,
     caps,
     git,
+    host_log,
+    host_workdir,
     task,
     temp_root,
     write_and_commit,
@@ -41,14 +44,13 @@ def test_the_node_develops_and_this_host_delivers_its_commits() -> None:
                 assert permissions.asked == ["sde.launch", "Write", "Bash"]
                 assert (outcome.executor_session_id or "").endswith(f"@{NODE}")
 
-                # The branch reached origin under hb/* and this host's task worktree holds the same commit.
-                pushed = git(world.origin, "rev-parse", "refs/heads/hb/issue-7")
-                workdir = Path(text.split("Workdir: ", 1)[1].splitlines()[0])
-                assert git(workdir, "rev-parse", "HEAD") == pushed
+                # This host's task worktree holds the node's commit; nothing reached origin from the node.
+                workdir = host_workdir(outcome)
+                node_head = git(Path(world.node_calls()[0]["cwd"]), "rev-parse", "HEAD")
+                assert git(workdir, "rev-parse", "HEAD") == node_head
                 assert git(workdir, "rev-parse", "--abbrev-ref", "HEAD") == "hb/issue-7"
                 assert (workdir / "calc.py").read_text() == FIXED
-                assert git(world.origin, "for-each-ref", "--format=%(refname)", "refs/heads/main") == "refs/heads/main"
-                assert git(world.origin, "rev-parse", "main") != pushed
+                assert git(world.origin, "for-each-ref", "refs/heads/hb") == ""
 
                 start = world.node_calls()[0]
                 assert start["kind"] == "start" and Path(start["cwd"]).name == "hb-issue-7"
@@ -76,7 +78,7 @@ def test_a_later_turn_resumes_the_node_session_and_takes_in_the_delivery_commit_
                 sde = world.sde(world.remote())
                 first = await sde.execute([task()], None, caps(AllowExcept()))
                 assert isinstance(first, Emit), first
-                workdir = Path(first.messages[0].split("Workdir: ", 1)[1].splitlines()[0])
+                workdir = host_workdir(first)
                 # What the delivery step does here: a commit on the task branch, pushed to the same hb/* branch.
                 (workdir / "VERSION").write_text("1.1.0\n")
                 git(workdir, "add", "-A")
@@ -92,10 +94,9 @@ def test_a_later_turn_resumes_the_node_session_and_takes_in_the_delivery_commit_
                 resumed = world.node_calls()
                 starts = [c for c in resumed if c["kind"] == "start"]
                 assert "--resume" in starts[1]["argv"]
-                # The node fast-forwarded to the delivery commit before the turn, so its push was not rejected.
-                assert git(world.origin, "log", "--format=%s", "-3", "hb/issue-7").splitlines() == [
-                    "notes", "Set version 1.1.0", "reject zero"]
-                assert git(workdir, "rev-parse", "HEAD") == git(world.origin, "rev-parse", "hb/issue-7")
+                # The node fast-forwarded to the delivery commit before the turn and built on it.
+                assert host_log(second, 3) == ["notes", "Set version 1.1.0", "reject zero"]
+                assert git(world.origin, "log", "--format=%s", "-1", "hb/issue-7") == "Set version 1.1.0"
             finally:
                 await world.close()
 

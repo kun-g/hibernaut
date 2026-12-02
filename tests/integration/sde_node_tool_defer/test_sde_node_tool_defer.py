@@ -15,7 +15,7 @@ from tests.support.sde_on_node import (
     NodeWorld,
     answer,
     caps,
-    git,
+    host_log,
     task,
     temp_root,
     write_and_commit,
@@ -54,7 +54,7 @@ def test_bash_asks_a_person_and_an_approval_lets_that_call_run_once() -> None:
                 resumed = [c for c in world.node_calls() if c["kind"] == "start"][1]
                 assert "--resume" in resumed["argv"]
                 assert "审批结果：已批准" in resumed["prompt"]
-                assert git(world.origin, "log", "--format=%s", "-1", "hb/issue-7") == "reject zero"
+                assert host_log(done, 1) == ["reject zero"]
             finally:
                 await world.close()
 

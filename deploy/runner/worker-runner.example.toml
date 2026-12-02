@@ -16,7 +16,7 @@ prefix = "hb"
 allowed_callers = ["hibernaut"]
 
 [projects.hibernaut]
-checkout_path = "/Users/YOU/runner-worker/hibernaut"   # hb-* worktrees sit next to it; pushes go to its origin
+checkout_path = "/Users/YOU/runner-worker/hibernaut"   # hb-* worktrees sit next to it; fetched from, never pushed to
 default_base_ref = "origin/main"
 
 [relay]

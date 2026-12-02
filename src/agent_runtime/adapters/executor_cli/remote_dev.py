@@ -1,11 +1,13 @@
 # The SDE's development turn on a writable Runner node (docs/requirements/writable-sde.md): the node runs the CLI in its
-# own hb-* worktree and pushes the task branch; this host mirrors that branch into the task's local worktree, where
-# the review and the delivery work as they do for a local turn.
+# own hb-* worktree and sends its new commits back as a git bundle; this host takes them into the task's local worktree,
+# where the review and the delivery work as they do for a local turn, and is the only side that pushes hb/* (publish).
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 import subprocess
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,7 +23,15 @@ from agent_runtime.adapters.runner_bridge import (
 )
 from agent_runtime.core.models import PermissionDecision, RunCancelled, new_id
 from agent_runtime.core.ports import PermissionPort, RunCapabilities
-from runner.protocol import ReclaimRequest, ReclaimResult, RunRequest, RunnerPort, SESSION_RUNNER_KEY
+from runner.protocol import (
+    RETURN_BUNDLE_KEY,
+    SESSION_RUNNER_KEY,
+    TRACK_BRANCH_KEY,
+    ReclaimRequest,
+    ReclaimResult,
+    RunnerPort,
+    RunRequest,
+)
 from runner.registry import NoEligibleRunnerError, NodeAffinityOfflineError
 from runner.transport.relay_hub import RunnerConnectionLostError
 
@@ -65,8 +75,10 @@ class RemoteTurn:
     native: str | None
     branch: str
     head: str
-    # Uncommitted changes were left on the node; the branch was not pushed.
+    # Uncommitted changes were left on the node; nothing of the turn came back.
     dirty: bool
+    # The turn's new commits as a git bundle; None when it made none.
+    bundle: bytes | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,8 +90,7 @@ class ToolAccess:
 
 
 class _BashWaits:
-    # Until the node's isolation is in place (its own account, a credential that pushes only hb/*, the ruleset), every
-    # Bash call a policy would allow goes to a person; a block still blocks.
+    # runner.sde.bash = "defer": every Bash call a policy would allow goes to a person; a block still blocks.
     def __init__(self, inner: PermissionPort) -> None:
         self._inner = inner
 
@@ -100,7 +111,7 @@ class RemoteDevelopment:
         project_key: str,
         timeout_seconds: float,
         node_wait_seconds: float,
-        bash: BashPolicy = "defer",
+        bash: BashPolicy = "policy",
         poll_interval: float = 0.05,
     ) -> None:
         self._runner = runner
@@ -128,6 +139,7 @@ class RemoteDevelopment:
         owner_scope: str,
         work_key: str,
         name_hint: str | None,
+        track_branch: str,
         prompt: str,
         system: str,
         schema: Mapping[str, Any],
@@ -157,7 +169,10 @@ class RemoteDevelopment:
             output_schema=dict(schema),
             timeout_seconds=self._timeout,
             authorize_tools=True,
-            metadata={**({SESSION_RUNNER_KEY: owner} if owner else {}), "push_branch": True},
+            # The node holds no push credential: it fast-forwards to track_branch, which this host pushes, and
+            # returns its commits as a bundle.
+            metadata={**({SESSION_RUNNER_KEY: owner} if owner else {}), RETURN_BUNDLE_KEY: True,
+                      TRACK_BRANCH_KEY: track_branch},
         )
         stop = asyncio.Event()
         run_task = asyncio.create_task(submit_waiting(self._runner, req, policy.authorize, stop, self._node_wait))
@@ -184,8 +199,16 @@ class RemoteDevelopment:
         ref = result.worktree_ref
         if ref is None or not ref.branch or not ref.head_sha:
             raise RemoteDevError(f"{result.runner_id} reported no branch and HEAD for {work_key}")
+        if result.bundle is None and not ref.dirty:
+            # A dirty tree is not bundled (the turn goes back to commit). Otherwise nodes that cannot return a bundle
+            # are not offered the Run, so this is a replay whose bundle the cache dropped: the commits never arrived.
+            raise RemoteDevError(f"{result.runner_id} returned no bundle for {work_key}; its commits did not arrive")
+        try:
+            bundle = base64.b64decode(result.bundle, validate=True) if result.bundle else None
+        except ValueError:
+            raise RemoteDevError(f"{result.runner_id} returned a malformed bundle for {work_key}") from None
         return RemoteTurn(runner_id=result.runner_id, report=result.structured_output, native=owned,
-                          branch=ref.branch, head=ref.head_sha, dirty=bool(ref.dirty))
+                          branch=ref.branch, head=ref.head_sha, dirty=bool(ref.dirty), bundle=bundle)
 
     async def reclaim(self, *, owner_scope: str, work_key: str, merged_head: str | None) -> ReclaimResult:
         return await self._runner.reclaim_workspace(ReclaimRequest(
@@ -223,6 +246,32 @@ def name_hint(branch: str) -> str:
     return branch.removeprefix(f"{NAMESPACE}/")
 
 
+def _take_in(workdir: Path, *, remote: str, branch: str, head: str, bundle: bytes | None, runner_id: str) -> None:
+    env = remote_env(os.environ)
+    # The bundle's prerequisites are commits the node had from the remote: fetch them first.
+    fetched = _git(workdir, "fetch", "--quiet", remote, env=env)
+    if fetched.returncode != 0:
+        raise RemoteDevError(f"cannot fetch {remote} before taking in {runner_id}'s commits: "
+                             f"{(fetched.stderr or fetched.stdout).strip()[:300]}")
+    if bundle is None:
+        # No new commits on the node: its HEAD is something the remote already has.
+        if _has_commit(workdir, head):
+            return
+        got = _git(workdir, "fetch", "--quiet", remote, f"refs/heads/{branch}", env=env)
+    else:
+        with tempfile.TemporaryDirectory(prefix="hb-bundle-") as tmp:
+            path = Path(tmp) / "turn.bundle"
+            path.write_bytes(bundle)
+            got = _git(workdir, "fetch", "--quiet", str(path), "HEAD")
+    if got.returncode != 0 or not _has_commit(workdir, head):
+        raise RemoteDevError(f"cannot take in {head[:12]} from {runner_id}: "
+                             f"{(got.stderr or got.stdout).strip()[:300] or 'the commit is not in what it sent'}")
+
+
+def _has_commit(workdir: Path, sha: str) -> bool:
+    return _git(workdir, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0
+
+
 def _identity(workdir: Path) -> tuple[str, ...]:
     # The merge commit this host makes: the repository's own identity where one is set, never the host's guess.
     args: list[str] = []
@@ -234,6 +283,10 @@ def _identity(workdir: Path) -> tuple[str, ...]:
 
 def _ancestor(workdir: Path, older: str, newer: str) -> bool:
     return _git(workdir, "merge-base", "--is-ancestor", older, newer).returncode == 0
+
+
+def holds(workdir: Path, merged: str, node_head: str) -> bool:
+    return _ancestor(workdir, node_head, merged)
 
 
 def publish(workdir: Path, *, remote: str, branch: str, base: str) -> str:
@@ -261,7 +314,7 @@ def publish(workdir: Path, *, remote: str, branch: str, base: str) -> str:
             raise RemoteDevError(f"cannot fetch {branch} from {remote}: "
                                  f"{(fetched.stderr or fetched.stdout).strip()[:300]}")
     if there and _ancestor(workdir, local, there):
-        # The node pushed past this host (its result was lost on the way): the next turn's result takes it in.
+        # The remote branch is already past this host: nothing to send, and the next turn takes it in.
         return ""
     if there and not _ancestor(workdir, there, local):
         raise RemoteDevError(f"{branch} on {remote} ({there[:12]}) has commits this worktree lacks; not pushed")
@@ -272,15 +325,15 @@ def publish(workdir: Path, *, remote: str, branch: str, base: str) -> str:
     return f"pushed {branch} at {local[:12]}"
 
 
-def mirror(workdir: Path, *, remote: str, branch: str, head: str, base: str, runner_id: str) -> str:
-    # Brings the node's pushed head into the local task worktree. Returns what was done, for the task's log.
+def mirror(workdir: Path, *, remote: str, branch: str, head: str, bundle: bytes | None, base: str,
+           runner_id: str) -> str:
+    # Brings the node's head into the local task worktree, from the bundle it returned (or from the remote branch
+    # when it made no new commits). Returns what was done, for the task's log.
     local = _git(workdir, "rev-parse", "HEAD").stdout.strip()
     if local == head:
         return "up to date"
-    fetched = _git(workdir, "fetch", "--quiet", remote, f"refs/heads/{branch}", env=remote_env(os.environ))
-    if fetched.returncode != 0 or _git(workdir, "cat-file", "-e", f"{head}^{{commit}}").returncode != 0:
-        raise RemoteDevError(f"cannot fetch {branch} ({head[:12]}) pushed by {runner_id}: "
-                             f"{(fetched.stderr or fetched.stdout).strip()[:300]}")
+    if not _has_commit(workdir, head):
+        _take_in(workdir, remote=remote, branch=branch, head=head, bundle=bundle, runner_id=runner_id)
     if _ancestor(workdir, head, local):
         return "nothing new"
     if _git(workdir, "status", "--porcelain").stdout.strip():

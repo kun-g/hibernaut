@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
+import re
+import tempfile
 import time
 from dataclasses import dataclass, replace
 from functools import partial
@@ -20,8 +23,14 @@ from runner.cli_drivers import (
     default_cli_drivers,
     format_prefixed_session_id,
 )
+from runner.bundle_retention import RecentBundles
 from runner.config import NamespacePolicy, ProjectCheckout, RunnerConfig
 from runner.protocol import (
+    BUNDLES_KEPT,
+    MAX_BUNDLE_BYTES,
+    MAX_RESULT_BYTES,
+    RETURN_BUNDLE_KEY,
+    TRACK_BRANCH_KEY,
     ErrorKind,
     InterruptRequest,
     InterruptResult,
@@ -45,7 +54,7 @@ from runner.worktree import (
     OrcaWorktreeBackend,
     WorkspaceIsolationError,
     WorktreeManager,
-    push_task_branch,
+    bundle_task_commits,
     sync_task_branch,
     worktree_fingerprint,
 )
@@ -90,9 +99,22 @@ class _InFlightRun:
     grace_seconds: float = 2.0
 
 
-def _pushes_branch(req: RunRequest) -> bool:
-    # docs/runner.md §11: a writable Run that asks for its branch to be pushed first takes in the remote branch.
-    return not req.readonly and bool(req.metadata.get("push_branch"))
+_BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+
+
+def _returns_bundle(req: RunRequest) -> bool:
+    # docs/runner.md §11: a writable Run whose commits go back to the control plane as a bundle, which pushes them.
+    return not req.readonly and bool(req.metadata.get(RETURN_BUNDLE_KEY))
+
+
+def _tracked_branch(req: RunRequest, policy: NamespacePolicy, own: str) -> str:
+    # The control plane's name for the task branch, which it pushes; the node's own branch may carry a suffix.
+    tracked = req.metadata.get(TRACK_BRANCH_KEY, own)
+    # A plain branch name: it goes into a refspec, where a ":" or a leading "+" would write some other ref.
+    if (not isinstance(tracked, str) or not tracked.startswith(f"{policy.prefix}/") or ".." in tracked
+            or not _BRANCH_RE.fullmatch(tracked)):
+        raise WorkspaceIsolationError(f"track_branch {tracked!r} is not a {policy.prefix}/* branch")
+    return tracked
 
 
 def _tool_authorization_refusal(req: RunRequest, driver: CLIDriver, authorizer: ToolAuthorizer | None) -> str | None:
@@ -146,6 +168,9 @@ class RunnerDaemon:
         self._stream_pipe: StreamPipe = stream_pipe or NoopStreamPipe()
         self._active_runs: dict[str, _InFlightRun] = {}
         self._completed_runs: dict[str, RunResult] = {}
+        # Bounds memory only: the SDE never replays a finished run_id (after a lost connection it sends a new one, and
+        # the commits still on the node ride in that turn's bundle).
+        self._bundled = RecentBundles(max(BUNDLES_KEPT, self._config.max_concurrent))
         self._run_identities: dict[str, RunIdentity] = {}
         self._active_slots = 0
         # One process tree per workspace: an entry stays until its run's process group has been reaped.
@@ -203,6 +228,7 @@ class RunnerDaemon:
                 available=available,
             ),
             labels=dict(self._config.labels),
+            returns_bundle=not self._config.readonly_only,
         )
 
     async def capabilities(self) -> RunnerCapabilities:
@@ -280,6 +306,7 @@ class RunnerDaemon:
             # hub caches the same way.
             if result.status != "refused":
                 self._completed_runs[req.run_id] = result
+                self._keep_recent_bundles(req.run_id, result)
             if not entry.future.done():
                 entry.future.set_result(result)
             return result
@@ -454,10 +481,11 @@ class RunnerDaemon:
                 )
         except (WorkspaceIsolationError, ChildEnvError) as exc:
             return self._refused(req, started_at, start_mono, "permission_denied", str(exc))
-        if _pushes_branch(req):
+        if _returns_bundle(req):
             try:
-                behind = await _to_thread_to_completion(sync_task_branch, resolved.workdir, resolved.branch)
-            except ChildEnvError as exc:
+                tracked = _tracked_branch(req, policy, resolved.branch)
+                behind = await _to_thread_to_completion(sync_task_branch, resolved.workdir, tracked)
+            except (ChildEnvError, WorkspaceIsolationError) as exc:
                 return self._refused(req, started_at, start_mono, "permission_denied", str(exc))
             if behind is not None:
                 return self._refused(req, started_at, start_mono, "tool_error", f"sync_branch: {behind}")
@@ -612,31 +640,21 @@ class RunnerDaemon:
             parsed = ParsedCLIOutput()
 
         final_wt_ref = resolved.ref
-        # Only a request that asks for its branch to be pushed (docs/runner.md §11) reports the end-of-run ref; every
-        # other Run keeps the ref it started from.
-        if _pushes_branch(req) and resolved.workdir.exists():
+        bundle: str | None = None
+        # Only a request that returns a bundle (docs/runner.md §11) reports the end-of-run ref; every other Run keeps
+        # the ref it started from.
+        if _returns_bundle(req) and resolved.workdir.exists():
             final_wt_ref = await _to_thread_to_completion(
                 self._worktrees.snapshot_ref, req.work_key, resolved.branch, resolved.workdir
             )
-            # Uncommitted work is not pushed; worktree_ref.dirty tells the caller, which sends the CLI back to commit.
+            # Uncommitted work is not sent; worktree_ref.dirty tells the caller, which sends the CLI back to commit.
             if status == "succeeded" and not final_wt_ref.dirty:
                 try:
-                    push_out = await _to_thread_to_completion(
-                        push_task_branch,
-                        resolved.workdir,
-                        resolved.branch,
-                        allowed_prefix=f"{policy.prefix}/",
-                    )
-                    if push_out.returncode != 0:
-                        status = "failed"
-                        error_kind = "tool_error"
-                        error_summary = f"push_branch failed: {(push_out.stderr or push_out.stdout).strip()[:400]}"
-                except WorkspaceIsolationError as exc:
-                    status = "failed"
-                    error_kind = "permission_denied"
-                    error_summary = str(exc)
+                    bundle = await _to_thread_to_completion(self._bundle, resolved.workdir)
+                except (RuntimeError, OSError) as exc:
+                    status, error_kind, error_summary = "failed", "tool_error", str(exc)[:500]
 
-        return RunResult(
+        result = RunResult(
             run_id=req.run_id,
             runner_id=self._config.runner_id,
             status=status,
@@ -650,10 +668,36 @@ class RunnerDaemon:
             structured_output=parsed.structured_output,
             log_ref=sup_out.log_ref,
             worktree_ref=final_wt_ref,
+            bundle=bundle,
             started_at=started_at,
             ended_at=utc_now_iso(),
             duration_ms=max(0, int((time.monotonic() - start_mono) * 1000)),
         )
+        if bundle:
+            size = len(json.dumps(result.to_dict(), ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            if size > MAX_RESULT_BYTES:
+                # Sent as is, the frame would break the relay connection and the caller would wait for a node that
+                # already finished: fail the Run instead, without the bundle.
+                result = replace(result, status="failed", error_kind="tool_error", bundle=None,
+                                 error_summary=f"the result with its bundle is {size} bytes, over the relay's "
+                                               f"{MAX_RESULT_BYTES} bytes; nothing was sent")
+        return result
+
+    def _keep_recent_bundles(self, run_id: str, result: RunResult) -> None:
+        for old in self._bundled.admit(run_id, result):
+            if (cached := self._completed_runs.get(old)) is not None:
+                self._completed_runs[old] = replace(cached, bundle=None)
+
+    def _bundle(self, workdir: Path) -> str:
+        with tempfile.TemporaryDirectory(dir=self._config.state_dir, prefix="bundle-") as tmp:
+            dest = Path(tmp) / "run.bundle"
+            if not bundle_task_commits(workdir, dest):
+                return ""
+            size = dest.stat().st_size
+            if size > MAX_BUNDLE_BYTES:
+                raise RuntimeError(f"the Run's commits make a {size}-byte bundle, over the relay's {MAX_BUNDLE_BYTES} "
+                                   "bytes; nothing was sent")
+            return base64.b64encode(dest.read_bytes()).decode("ascii")
 
     async def _stop_unless_armed(self, gate: ToolGate, entry: _InFlightRun) -> None:
         try:

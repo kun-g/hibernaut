@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from collections.abc import Mapping, Sequence
 
-from runner.protocol import PINNED_RUNNER_KEY, RunRequest, RunnerCapabilities, utc_now_iso
+from runner.protocol import PINNED_RUNNER_KEY, RETURN_BUNDLE_KEY, RunRequest, RunnerCapabilities, utc_now_iso
 
 
 class NodeAffinityOfflineError(RuntimeError):
@@ -308,5 +308,7 @@ class RunnerRouter:
         if req.interactive and (caps.interactive_surface != "orca" or executor.interactive_surface != "orca"):
             return False
         if req.authorize_tools and not executor.tool_authorization:
+            return False
+        if req.metadata.get(RETURN_BUNDLE_KEY) and not caps.returns_bundle:
             return False
         return True

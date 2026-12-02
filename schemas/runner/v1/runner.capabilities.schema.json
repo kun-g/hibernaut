@@ -29,6 +29,10 @@
     },
     "worktree_backend": { "enum": ["orca", "git"] },
     "interactive_surface": { "enum": ["orca", "none"] },
+    "returns_bundle": {
+      "type": "boolean",
+      "description": "Writable Runs with metadata.return_bundle send their commits back as a git bundle; absent means no."
+    },
     "labels": {
       "type": "object",
       "additionalProperties": { "type": "string" }
