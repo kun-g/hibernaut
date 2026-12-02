@@ -40,6 +40,7 @@ class AutonomousCheckpoint:
     inner_executor_session_id: str | None = None
     pending_request_id: str | None = None
     uncertain_run_id: str | None = None
+    notice_route: dict[str, str] | None = None
     waiting_node: bool = False
     pending_events: tuple[Event, ...] = ()
 
@@ -53,6 +54,7 @@ class AutonomousCheckpoint:
                 "inner_executor_session_id": self.inner_executor_session_id,
                 "pending_request_id": self.pending_request_id,
                 "uncertain_run_id": self.uncertain_run_id,
+                "notice_route": self.notice_route,
                 "waiting_node": self.waiting_node,
                 "pending_events": [serialize_event(e) for e in self.pending_events],
             },
@@ -87,6 +89,7 @@ class AutonomousCheckpoint:
             inner_executor_session_id=inner_sid if isinstance(inner_sid, str) and inner_sid else None,
             pending_request_id=req_id if isinstance(req_id, str) and req_id else None,
             uncertain_run_id=data.get("uncertain_run_id"),
+            notice_route=data.get("notice_route"),
             waiting_node=bool(data.get("waiting_node", False)),
             pending_events=tuple(deserialize_event(e) for e in pending),
         )

@@ -1871,9 +1871,6 @@ def sde_work_key(events: Sequence[Event], session: SessionRef | None) -> str:
 
 def sde_reply_route(events: Sequence[Event], session: SessionRef | None) -> dict[str, str]:
     # The route the worker gives the task's results.
-    state = _State.load(session.checkpoint) if session else None
-    if state is not None and state.reply:
-        return dict(state.reply)
     spec = session.forward if session is not None else None
     key = (spec.origin_key if spec is not None else None) or (session.correlation_key if session is not None else None)
     found = {"correlation_key": key or events[0].correlation_key}

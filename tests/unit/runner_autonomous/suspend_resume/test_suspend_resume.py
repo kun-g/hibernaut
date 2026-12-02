@@ -81,7 +81,7 @@ async def _test_suspend_frees_slot_and_resumes(tmp_path: Path) -> None:
                 "pr.merge": PermissionDecision(action="defer", reason="needs human approval"),
             }
         )
-        ev1 = Event(inbox_id="hb:main", source="feishu", external_id="e1", payload={"text": "implement v2"})
+        ev1 = Event(inbox_id="hb:main", source="feishu", external_id="e1", payload={"text": "implement v2", "reply_target": "original"})
         out1 = await bridge.execute([ev1], None, FakeHubCaps(perms1))
 
         assert isinstance(out1, Suspend)
@@ -94,6 +94,7 @@ async def _test_suspend_frees_slot_and_resumes(tmp_path: Path) -> None:
         wrapped = AutonomousCheckpoint.load(out1.session_checkpoint)
         assert wrapped is not None
         assert wrapped.runner_id == "mbp"
+        assert wrapped.notice_route == {"reply_target": "original"}
         assert wrapped.inner_checkpoint == '{"phase":"await_merge","pr":42}'
         assert any(name == "pr.merge" for name, _ in perms1.checked)
 
@@ -126,6 +127,7 @@ async def _test_suspend_frees_slot_and_resumes(tmp_path: Path) -> None:
         assert len(mm5_exec.calls) == 0
         wait_cp = AutonomousCheckpoint.load(out_wait.session_checkpoint)
         assert wait_cp is not None and wait_cp.runner_id == "mbp"
+        assert wait_cp.notice_route == wrapped.notice_route
         assert wait_cp.inner_checkpoint == '{"phase":"await_merge","pr":42}'
 
         # Reconnect mbp -> resumed turn routes back to mbp with the exact inner checkpoint and completes PRDelivery!

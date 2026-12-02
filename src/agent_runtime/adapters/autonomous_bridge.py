@@ -169,9 +169,12 @@ class AutonomousRunnerBridge:
             session=session,
             work_key=work_key,
         )
+        # Preserve the destination from the hub input, including across approvals with no channel information.
+        notice_route = (checkpoint.notice_route if checkpoint and checkpoint.notice_route is not None
+                        else sde_reply_route(forward_events, session))
         metadata: dict[str, Any] = {
             AUTONOMOUS_ENVELOPE_KEY: envelope,
-            "notice_context": {**sde_reply_route(forward_events, session), "executor_id": self._executor_id,
+            "notice_context": {**notice_route, "executor_id": self._executor_id,
                                "session_id": session.session_id if session else None},
         }
         if pinned_runner:
@@ -227,6 +230,7 @@ class AutonomousRunnerBridge:
                 inner_executor_session_id=inner_exec_sid,
                 pending_request_id=pending_req_id,
                 uncertain_run_id=uncertain,
+                notice_route=notice_route,
                 waiting_node=True,
                 pending_events=tuple(forward_events),
             )
@@ -264,6 +268,7 @@ class AutonomousRunnerBridge:
                 inner_checkpoint=outcome.session_checkpoint,
                 inner_executor_session_id=outcome.executor_session_id,
                 pending_request_id=outcome.request_id,
+                notice_route=notice_route,
                 waiting_node=False,
             )
             return replace(
