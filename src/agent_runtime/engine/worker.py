@@ -11,6 +11,7 @@ from typing import Any, Never, assert_never, cast
 
 from agent_runtime.core.models import (
     ADVICE_SOURCE,
+    Advice,
     QUESTION_SOURCE,
     CLOSE_SOURCE,
     FORWARD_SOURCE,
@@ -369,6 +370,8 @@ class AgentWorker:
         new_event_policy: NewEventPolicy = "defer",
         interrupt_poll_interval_seconds: float = 0.02,
         max_interrupt_restarts: int = 10,
+        # When the next morning digest goes out (a to_utc_iso() time); None asks for every approval at once.
+        next_digest: Callable[[], str] | None = None,
     ) -> None:
         registry: dict[str, ExecutorPort] = dict(executors) if executors is not None else {}
         if executor is not None:
@@ -409,6 +412,7 @@ class AgentWorker:
         self._new_event_policy: NewEventPolicy = new_event_policy
         self._interrupt_poll_interval_seconds = interrupt_poll_interval_seconds
         self._max_interrupt_restarts = max_interrupt_restarts
+        self._next_digest = next_digest
         self._wake_signals: dict[str, asyncio.Event] = {}
         self._retired = False
         self._interruptible = True
@@ -865,7 +869,7 @@ class AgentWorker:
         asker = self._sessions.find_by_request_id(data["request"])
         if asker is None or asker.session_id != data["asker"] or asker.status != "suspended":
             return
-        action, message, recommendation = "upstream", "派活方当前无法回答。", ""
+        advice = Advice("upstream", "派活方当前无法回答。")
         agent = event_agent_id(event)
         try:
             agent = self._agent_for(event.inbox_id, event, agent, None)
@@ -873,19 +877,21 @@ class AgentWorker:
             if isinstance(executor, QuestionAdvisorPort):
                 caps = _ScopedCapabilities(self._memory, self._timers, self._permissions, lambda: [],
                                            lambda: self._retired, None)
-                action, message, recommendation = await executor.advise(event, caps)
+                advice = await executor.advise(event, caps)
         except Exception:
             logging.getLogger(__name__).exception("Consultation failed for %s", data["request"])
-        findings = "\n".join(filter(None, (data["findings"], message)))
-        if action == "upstream":
+        findings = "\n".join(filter(None, (data["findings"], advice.message)))
+        if advice.action == "upstream":
             question = self._dispatcher_question(event.inbox_id, agent or "", {**data, "findings": findings})
             if question is not None:
                 self._queue_event(question)
                 return
+        handled = advice.action in ("answer", "retry")
         self._queue_event(Event(inbox_id=asker.inbox_id, source=ADVICE_SOURCE, session_id=asker.session_id,
                                 external_id=data["request"], payload={"approval_request_id": data["request"],
-                                    "comment": findings, "escalate": action != "answer",
-                                    "recommendation": recommendation}))
+                                    "comment": findings, "escalate": not handled,
+                                    "action": advice.action if handled else "escalate",
+                                    "recommendation": advice.recommendation, "urgent": advice.urgent}))
 
     def _close_with_parent(self, inbox_id: str, event: Event) -> RunReport | None:
         session = self._sessions.get(event.session_id) if event.session_id else None
@@ -2517,6 +2523,8 @@ class AgentWorker:
                 if consultation is not None:
                     self._queue_event(consultation)
                     return target_sid
+                # Neither urgent nor settled by a dispatcher: the card goes out with the morning digest.
+                digest = self._next_digest() if outcome.digest and self._next_digest is not None else None
                 self._outbox.enqueue(
                     inbox_id=inbox_id,
                     content=prompt,
@@ -2527,9 +2535,11 @@ class AgentWorker:
                         "session_id": target_sid,
                         "outcome_kind": "suspend",
                         "approval_request_id": request_id,
+                        **({"digest_at": digest} if digest else {}),
                         # Waiting for a person keeps the task in_progress (no release).
                         **(_task_fields(task_link, "update_stage", "awaiting_approval") if task_link else {}),
                     },
+                    not_before=digest,
                 )
                 return target_sid
             case _ as unreachable:

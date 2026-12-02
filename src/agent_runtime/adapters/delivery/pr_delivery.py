@@ -488,6 +488,8 @@ def _remote_problem(prefix: str, proc: subprocess.CompletedProcess[str]) -> _Pro
     return error(f"{prefix}: {_tail(output, 800)}", f"{_operation(proc.args)}时，{why}")
 
 
+_NOT_MERGEABLE = re.compile(r"\bnot mergeable\b|cannot be cleanly created|\bmerge conflicts?\b", re.I)
+
 _HANDBACK_SUMMARY = {"conflict": "合入最新基线时出现了冲突", "checks": "推送前的仓库检查未通过",
                      "ci": "合并前的 CI 检查未通过"}
 
@@ -1179,7 +1181,16 @@ class PRDelivery:
                 )
                 if not moved:
                     method = f"--{cfg.merge_method}"
-                    self._gh(cwd, "pr", "merge", str(rec.pr_number), method, "--match-head-commit", rec.head_sha)
+                    merged = self._gh(cwd, "pr", "merge", str(rec.pr_number), method, "--match-head-commit",
+                                      rec.head_sha, check=False)
+                    if merged.returncode != 0 and _NOT_MERGEABLE.search(merged.stderr or merged.stdout):
+                        # The base moved into a conflict after CI passed; GitHub's mergeability was not known yet.
+                        moved = True
+                        rec.history.append(f"PR #{rec.pr_number} could not be merged into {cfg.remote}/"
+                                           f"{cfg.base_branch}; merging {cfg.remote}/{cfg.base_branch} again")
+                    elif merged.returncode != 0:
+                        raise _remote_problem("gh pr merge failed", merged)
+                if not moved:
                     view = self._gh(cwd, "pr", "view", str(rec.pr_number), "--json", "state,mergeCommit")
                     try:
                         data = cast(dict[str, Any], json.loads(view.stdout))
@@ -1194,7 +1205,8 @@ class PRDelivery:
                     rec.history.append(f"PR #{rec.pr_number} merged as {rec.merge_sha[:12]}")
                     return
             # The base's version changed after this PR computed its own (a concurrent PR merged first), or the PR
-            # conflicts with the base and GitHub will not run CI for it.
+            # conflicts with the base: GitHub will not run CI for it or refused the merge. A conflict that git cannot
+            # resolve here goes back to the developer as a hand-back.
             rec.base_moves += 1
             self._prepare(req, rec, is_interrupted)
             self._push(req, rec)

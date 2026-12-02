@@ -225,6 +225,8 @@ class InMemoryOutbox:
         inbox_id: str,
         content: str,
         metadata: dict[str, Any] | None = None,
+        *,
+        not_before: str | None = None,
     ) -> OutboxMessage:
         msg = OutboxMessage(
             message_id=new_id("msg"),
@@ -233,6 +235,7 @@ class InMemoryOutbox:
             status="pending",
             attempts=0,
             metadata=dict(metadata or {}),
+            next_retry_at=not_before,
         )
         self._messages[msg.message_id] = msg
         self._order.append(msg.message_id)

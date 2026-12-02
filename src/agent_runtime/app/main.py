@@ -15,6 +15,7 @@ from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Mutable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -139,6 +140,7 @@ from agent_runtime.app.config import (
     SwitchboardLinkConfig,
     config_changes,
     load_config,
+    next_digest_at,
     remote_agent_limits,
     remote_executors,
 )
@@ -1784,7 +1786,11 @@ def build_daemon_from_config(
                 lock=daemon.lock,
                 sessions=daemon.sessions,
                 new_event_policy=config.runtime.new_event_policy,
+                next_digest=_next_digest,
             )
+
+        digest_at = config.runtime.approval_digest_at
+        _next_digest = (lambda: next_digest_at(digest_at, datetime.now(UTC))) if digest_at is not None else None
 
         def _cli_on_reports(reports: list[RunReport]) -> None:
             if daemon.gdrive_result_writer is None:

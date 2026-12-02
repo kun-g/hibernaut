@@ -448,8 +448,26 @@ class Suspend:
     telemetry: RunTelemetry | None = field(default=None, compare=False)
     # A timer wakes this request instead of sending a prompt to a person.
     resume_after_seconds: int | None = None
-    # Original brief for a development question that a dispatcher may answer.
+    # Original brief for a development question or stuck approval that a dispatcher handles before a person sees it.
     question_brief: str | None = None
+    # A person's approval that may wait for the morning digest: neither urgent (release-blocking, data safety) nor
+    # something a dispatcher could settle.
+    digest: bool = False
+
+
+# What a dispatcher does with a question or approval of a development task it handed out: answer it (or tell the
+# developer how to get unstuck), approve a plain retry, ask its own dispatcher, or escalate it to a person.
+AdviceAction: TypeAlias = Literal["answer", "retry", "upstream", "escalate"]
+
+
+@dataclass(frozen=True, slots=True)
+class Advice:
+    action: AdviceAction
+    message: str
+    # The button recommended to the person ("批准" | "拒绝"); "" when none was given.
+    recommendation: str = ""
+    # An escalation that blocks a release or touches data safety: the person is asked at once, not in the digest.
+    urgent: bool = False
 
 
 RunOutcome: TypeAlias = Silent | Emit | Suspend

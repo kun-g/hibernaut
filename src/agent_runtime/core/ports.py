@@ -5,6 +5,7 @@ from contextlib import AbstractContextManager
 from typing import Any, Protocol, runtime_checkable
 
 from agent_runtime.core.models import (
+    Advice,
     Event,
     FailureRoute,
     OpenRun,
@@ -81,6 +82,9 @@ class OutboxPort(Protocol):
         inbox_id: str,
         content: str,
         metadata: dict[str, Any] | None = None,
+        *,
+        # Held until then (a to_utc_iso() string), as a retry is; None sends it now.
+        not_before: str | None = None,
     ) -> OutboxMessage: ...
     # Only messages that are due: next_retry_at unset or <= now_iso (a to_utc_iso() string; None means now).
     def fetch_pending(self, limit: int = 20, *, now_iso: str | None = None) -> list[OutboxMessage]: ...
@@ -190,9 +194,7 @@ class RunCapabilities(Protocol):
 
 @runtime_checkable
 class QuestionAdvisorPort(Protocol):
-    async def advise(self, event: Event, caps: RunCapabilities) -> tuple[str, str, str]:
-        # (answer | upstream | escalate, findings or answer, recommended button).
-        ...
+    async def advise(self, event: Event, caps: RunCapabilities) -> Advice: ...
 
 
 @runtime_checkable
