@@ -124,6 +124,10 @@ async def control_connection(socket: Path) -> AsyncGenerator[ControlConnection]:
         await writer.wait_closed()
 
 
+class _StaleConnection(Exception):
+    pass
+
+
 class CodexCredentialProxyClient:
     # The one running daemon owns OAuth. One lazy, ephemeral thread serves this broker until
     # disconnect. Losing a response never replays a call that may already have reached SCYS.
@@ -150,53 +154,68 @@ class CodexCredentialProxyClient:
     async def call(self, server: str, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         try:
             async with asyncio.timeout(45):
-                if self.connection is None:
-                    self.connection = await self.stack.enter_async_context(control_connection(self.socket))
-                # config/read is the owner's public configuration API. Never open an OAuth store
-                # or pass transport settings, headers or other services' configuration to a client.
-                effective = await self.connection.request("config/read", {"cwd": str(self.workdir), "includeLayers": False})
-                config = effective.get("config", {})
-                servers: dict[str, Any] = config.get("mcp_servers") or {}
-                settings = servers.get(server)
-                if not isinstance(settings, dict):
-                    raise ValueError("MCP service is not configured in the owner")
-                scope = cast(dict[str, Any], settings)
-                url = urlsplit(scope.get("url") or "")
-                if not url.netloc or f"{url.scheme}://{url.netloc}" != self.origin:
-                    return {"isError": True}
-                tools: dict[str, Any] = scope.get("tools") or {}
-                mode = tools.get(tool, {}).get("approval_mode") or scope.get("default_tools_approval_mode")
-                if (scope.get("enabled") is False or mode == "prompt"
-                        or tool in (scope.get("disabled_tools") or [])
-                        or (scope.get("enabled_tools") is not None and tool not in scope["enabled_tools"])):
-                    return {"isError": True}
-                if not self.thread_id:
-                    overrides = {f"mcp_servers.{k}.enabled": False for k in servers if k != server}
-                    plugins: dict[str, Any] = config.get("plugins") or {}
-                    overrides.update({f"plugins.{k}.enabled": False for k in plugins})
-                    overrides["features.apps"] = False
-                    started = await self.connection.request("thread/start", {
-                        "cwd": str(self.workdir), "ephemeral": True, "sandbox": "read-only",
-                        "config": overrides, "selectedCapabilityRoots": [],
-                    })
-                    if not isinstance(started.get("thread", {}).get("id"), str):
-                        raise ConnectionError("Codex refused the read-only thread")
-                    self.thread_id = started["thread"]["id"]
-                inventory = await self.connection.request("mcpServerStatus/list", {
-                    "threadId": self.thread_id, "serverName": server, "detail": "toolsAndAuthOnly",
-                })
-                registrations = inventory.get("data", [])
-                if len(registrations) != 1:
-                    return {"isError": True}
-                found = registrations[0]
-                if (found.get("name") != server or found.get("httpOrigin") != self.origin
-                        or tool not in found.get("tools", {})
-                        or (self.origin.startswith("https:") and found.get("authStatus") != "oAuth")):
-                    return {"isError": True}
-                return await self.connection.request("mcpServer/tool/call", {
-                    "threadId": self.thread_id, "server": server, "environmentId": found.get("environmentId"),
-                    "tool": tool, "arguments": arguments,
-                })
+                try:
+                    return await self._call(server, tool, arguments)
+                except _StaleConnection:
+                    # The daemon restarts itself to update, which kills the cached connection. Nothing reached
+                    # SCYS yet, so one fresh connection is safe.
+                    await self.close()
+                    return await self._call(server, tool, arguments)
         except (OSError, EOFError, ValueError, ws.WSProtocolError, ws.WSClosed) as exc:
             await self.close()
             raise ConnectionError("the Codex owner is unavailable") from exc
+
+    async def _call(self, server: str, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        reused = self.connection is not None
+        try:
+            if self.connection is None:
+                self.connection = await self.stack.enter_async_context(control_connection(self.socket))
+            # config/read is the owner's public configuration API. Never open an OAuth store
+            # or pass transport settings, headers or other services' configuration to a client.
+            effective = await self.connection.request("config/read", {"cwd": str(self.workdir), "includeLayers": False})
+            config = effective.get("config", {})
+            servers: dict[str, Any] = config.get("mcp_servers") or {}
+            settings = servers.get(server)
+            if not isinstance(settings, dict):
+                raise ValueError("MCP service is not configured in the owner")
+            scope = cast(dict[str, Any], settings)
+            url = urlsplit(scope.get("url") or "")
+            if not url.netloc or f"{url.scheme}://{url.netloc}" != self.origin:
+                return {"isError": True}
+            tools: dict[str, Any] = scope.get("tools") or {}
+            mode = tools.get(tool, {}).get("approval_mode") or scope.get("default_tools_approval_mode")
+            if (scope.get("enabled") is False or mode == "prompt"
+                    or tool in (scope.get("disabled_tools") or [])
+                    or (scope.get("enabled_tools") is not None and tool not in scope["enabled_tools"])):
+                return {"isError": True}
+            if not self.thread_id:
+                overrides = {f"mcp_servers.{k}.enabled": False for k in servers if k != server}
+                plugins: dict[str, Any] = config.get("plugins") or {}
+                overrides.update({f"plugins.{k}.enabled": False for k in plugins})
+                overrides["features.apps"] = False
+                started = await self.connection.request("thread/start", {
+                    "cwd": str(self.workdir), "ephemeral": True, "sandbox": "read-only",
+                    "config": overrides, "selectedCapabilityRoots": [],
+                })
+                if not isinstance(started.get("thread", {}).get("id"), str):
+                    raise ConnectionError("Codex refused the read-only thread")
+                self.thread_id = started["thread"]["id"]
+            inventory = await self.connection.request("mcpServerStatus/list", {
+                "threadId": self.thread_id, "serverName": server, "detail": "toolsAndAuthOnly",
+            })
+        except (OSError, EOFError, ws.WSProtocolError, ws.WSClosed) as exc:
+            if reused:
+                raise _StaleConnection from exc
+            raise
+        registrations = inventory.get("data", [])
+        if len(registrations) != 1:
+            return {"isError": True}
+        found = registrations[0]
+        if (found.get("name") != server or found.get("httpOrigin") != self.origin
+                or tool not in found.get("tools", {})
+                or (self.origin.startswith("https:") and found.get("authStatus") != "oAuth")):
+            return {"isError": True}
+        return await self.connection.request("mcpServer/tool/call", {
+            "threadId": self.thread_id, "server": server, "environmentId": found.get("environmentId"),
+            "tool": tool, "arguments": arguments,
+        })

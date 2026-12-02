@@ -50,6 +50,7 @@ PR_WAKE_SOURCE = "agent:pr_update"
 INTERNAL_SOURCES = frozenset({FORWARD_SOURCE, RETURN_SOURCE, RETURN_CANCELLED_SOURCE, CLOSE_SOURCE, CLOSEOUT_SOURCE,
                               QUESTION_SOURCE, ADVICE_SOURCE, PR_WAKE_SOURCE})
 MCP_APPROVAL_SOURCE = "mcp:approval"
+NODE_RECEIPT_REQUEST = "node_receipt"
 
 
 def utc_now_iso() -> str:
@@ -84,8 +85,18 @@ class Event:
     seq: int | None = field(default=None, compare=False)
 
 
+def is_session_close(event: Event) -> bool:
+    return (event.source in ("session:close", CLOSE_SOURCE) or event.payload.get("action") == "close_session"
+            or event.payload.get("close_session") is True)
+
+
 def is_timed_resume(event: Event) -> bool:
     return event.source == "timer:follow_up" and event.payload.get("event_type") == "suspend.elapsed"
+
+
+def is_receipt_resume(event: Event) -> bool:
+    request_id = event.payload.get("approval_request_id")
+    return is_timed_resume(event) and isinstance(request_id, str) and request_id.startswith(NODE_RECEIPT_REQUEST + "_")
 
 
 def explicit_trace_id(event: Event) -> str | None:

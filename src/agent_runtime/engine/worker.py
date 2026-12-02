@@ -46,6 +46,8 @@ from agent_runtime.core.models import (
     Silent,
     Suspend,
     TaskLink,
+    is_receipt_resume,
+    is_session_close,
     is_timed_resume,
     is_look_around,
     new_id,
@@ -809,12 +811,12 @@ class AgentWorker:
 
     @staticmethod
     def _is_close_session_batch(batch: list[Event]) -> bool:
-        return any(
-            evt.payload.get("action") == "close_session"
-            or evt.payload.get("close_session") is True
-            or evt.source in ("session:close", CLOSE_SOURCE)
-            for evt in batch
-        )
+        return any(is_session_close(evt) for evt in batch)
+
+    def _closing_sessions(self, events: Sequence[Event]) -> set[str]:
+        return {target.session_id for event in events if is_session_close(event)
+                if (target := self._resolve_session(event) or self._named_session(event)) is not None
+                and target.inbox_id == event.inbox_id}
 
     def _handle_close_session(
         self,
@@ -1767,6 +1769,14 @@ class AgentWorker:
                 await self._close_finished(final_session_id)
         return _BatchEnd(ids=all_done_ids, report=report)
 
+    def _receipt_superseded(self, session: SessionRef) -> bool:
+        current = self._sessions.get(session.session_id)
+        if current is None or current.status != "suspended" or current.pending_request_id != session.pending_request_id:
+            return True
+        closes = [event for event in self._inbox.fetch_pending(session.inbox_id) if is_session_close(event)
+                  and self._welcome(session.inbox_id, event) and self._matches_pending_approval(event)]
+        return session.session_id in self._closing_sessions(self._runnable(closes))
+
     async def _execute_batch(
         self,
         *,
@@ -1784,7 +1794,9 @@ class AgentWorker:
         on_attempt: Callable[[], None],
         cancel_telemetry: list[RunTelemetry] | None = None,
     ) -> RunOutcome:
-        if not allow_interrupt and handle is None:
+        # Receipt recovery only reads a terminal result. A close may cancel that lookup even with defer policy.
+        receipt = session_ref if all(is_receipt_resume(evt) for evt in batch) else None
+        if not allow_interrupt and handle is None and receipt is None:
             return await self._execute_with_retry(
                 executor, batch, session_ref, caps, on_attempt=on_attempt, cancel_telemetry=cancel_telemetry
             )
@@ -1808,14 +1820,15 @@ class AgentWorker:
                     interrupted_flag=interrupted_flag,
                     wake_signal=wake_signal,
                     exec_task=exec_task,
+                    receipt=receipt,
                 )
             )
-            if allow_interrupt
+            if allow_interrupt or receipt is not None
             else None
         )
         try:
             outcome = await exec_task
-            if interrupted_flag.is_set():
+            if interrupted_flag.is_set() or (receipt is not None and self._receipt_superseded(receipt)):
                 # Finished in the same instant: the result is dropped, its Run is still recorded where it ran.
                 if outcome.telemetry is not None and cancel_telemetry is not None:
                     cancel_telemetry.append(outcome.telemetry)
@@ -1849,9 +1862,10 @@ class AgentWorker:
         interrupted_flag: asyncio.Event,
         wake_signal: asyncio.Event,
         exec_task: asyncio.Task[RunOutcome],
+        receipt: SessionRef | None = None,
     ) -> None:
         while not exec_task.done():
-            has_new = self._interruptible and any(
+            has_new = self._receipt_superseded(receipt) if receipt is not None else self._interruptible and any(
                 evt.event_id not in known_ids and evt.source not in (RETURN_CANCELLED_SOURCE, CLOSE_SOURCE, QUESTION_SOURCE, PR_WAKE_SOURCE)
                 for evt in self._runnable(self._inbox.fetch_pending(inbox_id))
             )
@@ -1972,8 +1986,12 @@ class AgentWorker:
         resolved: list[tuple[Event, SessionRef | None, tuple[str, str] | None]] = []
         keys_with_decision: set[tuple[str, str]] = set()
         decision_holders: dict[tuple[str, str], str] = {}
+        closing = self._closing_sessions(events)
         for event in events:
             resolved_session = self._resolve_session(event)
+            if is_receipt_resume(event) and resolved_session and resolved_session.session_id in closing:
+                # The close settles first. The next claim discards its now-stale timer.
+                continue
             resolved_key = self._batch_key(event, resolved_session)
             resolved.append((event, resolved_session, resolved_key))
             if resolved_key is not None and self._is_approval_decision(event):
