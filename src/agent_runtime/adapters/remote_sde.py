@@ -10,8 +10,27 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 
 from agent_runtime.adapters.runner_bridge import run_telemetry
-from agent_runtime.core.ports import PermissionPort
-from runner.protocol import ToolCall, ToolDecision
+from agent_runtime.core.models import (
+    Emit,
+    Event,
+    RunCancelled,
+    RunOutcome,
+    SessionRef,
+    Suspend,
+    new_id,
+)
+from agent_runtime.core.ports import PermissionPort, RunCapabilities
+from runner.protocol import (
+    InterruptRequest,
+    ReclaimRequest,
+    ReclaimResult,
+    RunRequest,
+    RunResult,
+    RunnerPort,
+    ToolCall,
+    ToolDecision,
+)
+from runner.registry import AffinityBusyError, NoEligibleRunnerError, NodeAffinityOfflineError
 
 
 class _RemoteToolPolicy:
@@ -24,25 +43,6 @@ class _RemoteToolPolicy:
         if decision.action == "defer":
             self.deferred = (call, decision.reason)
         return ToolDecision(action=decision.action, reason=decision.reason)
-from agent_runtime.core.models import (
-    Emit,
-    Event,
-    RunCancelled,
-    RunOutcome,
-    SessionRef,
-    Suspend,
-    new_id,
-)
-from agent_runtime.core.ports import RunCapabilities
-from runner.protocol import (
-    InterruptRequest,
-    ReclaimRequest,
-    ReclaimResult,
-    RunRequest,
-    RunResult,
-    RunnerPort,
-)
-from runner.registry import AffinityBusyError, NoEligibleRunnerError, NodeAffinityOfflineError
 
 
 @dataclass(frozen=True, slots=True)

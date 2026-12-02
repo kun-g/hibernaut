@@ -64,8 +64,7 @@ def _wrapper_script() -> str:
     return (
         "import json, os, subprocess, sys\n"
         "spec = json.loads(open(sys.argv[1], encoding='utf-8').read())\n"
-        "env = dict(os.environ)\n"
-        "env.update(spec['env'])\n"
+        "env = dict(spec['env'])\n"
         "stdin_path = spec.get('stdin_path')\n"
         "stdin_fp = open(stdin_path, 'rb') if stdin_path else subprocess.DEVNULL\n"
         "out_fp = open(spec['stdout_path'], 'wb')\n"
@@ -104,9 +103,7 @@ class OrcaTerminalSession:
         self._liveness_interval = liveness_interval
 
     def available(self) -> bool:
-        return isinstance(self._orca, SubprocessOrcaRunner) and shutil.which("orca") is not None or not isinstance(
-            self._orca, SubprocessOrcaRunner
-        )
+        return not isinstance(self._orca, SubprocessOrcaRunner) or shutil.which("orca") is not None
 
     async def execute(
         self,
@@ -154,7 +151,7 @@ class OrcaTerminalSession:
 
         cmd_str = f"exec python3 -I {shlex.quote(str(wrapper_path))} {shlex.quote(str(spec_path))}"
         rc, out, err = await self._orca.run(
-            ("terminal", "create", "--cwd", str(cwd), "--title", title, "--command", cmd_str, "--json"),
+            ("terminal", "create", "--worktree", f"path:{cwd}", "--title", title, "--command", cmd_str, "--json"),
             cwd=cwd,
         )
         if rc != 0:
@@ -203,7 +200,7 @@ class OrcaTerminalSession:
                 if isinstance(ec, int):
                     exit_code = ec
                 if raw_exit.get("error"):
-                    stderr_bytes += f"\n{raw_exit['error']}".encode("utf-8")
+                    stderr_bytes += f"\n{raw_exit['error']}".encode()
             except (OSError, ValueError):
                 pass
         if status == "succeeded" and exit_code not in (0, None):
@@ -233,7 +230,7 @@ class OrcaTerminalSession:
         return rc == 0 and handle in out
 
     async def _close_terminal(self, handle: str, cwd: Path) -> None:
-        await self._orca.run(("terminal", "close", "--handle", handle), cwd=cwd)
+        await self._orca.run(("terminal", "close", "--terminal", handle), cwd=cwd)
 
 
 def _parse_handle(raw: str) -> str | None:
@@ -241,12 +238,17 @@ def _parse_handle(raw: str) -> str | None:
         parsed: object = json.loads(raw)
     except ValueError:
         return None
-    if isinstance(parsed, dict):
-        d = cast(dict[str, Any], parsed)
-        for key in ("handle", "id", "terminal_id"):
-            val = d.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
+    # `orca terminal create --json` answers {"ok": true, "result": {"terminal": {"handle": ...}}}; the top-level
+    # "id" is the request id, not a terminal.
+    node: object = parsed
+    for key in ("result", "terminal"):
+        if not isinstance(node, dict):
+            return None
+        node = cast(dict[str, Any], node).get(key)
+    if isinstance(node, dict):
+        val = cast(dict[str, Any], node).get("handle")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
     return None
 
 

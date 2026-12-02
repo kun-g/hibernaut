@@ -1,5 +1,7 @@
 # 多机可写 SDE 开发节点部署指南（MBP + Mac Mini）
 
+> 状态：控制面还没有接入可写节点（`[runner]` 与组装根都不构造 `RemoteSDEExecutor`），按本文部署后 Hibernaut 也不会派发。已知差距见 [`docs/runner.md`](../../docs/runner.md) §11。
+
 本文档说明如何把你的 MacBook Pro 与 Mac Mini 接入 Hibernaut 主控集群，作为**可写、多槽、支持 Orca 可见终端**的软件开发执行节点（`python -m runner.worker_service`）。
 
 ## 1. 与只读节点（`runner.agent_service`）的区别
