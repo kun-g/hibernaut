@@ -422,7 +422,8 @@ def escalation(checkpoint: str | None) -> dict[str, Any] | None:
     if state is None or not _escalated(state):
         return None
     recommendation = state.decision.get("recommendation", "") if state.stage == "needs_input" else state.recommendation
-    return {"recommendation": recommendation, "urgent": state.urgent, "tried": list(state.triage_log)}
+    return {"recommendation": recommendation, "urgent": state.urgent, "tried": list(state.triage_log),
+            "title": _first_line(state.title or state.requirements), "why": _first_line(state.reason)}
 
 
 def _for_dispatcher(state: _State) -> bool:

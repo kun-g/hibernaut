@@ -67,6 +67,8 @@ from agent_runtime.adapters.executor_cli.orca import (
 )
 from agent_runtime.adapters.executor_cli.attempt_notes import AttemptNotes
 from agent_runtime.adapters.executor_cli.steward import GlobalScope, GroupRoster
+from agent_runtime.adapters.executor_cli.look_around_report import LookAroundReporter
+from agent_runtime.adapters.executor_cli.look_around_triage import LookAroundTriage
 from agent_runtime.adapters.executor_cli.reviewer_pool import ReviewerPool, SwitchNotice
 from agent_runtime.adapters.executor_cli.reclaim_sweep import (
     DEFAULT_SWEEP_INTERVAL_SECONDS,
@@ -1405,6 +1407,21 @@ def build_daemon_from_config(
         # The chat's Steward reads the same status as the system Steward, without any system tool.
         runtime_status = RuntimeStatus(ops_status, daemon.reloads)
 
+        def _operator_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+            # The look-around acts only through the operator's own MCP entrances, set up further below.
+            assert daemon.mcp_server is not None
+            return daemon.mcp_server.call_tool(name, args)
+
+        look_around_triage = LookAroundTriage(
+            workspaces=daemon.workspaces, deliveries=deliveries, sessions=daemon.sessions,
+            target_for=lambda record: _sweep_target(record), activity=usage.activity, call=_operator_tool,
+        )
+        report_at = config.collaboration.look_around_report_at
+        look_around_report = (
+            LookAroundReporter(collaboration.suggestions, report_at)
+            if collaboration is not None and collaboration.suggestions is not None and report_at is not None else None
+        )
+
         def _drive_sources() -> DriveSources:
             # Read anew for each repository: the proxy's client token, never a Google credential.
             gdrive = config.gdrive
@@ -1464,6 +1481,8 @@ def build_daemon_from_config(
                     status=None if bound.person_only else runtime_status,
                     publish_suggestions=(collaboration.suggestions.publish
                                          if collaboration is not None and collaboration.suggestions is not None else None),
+                    triage=None if bound.person_only else look_around_triage.run,
+                    report=None if bound.person_only else look_around_report,
                     repo=RepoCreator(
                         config=lambda: targets.repo_tools(inbox), drive=_drive_sources,
                     ) if bound.repo_tools else None,
