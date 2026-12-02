@@ -12,6 +12,7 @@ import time
 import tomllib
 import unittest
 from collections.abc import Callable, Sequence
+from datetime import UTC, datetime, time as dt_time
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -534,6 +535,38 @@ class EndToEndTests(ChatCase):
         self.assertIn(f"任务「{task}」", body)
         self.assertIn("批准 = " + DECISION["approve"], body)
         self.assertIn("拒绝 = " + DECISION["reject"], body)
+
+    def escalating(self, task: str, *, urgent: bool) -> None:
+        text = self.text().replace("[runtime]\n", '[runtime]\napproval_digest_at = "09:00+08:00"\n', 1)
+        self.text = lambda: text  # type: ignore[method-assign]
+        self.set_plan([{"calls": [forward("proj:a", task)]},
+                       {"output": {"action": "escalate", "category": "业务判断", "urgent": urgent,
+                                   "message": "要不要给客户免费延长试用是商业决定；已核实合同没写。", "recommendation": "批准"}}],
+                      [{"output": {"status": "needs_input", "decision": DECISION, "summary": "", "test_evidence": "",
+                                   "question": "给客户免费延长试用吗？", "change_kind": "fix", "change_rationale": "x"}}])
+
+    def cards(self) -> list[str]:
+        return [json.loads(c["json"]["content"])["elements"][0]["content"] for c in self.board.http.calls
+                if c["json"]["msg_type"] == "interactive"]
+
+    async def test_a_business_decision_waits_for_the_morning_report_with_the_recommended_button(self) -> None:
+        self.escalating("延长客户试用", urgent=False)
+        await self.chat("延长客户试用")
+        self.assertEqual(self.cards(), [])
+        [(content, due)] = self.rows("SELECT content, next_retry_at FROM outbox "
+                                     "WHERE json_extract(metadata_json, '$.kind') = 'approval_request'")
+        self.assertIn("派活方说明：业务判断。要不要给客户免费延长试用是商业决定；已核实合同没写。", content)
+        self.assertIn("建议：批准", content)
+        self.assertNotIn("【即时】", content)
+        # 09:00 at +08:00 is 01:00 UTC.
+        self.assertEqual(datetime.fromisoformat(due).astimezone(UTC).time(), dt_time(1, 0), due)
+
+    async def test_an_urgent_one_is_asked_at_once(self) -> None:
+        self.escalating("恢复被删的客户数据", urgent=True)
+        await self.chat("恢复被删的客户数据")
+        [card] = self.cards()
+        self.assertTrue(card.startswith("【即时】阻断上线或涉及数据安全"), card[:80])
+        self.assertIn("建议：批准", card)
 
 
 class ReloadTests(RoutingCase):

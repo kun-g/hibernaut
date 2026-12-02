@@ -10,6 +10,7 @@ from typing import Any, cast
 
 from agent_runtime.adapters.delivery import DeliveryRecord
 from agent_runtime.adapters.executor_cli.reclaim_sweep import SweepTarget
+from agent_runtime.adapters.executor_cli.sde import escalation
 from agent_runtime.adapters.executor_cli.worktree import CommandRunner, _default_runner  # pyright: ignore[reportPrivateUsage]
 from agent_runtime.adapters.storage_sqlite.deliveries import SQLiteDeliveryStore
 from agent_runtime.adapters.storage_sqlite.workspaces import SQLiteWorkspaceStore, WorkspaceRecord
@@ -123,7 +124,20 @@ class LookAroundTriage:
                 # One worktree that cannot be judged must not keep the others from it.
                 _log.exception("Look-around triage failed for %s", record.work_key)
                 found.notes.append(f"{Path(record.workdir).name}：检查出错（{exc}），没有处理")
+        found.decisions += self._escalated()
         return TriageResult(tuple(found.handled), tuple(found.decisions), tuple(found.notes))
+
+    def _escalated(self) -> list[ForDecision]:
+        # Development approvals a dispatcher handed to a person (issue #210): the person decides them on the card.
+        asked: list[ForDecision] = []
+        for session in self._sessions.list_sessions(status="suspended"):
+            found = escalation(session.checkpoint)
+            if found is None:
+                continue
+            tried = "；".join(found["tried"]) or found["why"]
+            asked.append(ForDecision(f"{found['title'] or session.work_key}（审批 {session.pending_request_id}）",
+                                     f"{tried[:300]}（在审批卡上批准或拒绝）", found["recommendation"] or "见审批卡"))
+        return asked
 
     def _triage(self, record: WorkspaceRecord, found: _Round) -> None:
         target = self._target_for(record)

@@ -91,6 +91,9 @@ class RuntimeConfig:
     inbox_bindings: tuple[WorkdirBinding, ...] = ()
     host_mcp_profile: Path | None = None
     gitlab_merge_profile: Path | None = None
+    # Time of day (with a UTC offset) when approvals escalated to a person go out with the morning report, unless
+    # they block a release or touch data safety; None sends them at once.
+    approval_digest_at: time | None = None
 
     def workdir_binding(self, inbox_id: str) -> WorkdirBinding | None:
         return next((b for b in self.inbox_bindings if b.rule.matches(inbox_id)), None)
@@ -724,6 +727,28 @@ def _timer_start(raw: object, where: str) -> str | None:
     # A wall-clock time without an offset would move with the host's timezone.
     if moment is None or moment.utcoffset() is None:
         raise ValueError(f"{where}.start_at must be a date and time with a UTC offset, e.g. 2026-12-07T09:40:00+08:00")
+    return to_utc_iso(moment)
+
+
+def _digest_time(raw: object) -> time | None:
+    if raw is None:
+        return None
+    try:
+        at = time.fromisoformat(raw) if isinstance(raw, str) else None
+    except ValueError:
+        at = None
+    # A wall-clock time without an offset would move with the host's timezone.
+    if at is None or at.utcoffset() is None:
+        raise ValueError("runtime.approval_digest_at must be a time of day with a UTC offset, e.g. \"09:00+08:00\"")
+    return at
+
+
+def next_digest_at(at: time, now: datetime) -> str:
+    # The first time of day `at` after `now` (an aware datetime), as a to_utc_iso() string.
+    local = now.astimezone(at.tzinfo)
+    moment = local.replace(hour=at.hour, minute=at.minute, second=at.second, microsecond=0)
+    if moment <= local:
+        moment += timedelta(days=1)
     return to_utc_iso(moment)
 
 
@@ -1715,6 +1740,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
         default_agent=runtime_default,
         default_executor=runtime_default,
         worktree_sweep_interval_seconds=rt.number("worktree_sweep_interval_seconds", DEFAULT_SWEEP_INTERVAL_SECONDS),
+        approval_digest_at=_digest_time(rt_raw.get("approval_digest_at")),
     )
 
     sweep = runtime.worktree_sweep_interval_seconds

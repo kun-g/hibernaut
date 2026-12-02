@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, UTC
 from typing import Any, cast
 
-from agent_runtime.adapters.executor_cli.sde import WAIT_IDLE, suspended_stage
+from agent_runtime.adapters.executor_cli.sde import WAIT_IDLE, escalation, suspended_stage
 from agent_runtime.adapters.storage_sqlite.db import SQLiteDatabase
 from agent_runtime.core.models import CONFIG_TIMER_PREFIX, TASK_CONTEXT_KEY, ConfiguredTimer, to_utc_iso
 
@@ -154,6 +154,9 @@ class SQLiteOpsStatus:
             else:
                 item["waits_for"] = "approval"
             item["why"] = _clip(reason, _REASON)
+            if (escalated := escalation(row["checkpoint"])) is not None:
+                # For the morning report: what the dispatcher tried and the button it recommends.
+                item["escalated"] = {**escalated, "tried": [_clip(t, _REASON) for t in escalated["tried"]]}
         else:
             item["waits_for"] = "retry" if due is not None else "approval"
             prompt = self._db.fetchone(

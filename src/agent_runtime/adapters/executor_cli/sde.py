@@ -131,6 +131,11 @@ WAIT_IDLE = "WAIT_IDLE"
 STATE_FORMAT = 1
 _PHASES = ("develop", "review", "deliver")
 _DELIVERY_RETRY_MINUTES = (1, 5, 15)
+# Stages whose approval the dispatcher handles first; a permission a person grants (a launch, a delivery gate) and a
+# missing terminal are always asked of a person.
+_TRIAGED = ("needs_input", "delivery_pending", "review_pending", "no_reviewer", "incomplete")
+# Stuck approvals a dispatcher may settle without a person before the next one goes to a person.
+_MAX_TRIAGE = 2
 # Sources whose events carry no task of their own (the GitHub webhook keeps a comment's payload as GitHub sent it).
 _FOLLOW_UP_SOURCES = frozenset({"github:issue_comment"})
 _DEV_TOOLS = ("Read", "Grep", "Glob", "Edit", "Write", "MultiEdit", "NotebookEdit", "Bash")
@@ -321,6 +326,13 @@ class _State:
     reason: str = ""
     decision: dict[str, str] = field(default_factory=_no_reply)
     question_escalated: bool = False
+    # What dispatchers did with this task's stuck approvals since a person last decided, and how many they settled.
+    triage_log: list[str] = field(default_factory=_no_history)
+    triaged: int = 0
+    # The button a dispatcher recommends for an escalated approval (needs_input keeps it in decision), and whether
+    # it blocks a release or touches data safety.
+    recommendation: str = ""
+    urgent: bool = False
     # Messages that arrived while suspended; folded into the requirements when the run resumes.
     followups: list[str] = field(default_factory=_no_history)
     pending_prompt: str = ""
@@ -404,6 +416,26 @@ def suspended_stage(checkpoint: str | None) -> tuple[str, str] | None:
     return (state.stage, state.reason) if state is not None else None
 
 
+def escalation(checkpoint: str | None) -> dict[str, Any] | None:
+    # What a person is asked about an SDE approval a dispatcher escalated (or could not settle); None otherwise.
+    state = _State.load(checkpoint)
+    if state is None or not _escalated(state):
+        return None
+    recommendation = state.decision.get("recommendation", "") if state.stage == "needs_input" else state.recommendation
+    return {"recommendation": recommendation, "urgent": state.urgent, "tried": list(state.triage_log),
+            "title": _first_line(state.title or state.requirements), "why": _first_line(state.reason)}
+
+
+def _for_dispatcher(state: _State) -> bool:
+    # A permission a person grants stays with a person, whatever the dispatcher did before.
+    return state.stage in _TRIAGED and not (state.stage == "delivery_pending" and state.delivery_approval)
+
+
+def _escalated(state: _State) -> bool:
+    return _for_dispatcher(state) and (
+        state.question_escalated or (state.stage != "needs_input" and state.triaged >= _MAX_TRIAGE))
+
+
 class _Progress:
     # The SDE's state.json in the Run's directory: rewritten at every phase switch and whenever a turn is recorded,
     # so a Run resumed after a restart continues from the phase and turn it was in.
@@ -470,6 +502,27 @@ def _restore(data: Mapping[str, Any]) -> tuple[_Resumed | None, str]:
         approved=frozenset(str(a) for a in cast(list[object], approved)) if isinstance(approved, list) else frozenset(),
         turn=cast(dict[str, Any], turn) if isinstance(turn, dict) else None,
     ), ""
+
+
+_TRIAGE_ACTIONS = {"answer": "交给开发处理", "retry": "直接重试", "escalate": "升级给你"}
+
+
+def _triage_line(action: str, comment: str) -> str:
+    return f"{_TRIAGE_ACTIONS.get(action, action)}：{' '.join(comment.split())[:300] or '（没有说明）'}"
+
+
+def _escalation_card(state: _State) -> str:
+    # The head of a stuck approval a dispatcher hands to a person: what was tried, and which button it recommends.
+    if state.question_escalated:
+        head = "派活方处理不了这项审批，需要你决定。"
+    else:
+        head = f"派活方已自动处理 {state.triaged} 次，仍卡在这里，需要你决定。"
+    lines = [("【即时】阻断上线或涉及数据安全。" if state.urgent else "") + head]
+    if state.triage_log:
+        lines += ["已经试过：", *(f"- {line}" for line in state.triage_log)]
+    if state.recommendation:
+        lines.append(f"建议：{state.recommendation}")
+    return "\n".join(lines)
 
 
 def _approval(events: Sequence[Event], request_id: str | None) -> tuple[bool, str] | None:
@@ -657,7 +710,7 @@ class SDEExecutor:
             ) for e in events):
                 answer = True, ""
             advice = None
-            if answer is None and state.stage == "needs_input":
+            if answer is None and state.stage in _TRIAGED:
                 advice = next((e for e in events if e.source == ADVICE_SOURCE
                                and e.payload.get("approval_request_id") == pending_id), None)
                 if advice is not None:
@@ -673,12 +726,33 @@ class SDEExecutor:
             batched = _task_text([e for e in events if not is_approval(e)])
             if batched:
                 state.followups.append(batched)
-            if advice and advice.payload.get("escalate"):
-                state.decision["reason"] += "\n派活方说明：" + comment
-                if advice.payload.get("recommendation") in ("批准", "拒绝"):
-                    state.decision["recommendation"] = advice.payload["recommendation"]
-                state.question_escalated = True
-                return self._suspend(session_id, native, state)
+            # How the dispatcher gets a stuck approval going again: with what it tells the developer ("answer") or
+            # by approving it as it stands ("retry"); it never declines one.
+            steer = ""
+            if advice is not None:
+                action = str(advice.payload.get("action") or ("escalate" if advice.payload.get("escalate") else "answer"))
+                state.triage_log.append(_triage_line(action, comment))
+                if action == "escalate":
+                    recommendation = advice.payload.get("recommendation")
+                    recommended = recommendation if recommendation in ("批准", "拒绝") else ""
+                    if state.stage == "needs_input" and state.decision:
+                        state.decision["reason"] += "\n派活方说明：" + comment
+                        if recommended:
+                            state.decision["recommendation"] = str(recommended)
+                    else:
+                        state.recommendation = str(recommended)
+                    state.urgent = advice.payload.get("urgent") is True
+                    state.question_escalated = True
+                    return self._suspend(session_id, native, state)
+                if state.stage != "needs_input":
+                    state.triaged += 1
+                    steer = comment if action == "answer" else ""
+                    comment = ""
+            else:
+                # A person decided: the next stuck approval goes to the dispatcher first again.
+                state.triage_log, state.triaged, state.recommendation, state.urgent = [], 0, "", False
+                state.question_escalated = False
+            who = "the dispatcher" if advice is not None else "a person"
             if not approved:
                 if state.stage == "review_pending":
                     return await self._finish(session_id, native, state, caps, review="pending",
@@ -694,7 +768,9 @@ class SDEExecutor:
                        "incomplete": "incomplete work left in place"}.get(state.stage, "launch declined")
                 return self._stopped(session_id, native, state, why)
             followups = self._take_followups(state)
-            if state.stage == "delivery_pending":
+            if steer:
+                followups = "\n\n".join(p for p in (f"派活方的处理意见：\n{steer}", followups) if p)
+            if state.stage == "delivery_pending" and advice is None:
                 # A person decided: the developer may be sent back again up to the limit.
                 state.handbacks = 0
                 state.delivery_retries = 0
@@ -718,25 +794,25 @@ class SDEExecutor:
             elif state.stage == "incomplete":
                 state.nudged = True
                 reply = "\n\n".join(p for p in (comment, followups) if p)
-                prompt = _unfinished_prompt(state.reason) + (f"\n\n## From a person\n{reply}" if reply else "")
+                prompt = _unfinished_prompt(state.reason) + (f"\n\n## From {who}\n{reply}" if reply else "")
             elif state.stage in ("delivery_pending", "delivery_retry", "delivery_wait"):
                 state.delivery_retries = 0
                 state.stage = "develop"
                 # New requirements arrived with the approval: develop them, then review and deliver again.
                 state.rounds = 0
-                prompt = f"## Follow-up from a person\n{followups}"
+                prompt = f"## Follow-up from {who}\n{followups}"
             elif state.stage == "no_reviewer":
                 # The work is as the developer left it; only the review waited for somebody to do it.
                 prompt = None
                 if followups:
                     state.rounds = 0
-                    prompt = f"## Follow-up from a person\n{followups}"
+                    prompt = f"## Follow-up from {who}\n{followups}"
             else:
                 state.rounds = 0
                 prompt = await self._fix_prompt(state) if state.blocking else None
                 if followups:
                     # New requirements must be developed before the retried review sees them.
-                    prompt = (prompt + "\n\n" if prompt else "") + f"## Follow-up from a person\n{followups}"
+                    prompt = (prompt + "\n\n" if prompt else "") + f"## Follow-up from {who}\n{followups}"
             # The checkpoint names the workdir; it must still be this inbox's own worktree before any launch.
             await asyncio.to_thread(self._worktrees.assert_writable, inbox_id=state.inbox_id,
                                     work_key=state.work_key, workdir=state.workdir)
@@ -1310,14 +1386,21 @@ class SDEExecutor:
             prompt += "".join(f"\n{ln}" for ln in self._reviewers(session_id))
         if state.resume_log and state.stage != "needs_input":
             prompt += "\n" + "\n".join(f"Restart: {n}" for n in state.resume_log)
+        escalated = _escalated(state)
+        if escalated and state.stage != "needs_input":
+            prompt = _escalation_card(state) + "\n\n" + prompt
+        elif escalated and state.urgent:
+            prompt = "【即时】阻断上线或涉及数据安全，派活方请你现在决定。\n" + prompt
+        # A question that waits for the user to be away stays with idle detection.
+        triage = _for_dispatcher(state) and not escalated and not state.reason.startswith(WAIT_IDLE)
         return Suspend(
             request_id=request_id or new_id("req"),
             prompt=prompt,
-            question_brief=state.requirements if (state.stage == "needs_input" and not state.question_escalated
-                                                  and not state.reason.startswith(WAIT_IDLE)) else None,
+            question_brief=state.requirements if triage else None,
             session_checkpoint=state.dump(),
             session_id=session_id,
             executor_session_id=native,
+            digest=escalated and not state.urgent,
         )
 
     def _delivery_prompt(self, state: _State) -> str:

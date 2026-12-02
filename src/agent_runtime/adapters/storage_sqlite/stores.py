@@ -468,6 +468,8 @@ class SQLiteOutboxAdapter:
         inbox_id: str,
         content: str,
         metadata: dict[str, Any] | None = None,
+        *,
+        not_before: str | None = None,
     ) -> OutboxMessage:
         msg = OutboxMessage(
             message_id=new_id("msg"),
@@ -477,14 +479,15 @@ class SQLiteOutboxAdapter:
             status="pending",
             attempts=0,
             metadata=dict(metadata or {}),
+            next_retry_at=not_before,
         )
         with self._db.transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO outbox (
                     message_id, inbox_id, created_at, content,
-                    status, attempts, metadata_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    status, attempts, metadata_json, next_retry_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     msg.message_id,
@@ -494,6 +497,7 @@ class SQLiteOutboxAdapter:
                     msg.status,
                     msg.attempts,
                     json.dumps(msg.metadata, ensure_ascii=False),
+                    msg.next_retry_at,
                 ),
             )
         return msg
