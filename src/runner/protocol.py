@@ -10,9 +10,13 @@ from collections.abc import Awaitable, Callable, Mapping
 
 SCHEMA_VERSION: Final = "runner.v1"
 MAX_STDOUT_EXCERPT_BYTES: Final = 262_144
-# A writable Run's commits come back inside its result (base64): with the rest of the result this stays under the
-# hub's frame limit for node messages (transport.ws_protocol.MAX_NODE_MESSAGE_BYTES).
-MAX_BUNDLE_BYTES: Final = 24 * 1024 * 1024
+# A writable Run's commits come back inside its result as base64 (4/3 of this). The whole encoded result is held to
+# MAX_RESULT_BYTES, which leaves room for the frame around it under the hub's limit for node messages
+# (transport.ws_protocol.MAX_NODE_MESSAGE_BYTES, 32 MiB).
+MAX_BUNDLE_BYTES: Final = 20 * 1024 * 1024
+MAX_RESULT_BYTES: Final = 32 * 1024 * 1024 - 64 * 1024
+# Results whose bundle the daemon and the hub keep for a replayed run_id; older cached results drop it.
+BUNDLES_KEPT: Final = 4
 # Sent beside the excerpt; both have to fit the relay's 1 MiB message.
 MAX_FINAL_TEXT_CHARS: Final = 65_536
 
@@ -144,6 +148,9 @@ class RunnerCapabilities:
     slots: SlotSnapshot
     reported_at: str = field(default_factory=utc_now_iso)
     labels: dict[str, str] = field(default_factory=_empty_str_dict)
+    # Writable Runs that ask for it (metadata.return_bundle) send their commits back as a bundle. A node that does not
+    # say so (an older one included) is never given such a run.
+    returns_bundle: bool = False
     schema_version: str = SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, Any]:
@@ -158,6 +165,7 @@ class RunnerCapabilities:
             "executors": [e.to_dict() for e in self.executors],
             "slots": self.slots.to_dict(),
             "reported_at": self.reported_at,
+            **({"returns_bundle": True} if self.returns_bundle else {}),
         }
 
     @classmethod
@@ -186,6 +194,7 @@ class RunnerCapabilities:
             slots=SlotSnapshot.from_dict(cast(Mapping[str, Any], slots_raw)),
             reported_at=_req_str(raw, "reported_at"),
             labels={str(k): str(v) for k, v in cast(Mapping[Any, Any], labels_raw).items()},
+            returns_bundle=raw.get("returns_bundle") is True,
         )
 
 
@@ -377,7 +386,8 @@ class RunResult:
     structured_output: dict[str, Any] | None = None
     log_ref: LogRef | None = None
     worktree_ref: WorktreeRef | None = None
-    # Base64 git bundle of the Run's new commits, for a request with metadata.return_bundle.
+    # A request with metadata.return_bundle: the Run's new commits as a base64 git bundle, "" when it made none.
+    # None (and absent on the wire) for every other Run.
     bundle: str | None = None
     schema_version: str = SCHEMA_VERSION
 
@@ -407,7 +417,7 @@ class RunResult:
             "structured_output": self.structured_output,
             "log_ref": self.log_ref.to_dict() if self.log_ref else None,
             "worktree_ref": self.worktree_ref.to_dict() if self.worktree_ref else None,
-            "bundle": self.bundle,
+            **({"bundle": self.bundle} if self.bundle is not None else {}),
             "started_at": self.started_at,
             "ended_at": self.ended_at,
             "duration_ms": self.duration_ms,
@@ -722,6 +732,10 @@ SESSION_RUNNER_KEY: Final = "session_runner_id"
 # RunRequest.metadata key: the only node this run may go to (its workspace is busy there). Where, not what: it stays out
 # of run_identity, so a retry that pins its run_id is still the same request.
 PINNED_RUNNER_KEY: Final = "pinned_runner_id"
+# RunRequest.metadata keys of a writable Run whose commits come back as a bundle (docs/runner.md §11), and the branch
+# its worktree fast-forwards to first. Both change what runs.
+RETURN_BUNDLE_KEY: Final = "return_bundle"
+TRACK_BRANCH_KEY: Final = "track_branch"
 
 
 def run_identity(req: RunRequest, caller_id: str) -> RunIdentity:
@@ -729,8 +743,9 @@ def run_identity(req: RunRequest, caller_id: str) -> RunIdentity:
     # workspace and executor, and ask for the same execution (prompt, session, interactive, schema, timeouts, ...).
     # Hub and daemon both refuse a run_id reused for anything else.
     execution = {k: v for k, v in req.to_dict().items() if k not in _NON_EXECUTION_FIELDS}
-    if SESSION_RUNNER_KEY in req.metadata:
-        execution[SESSION_RUNNER_KEY] = req.metadata[SESSION_RUNNER_KEY]
+    for key in (SESSION_RUNNER_KEY, RETURN_BUNDLE_KEY, TRACK_BRANCH_KEY):
+        if key in req.metadata:
+            execution[key] = req.metadata[key]
     digest = hashlib.sha256(
         json.dumps(execution, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     ).hexdigest()

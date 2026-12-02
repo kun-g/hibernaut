@@ -803,11 +803,14 @@ def sync_task_branch(workdir: Path, branch: str, *, remote: str = "origin") -> s
     head = _git_head_sha(workdir)
     if head is None:
         return "cannot read the worktree HEAD"
-    if head == remote_sha or _is_ancestor(workdir, remote_sha, head):
-        return None
-    fetched = _run_cmd(["git", "fetch", "--quiet", remote, f"refs/heads/{branch}"], cwd=workdir)
+    # Always, even when nothing is new here: the remote-tracking ref is what the end-of-run bundle leaves out, so a
+    # stale one would send the commits of earlier turns again.
+    fetched = _run_cmd(["git", "fetch", "--quiet", remote, f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"],
+                       cwd=workdir)
     if fetched.returncode != 0:
         return f"cannot fetch {remote}/{branch}: {(fetched.stderr or fetched.stdout).strip()[:300]}"
+    if head == remote_sha or _is_ancestor(workdir, remote_sha, head):
+        return None
     if not _is_ancestor(workdir, head, remote_sha):
         return f"{branch} here ({head[:12]}) and on {remote} ({remote_sha[:12]}) have diverged; a person reconciles them"
     merged = _run_cmd(["git", "merge", "--ff-only", "--quiet", remote_sha], cwd=workdir)
@@ -823,10 +826,13 @@ def _is_ancestor(workdir: Path, ancestor: str, descendant: str) -> bool:
 def bundle_task_commits(workdir: Path, dest: Path, *, remote: str = "origin") -> bool:
     # The Run's commits that no branch of the remote holds, as a git bundle at dest for the control plane, which
     # pushes them itself: the node holds no push credential. False when there is nothing new to send.
+    new = _run_cmd(["git", "rev-list", "--count", "HEAD", "--not", f"--remotes={remote}"], cwd=workdir)
+    if new.returncode != 0:
+        raise RuntimeError(f"git rev-list failed: {(new.stderr or new.stdout).strip()[:300]}")
+    if new.stdout.strip() == "0":
+        return False
     made = _run_cmd(["git", "bundle", "create", "--quiet", str(dest), "HEAD", "--not", f"--remotes={remote}"],
                     cwd=workdir)
     if made.returncode == 0:
         return True
-    if "empty bundle" in (made.stderr or made.stdout):
-        return False
     raise RuntimeError(f"git bundle failed: {(made.stderr or made.stdout).strip()[:300]}")

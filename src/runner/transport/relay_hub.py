@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from typing import Any, cast
 from collections.abc import Callable, Collection, Mapping
 
+from runner.bundle_retention import RecentBundles
 from runner.protocol import (
     InterruptRequest,
     InterruptResult,
@@ -141,6 +142,7 @@ class RunnerRelayHub:
         self._authorizers: dict[str, ToolAuthorizer] = {}
         self._authorize_tasks: set[asyncio.Task[None]] = set()
         self._finished: OrderedDict[str, tuple[RunIdentity, RunResult]] = OrderedDict()
+        self._bundled = RecentBundles()
         # Each pending rpc belongs to the connection it was sent on (runner_id, conn_epoch).
         self._rpc_target: dict[str, tuple[str, int]] = {}
         self._dispatch_gates: dict[tuple[str, str, str, str], _DispatchGate] = {}
@@ -234,6 +236,9 @@ class RunnerRelayHub:
             self._finished.move_to_end(run_id)
             while len(self._finished) > FINISHED_RUN_CACHE_SIZE:
                 self._finished.popitem(last=False)
+            for old in self._bundled.admit(run_id, result):
+                if (cached := self._finished.get(old)) is not None:
+                    self._finished[old] = (cached[0], replace(cached[1], bundle=None))
 
     async def _submit_and_wait(self, req: RunRequest, caller_id: str) -> RunResult:
         gate = await self._enter_dispatch_gate(req)

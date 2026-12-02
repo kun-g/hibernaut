@@ -66,7 +66,7 @@
     "bundle": {
       "type": ["string", "null"],
       "contentEncoding": "base64",
-      "description": "A writable Run with metadata.return_bundle: its commits no origin branch holds, as a base64 git bundle; null when there are none."
+      "description": "Only for a writable Run with metadata.return_bundle: its commits no origin branch holds, as a base64 git bundle; an empty string when there are none."
     },
     "started_at": { "type": "string", "format": "date-time" },
     "ended_at": { "type": "string", "format": "date-time" },

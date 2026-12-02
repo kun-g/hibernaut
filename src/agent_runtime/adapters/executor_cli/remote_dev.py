@@ -23,7 +23,15 @@ from agent_runtime.adapters.runner_bridge import (
 )
 from agent_runtime.core.models import PermissionDecision, RunCancelled, new_id
 from agent_runtime.core.ports import PermissionPort, RunCapabilities
-from runner.protocol import ReclaimRequest, ReclaimResult, RunRequest, RunnerPort, SESSION_RUNNER_KEY
+from runner.protocol import (
+    RETURN_BUNDLE_KEY,
+    SESSION_RUNNER_KEY,
+    TRACK_BRANCH_KEY,
+    ReclaimRequest,
+    ReclaimResult,
+    RunnerPort,
+    RunRequest,
+)
 from runner.registry import NoEligibleRunnerError, NodeAffinityOfflineError
 from runner.transport.relay_hub import RunnerConnectionLostError
 
@@ -163,8 +171,8 @@ class RemoteDevelopment:
             authorize_tools=True,
             # The node holds no push credential: it fast-forwards to track_branch, which this host pushes, and
             # returns its commits as a bundle.
-            metadata={**({SESSION_RUNNER_KEY: owner} if owner else {}), "return_bundle": True,
-                      "track_branch": track_branch},
+            metadata={**({SESSION_RUNNER_KEY: owner} if owner else {}), RETURN_BUNDLE_KEY: True,
+                      TRACK_BRANCH_KEY: track_branch},
         )
         stop = asyncio.Event()
         run_task = asyncio.create_task(submit_waiting(self._runner, req, policy.authorize, stop, self._node_wait))
@@ -191,6 +199,10 @@ class RemoteDevelopment:
         ref = result.worktree_ref
         if ref is None or not ref.branch or not ref.head_sha:
             raise RemoteDevError(f"{result.runner_id} reported no branch and HEAD for {work_key}")
+        if result.bundle is None and not ref.dirty:
+            # A dirty tree is not bundled (the turn goes back to commit). Otherwise nodes that cannot return a bundle
+            # are not offered the Run, so this is a replay whose bundle the cache dropped: the commits never arrived.
+            raise RemoteDevError(f"{result.runner_id} returned no bundle for {work_key}; its commits did not arrive")
         try:
             bundle = base64.b64decode(result.bundle, validate=True) if result.bundle else None
         except ValueError:
