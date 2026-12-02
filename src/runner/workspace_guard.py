@@ -68,6 +68,7 @@ _WRITE_TOOL_ARGS: Final[Mapping[str, frozenset[str]]] = {
     "Edit": frozenset({"file_path", "old_string", "new_string", "replace_all"}),
     "Write": frozenset({"file_path", "content"}),
     "MultiEdit": frozenset({"file_path", "edits"}),
+    "NotebookEdit": frozenset({"notebook_path", "new_source", "cell_id", "cell_type", "edit_mode"}),
     "Bash": frozenset({"command", "description", "timeout", "run_in_background"}),
 }
 _WRITE_PATHS: Final[Mapping[str, str]] = {
@@ -75,7 +76,10 @@ _WRITE_PATHS: Final[Mapping[str, str]] = {
     "Edit": "file_path",
     "Write": "file_path",
     "MultiEdit": "file_path",
+    "NotebookEdit": "notebook_path",
 }
+# How the CLI hands back the report its --json-schema asks for; it touches nothing, and its arguments are the report.
+STRUCTURED_OUTPUT_TOOL: Final = "StructuredOutput"
 WORKSPACE_WRITE_TOOLS: Final = tuple(_WRITE_TOOL_ARGS)
 
 # The Run's commits go back to Hibernaut as a bundle and Hibernaut pushes, opens and merges, so the CLI does none of it.
@@ -89,6 +93,8 @@ _FORBIDDEN_BASH_TOKENS: Final[tuple[str, ...]] = (
 
 
 def workspace_write_refusal(workdir: Path, tool_name: str, args: Mapping[str, Any]) -> str | None:
+    if tool_name == STRUCTURED_OUTPUT_TOOL:
+        return None
     known = _WRITE_TOOL_ARGS.get(tool_name)
     if known is None:
         return f"this writable node only runs {', '.join(WORKSPACE_WRITE_TOOLS)}"
@@ -104,7 +110,7 @@ def workspace_write_refusal(workdir: Path, tool_name: str, args: Mapping[str, An
                 return f"Bash command containing {bad!r} is forbidden on writable runner nodes"
         return None
     path_key = _WRITE_PATHS[tool_name]
-    required_path = tool_name in ("Read", "Edit", "Write", "MultiEdit")
+    required_path = tool_name in ("Read", "Edit", "Write", "MultiEdit", "NotebookEdit")
     if (path_key in args or required_path) and not _inside(workdir, args.get(path_key)):
         return f"{path_key} must be a path inside the workspace"
     glob_key = _GLOBS.get(tool_name)
