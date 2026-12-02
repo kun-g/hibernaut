@@ -256,6 +256,10 @@ def review_work_key(events: Sequence[Event], session: SessionRef | None) -> str:
 class CoderReviewerExecutor:
     work_key_for = staticmethod(review_work_key)
 
+    def reads_workspace(self, events: Sequence[Event]) -> bool:
+        explicit = last_text(target_events(events), "explicit_workdir")
+        return not (explicit and self._node_project and Path(explicit).resolve() == self._node_project[0])
+
     def for_node(self, checkout: Path, primary_inbox: str) -> CoderReviewerExecutor:
         reviewer = copy.copy(self)
         reviewer._node_project = (checkout.resolve(), primary_inbox)

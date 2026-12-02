@@ -84,11 +84,6 @@ def _answers(events: Sequence[Event], request_id: str | None) -> list[Event]:
 
 
 @runtime_checkable
-class WorkspaceRoute(Protocol):
-    def work_key_for(self, events: Sequence[Event], session: SessionRef | None) -> str: ...
-
-
-@runtime_checkable
 class PreviousOwner(Protocol):
     def owns_checkpoint(self, checkpoint: str | None) -> bool: ...
     def previous_owner(self, session: SessionRef, thin: Any) -> ExecutorPort: ...

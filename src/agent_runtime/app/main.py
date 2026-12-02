@@ -87,7 +87,8 @@ from agent_runtime.adapters.executor_whitebox import (
     RuleBasedDemoLLM,
     WhiteboxExecutor,
 )
-from agent_runtime.adapters.autonomous_bridge import PreviousOwner, WorkspaceRoute, receipt_hold
+from agent_runtime.adapters.autonomous_bridge import PreviousOwner, receipt_hold
+from agent_runtime.adapters.autonomous_protocol import WorkspaceRoute
 from agent_runtime.adapters.autonomous_node import AutonomousNodeDaemon
 from agent_runtime.adapters.memory_bridge import (
     DEFAULT_GC_INTERVAL_SECONDS,

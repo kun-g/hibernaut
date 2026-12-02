@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Final, cast
+from typing import Any, Final, Protocol, cast, runtime_checkable
 
 from agent_runtime.adapters.session_json import forward_from_json, forward_to_json, task_link_from_json, task_link_to_json
 from agent_runtime.core.models import (
@@ -28,6 +28,13 @@ from agent_runtime.core.models import (
 AUTONOMOUS_ENVELOPE_KEY: Final = "autonomous_envelope"
 AUTONOMOUS_OUTCOME_KEY: Final = "autonomous_outcome"
 AUTONOMOUS_CHECKPOINT_KIND: Final = "autonomous_checkpoint"
+
+
+@runtime_checkable
+class WorkspaceRoute(Protocol):
+    def work_key_for(self, events: Sequence[Event], session: SessionRef | None) -> str: ...
+
+    def reads_workspace(self, events: Sequence[Event]) -> bool: ...
 
 
 @dataclass(frozen=True, slots=True)
