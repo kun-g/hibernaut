@@ -1127,7 +1127,8 @@ class SDEExecutor:
         try:
             turn = await remote.develop(owner_scope=state.inbox_id or "-", work_key=self._work_key(state),
                                         name_hint=name_hint(branch), track_branch=branch, prompt=prompt,
-                                        system=system, schema=schema,
+                                        system=system, schema=schema, allowed_tools=_DEV_TOOLS,
+                                        denied_tools=SUBAGENT_TOOLS,
                                         native=native, caps=caps, access=access)
         except NodeUnavailable as away:
             # An answer the turn never reached is used when the node is back; one it may have used is spent.

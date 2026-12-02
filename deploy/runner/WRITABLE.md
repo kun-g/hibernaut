@@ -8,7 +8,7 @@ Hibernaut 的 SDE 角色列进 `[runner.sde] roles` 后，它的开发轮派到�
 | 节点服务、配置、launchd 标签 | `runner.agent_service`、`agent-runner.toml`、`com.hibernaut.runner-agent` | `runner.worker_service`、`worker-runner.toml`、`com.hibernaut.runner-worker` |
 | 槽位 | 1 | 可多个 |
 | 工作区 | `.readonly/`，跑完即删 | `hb-*` 写 worktree，PR 合并后回收 |
-| 工具 | `Read, Grep, Glob` | 再加 `Edit, Write, MultiEdit, Bash`；文件工具只能动本任务 worktree，`Bash` 与本机 SDE 一样按策略判定，其中的 `git push` 被拦 |
+| 工具 | `Read, Grep, Glob` | 再加 `Edit, Write, MultiEdit, NotebookEdit, Bash`（与本机 SDE 同一组，不问人）；文件工具只能动本任务 worktree，`Bash` 与本机 SDE 一样按策略判定，其中的 `git push` 被拦 |
 | GitHub 凭据 | 无 | 无：提交以 bundle 交回，由 Hibernaut 推 |
 | 节点不在 | 等 `node_wait_seconds` 后失败 | 任务等节点（每 5 分钟重试），不算失败、不发卡 |
 | 终端 | headless | headless（Orca 终端以后再做，需求 R10） |
@@ -73,7 +73,7 @@ Hibernaut 的 SDE 角色列进 `[runner.sde] roles` 后，它的开发轮派到�
    [runner.sde]
    roles = ["sde"]          # 须 interactive = false；项目的 [projects.<p>.delivery] 要 open_pr = true，否则仍在本机开发
    executor = "sde"         # 节点 [executors.<id>] 的名字
-   # bash = "policy"（缺省）：节点上的 Bash 与本机 SDE 一样由策略判定；"defer" 时每条都问人
+   # bash = "policy"（缺省）：节点上的开发轮与本机 SDE 用同一组工具，Bash、Edit、Write 不问人；"defer" 时每条 Bash 都问人
    ```
 
 9. **检查后重启**：`python -m agent_runtime.app.main --config hibernaut.toml --check` 通过后再重启 Hibernaut（`[runner]` 段不热加载）。
