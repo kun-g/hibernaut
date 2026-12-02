@@ -598,11 +598,13 @@ class RunnerDaemon:
             parsed = ParsedCLIOutput()
 
         final_wt_ref = resolved.ref
-        if not req.readonly and resolved.workdir.exists():
+        # Only a request that asks for its branch to be pushed (docs/runner.md §11) reports the end-of-run ref; every
+        # other Run keeps the ref it started from.
+        if not req.readonly and bool(req.metadata.get("push_branch")) and resolved.workdir.exists():
             final_wt_ref = await _to_thread_to_completion(
                 self._worktrees.snapshot_ref, req.work_key, resolved.branch, resolved.workdir
             )
-            if status == "succeeded" and bool(req.metadata.get("push_branch")):
+            if status == "succeeded":
                 try:
                     push_out = await _to_thread_to_completion(
                         push_task_branch,

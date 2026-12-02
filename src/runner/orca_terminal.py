@@ -28,7 +28,7 @@ from runner.protocol import (
     MAX_STDOUT_EXCERPT_BYTES,
     RunRequest,
 )
-from runner.supervisor import SupervisedRunOutput
+from runner.supervisor import ChildEnvError, SupervisedRunOutput, build_child_env
 from runner.tool_gate import ToolGateBinding
 
 _POLL_INTERVAL_S: Final = 0.2
@@ -45,10 +45,16 @@ class OrcaCommandRunner(Protocol):
 
 class SubprocessOrcaRunner:
     async def run(self, args: Sequence[str], *, cwd: Path) -> tuple[int, str, str]:
+        # The same allowlisted environment as the worktree commands (docs/runner.md §6): no ORCA_* or credentials.
+        try:
+            env = build_child_env(os.environ)
+        except ChildEnvError as exc:
+            raise OrcaTerminalError(str(exc)) from exc
         proc = await asyncio.create_subprocess_exec(
             "orca",
             *args,
             cwd=str(cwd),
+            env=env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
