@@ -26,6 +26,7 @@ from runner.cli_drivers import (
 from runner.bundle_retention import RecentBundles
 from runner.config import NamespacePolicy, ProjectCheckout, RunnerConfig
 from runner.protocol import (
+    BUNDLES_KEPT,
     MAX_BUNDLE_BYTES,
     MAX_RESULT_BYTES,
     RETURN_BUNDLE_KEY,
@@ -167,7 +168,8 @@ class RunnerDaemon:
         self._stream_pipe: StreamPipe = stream_pipe or NoopStreamPipe()
         self._active_runs: dict[str, _InFlightRun] = {}
         self._completed_runs: dict[str, RunResult] = {}
-        self._bundled = RecentBundles()
+        # At least every slot's: a node that finished while away replays its in-flight runs' results on reconnect.
+        self._bundled = RecentBundles(max(BUNDLES_KEPT, self._config.max_concurrent))
         self._run_identities: dict[str, RunIdentity] = {}
         self._active_slots = 0
         # One process tree per workspace: an entry stays until its run's process group has been reaped.

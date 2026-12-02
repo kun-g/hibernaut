@@ -10,11 +10,12 @@ from collections.abc import Awaitable, Callable, Mapping
 
 SCHEMA_VERSION: Final = "runner.v1"
 MAX_STDOUT_EXCERPT_BYTES: Final = 262_144
-# A writable Run's commits come back inside its result as base64 (4/3 of this). The whole encoded result is held to
+# A writable Run's commits come back inside its result as base64. The whole encoded result is held to
 # MAX_RESULT_BYTES, which leaves room for the frame around it under the hub's limit for node messages
-# (transport.ws_protocol.MAX_NODE_MESSAGE_BYTES, 32 MiB).
-MAX_BUNDLE_BYTES: Final = 20 * 1024 * 1024
+# (transport.ws_protocol.MAX_NODE_MESSAGE_BYTES, 32 MiB). A bundle over MAX_BUNDLE_BYTES cannot fit once encoded, so it
+# is refused before it is read.
 MAX_RESULT_BYTES: Final = 32 * 1024 * 1024 - 64 * 1024
+MAX_BUNDLE_BYTES: Final = MAX_RESULT_BYTES // 4 * 3
 # Results whose bundle the daemon and the hub keep for a replayed run_id; older cached results drop it.
 BUNDLES_KEPT: Final = 4
 # Sent beside the excerpt; both have to fit the relay's 1 MiB message.

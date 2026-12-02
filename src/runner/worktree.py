@@ -810,6 +810,9 @@ def sync_task_branch(workdir: Path, branch: str, *, remote: str = "origin") -> s
     tracked = _run_cmd(["git", "rev-parse", "--verify", "--quiet", f"refs/remotes/{remote}/{branch}"], cwd=workdir)
     if fetched.returncode != 0 and tracked.stdout.strip() != remote_sha:
         return f"cannot fetch {remote}/{branch}: {(fetched.stderr or fetched.stdout).strip()[:300]}"
+    if fetched.returncode == 0:
+        # The branch may have moved since ls-remote: go by what was fetched.
+        remote_sha = _run_cmd(["git", "rev-parse", f"refs/remotes/{remote}/{branch}"], cwd=workdir).stdout.strip()
     if head == remote_sha or _is_ancestor(workdir, remote_sha, head):
         return None
     if not _is_ancestor(workdir, head, remote_sha):
