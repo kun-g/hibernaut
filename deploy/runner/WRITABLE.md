@@ -83,10 +83,10 @@ Hibernaut 的 SDE 角色列进 `[runner.sde] roles` 后，它的开发轮派到�
 发一个小的真实 SDE 任务（改一行文档即可）：
 
 1. Hibernaut 日志与账本：开发轮的 Run 在节点上（`runner_id = mm5`）；节点日志 `run … accepted (executor sde …)`、`ended: succeeded`；Hibernaut 日志 `development turn of … on mm5: hb/… fast-forwarded …`。
-2. 策略 defer 的调用收到一张卡，卡里写明节点和命令；批准后同一会话继续。
+2. 使用默认的 `[runner.sde] bash = "policy"`，核对开发轮里的工具调用。通过节点守卫后，`Read`、`Grep`、`Glob`、`Edit`、`Write`、`MultiEdit`、`NotebookEdit`、`Bash` 和交回报告的 `StructuredOutput` 遇到策略判 `defer` 时直接放行，只有判 `block` 的调用被拦。检查本次 Run 的节点日志，正常调用应没有 `call refused on this node`，Hibernaut 也没有这项任务的工具审批卡。
 3. 本机任务工作区的 HEAD 是节点的提交（节点上 `git -C <hb-* worktree> rev-parse HEAD` 相同）；评审在本机跑；交付时由 Hibernaut 推，`git ls-remote origin 'hb/*'` 才有该任务分支。
 4. PR 从同一条 `hb/*` 分支开，回复里有 `Developed on runner mm5`；合并后回复有 `Runner worktree: reclaimed on mm5`，节点上 `git -C ~/runner-worker/hibernaut worktree list` 不再有它。
-5. **断网再连**：第二个任务开发中关掉节点网络。任务停在等节点（回复里是 `waiting for a runner node, retry in 300s`，没有卡、没有失败）；恢复网络后 5 分钟内自动接着做，仍在 `mm5` 上。
+5. **断网再连**。在第二个任务开发时断开节点网络，或在节点上执行 `launchctl bootout gui/$(id -u)/com.hibernaut.runner-worker` 停掉服务。确认回复里有 `waiting for a runner node, retry in 300s`，任务等节点，不发卡、不记失败。断网的恢复网络，停服务的在节点上执行 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.hibernaut.runner-worker.plist` 启回服务。确认任务在下一次自动重试时（每 5 分钟一次）仍派到 `mm5`。
 
 ## 回退
 
