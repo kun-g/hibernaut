@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -213,3 +214,76 @@ def test_an_interactive_run_replies_with_the_final_result_of_a_long_stream(tmp_p
     daemon.close()
     assert res.status == "succeeded"
     assert res.final_text == "final reply"
+
+
+_TREE_SCRIPT = (
+    "import os, subprocess, sys, time\n"
+    "child = subprocess.Popen(['sleep', '60'])\n"
+    "open(sys.argv[1], 'w').write(f'{os.getpid()} {child.pid}')\n"
+    "time.sleep(60)\n"
+)
+
+
+def _pids(path: Path) -> list[int]:
+    for _ in range(200):
+        if path.exists() and path.read_text().strip():
+            return [int(p) for p in path.read_text().split()]
+        time.sleep(0.05)
+    raise AssertionError("the CLI never started")
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def test_a_timed_out_run_ends_the_whole_cli_group_before_it_returns(tmp_path: Path) -> None:
+    pid_file = tmp_path / "pids"
+    orca = FakeOrca()
+    out = _execute(
+        _session(tmp_path, orca), tmp_path, [sys.executable, "-c", _TREE_SCRIPT, str(pid_file)], timeout_seconds=1.5
+    )
+    assert out.status == "timed_out"
+    assert orca.closed_handles == ["term_01"]
+    # The CLI is the wrapper's child, so it is reaped; its own child was re-parented and killed.
+    assert not any(_alive(pid) for pid in _pids(pid_file))
+
+
+def test_the_runner_ends_the_group_itself_when_the_wrapper_was_killed(tmp_path: Path) -> None:
+    pid_file = tmp_path / "pids"
+    orca = FakeOrca()
+    session = OrcaTerminalSession(
+        runner_id="my-mbp", logs_dir=tmp_path / "logs", orca=orca, poll_interval=0.01, liveness_interval=60,
+        stop_grace=0.5,
+    )
+
+    async def _run() -> Any:
+        task = asyncio.create_task(
+            session.execute(
+                run_id="run_k", title="t", argv=[sys.executable, "-c", _TREE_SCRIPT, str(pid_file)], cwd=tmp_path,
+                env={"PATH": os.environ["PATH"]}, stdin_text=None, timeout_seconds=3.0, cancel_event=asyncio.Event(),
+            )
+        )
+        await asyncio.to_thread(_pids, pid_file)
+        wrapper = orca._procs[0]  # pyright: ignore[reportPrivateUsage]
+        wrapper.kill()
+        await wrapper.wait()
+        return await task
+
+    out = asyncio.run(_run())
+    assert out.status == "timed_out"
+    cli, grandchild = _pids(pid_file)
+    for _ in range(100):
+        if not _alive(grandchild):
+            break
+        time.sleep(0.05)
+    assert not _alive(grandchild)
+    assert not _alive(cli) or _is_zombie(cli)
+
+
+def _is_zombie(pid: int) -> bool:
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return state.startswith("Z") or not state

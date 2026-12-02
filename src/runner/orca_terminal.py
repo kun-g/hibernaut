@@ -7,6 +7,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -35,6 +36,9 @@ _POLL_INTERVAL_S: Final = 0.2
 _LIVENESS_INTERVAL_S: Final = 5.0
 # Every `orca` call is bounded, so a stuck Orca cannot hold the Run past its hard timeout.
 _ORCA_CALL_TIMEOUT_S: Final = 90.0
+# How long the wrapper gets to end the CLI's process group (it allows SIGTERM 5 s) before the Runner kills it.
+_STOP_GRACE_S: Final = 10.0
+_GROUP_GONE_WAIT_S: Final = 5.0
 
 
 class OrcaTerminalError(RuntimeError):
@@ -76,28 +80,61 @@ class SubprocessOrcaRunner:
 
 
 def _wrapper_script() -> str:
+    # Runs the CLI in its own process group and always ends that whole group before it writes exit.json: when the
+    # CLI exits, when asked to stop (stop file, or the run directory removed), or on SIGTERM / SIGHUP / SIGINT. It
+    # writes the group id first, so the Runner can end the group itself if this wrapper is killed outright.
     return (
-        "import json, os, subprocess, sys\n"
+        "import json, os, signal, subprocess, sys, time\n"
         "spec = json.loads(open(sys.argv[1], encoding='utf-8').read())\n"
-        "env = dict(spec['env'])\n"
-        "stdin_path = spec.get('stdin_path')\n"
-        "stdin_fp = open(stdin_path, 'rb') if stdin_path else subprocess.DEVNULL\n"
-        "out_fp = open(spec['stdout_path'], 'wb')\n"
-        "err_fp = open(spec['stderr_path'], 'wb')\n"
+        "run_dir = os.path.dirname(spec['exit_path'])\n"
+        "stop_path = os.path.join(run_dir, 'stop')\n"
+        "proc = None\n"
+        "def end_group():\n"
+        "    if proc is None: return\n"
+        "    try: os.killpg(proc.pid, signal.SIGTERM)\n"
+        "    except OSError: pass\n"
+        "    deadline = time.monotonic() + 5\n"
+        "    while proc.poll() is None and time.monotonic() < deadline: time.sleep(0.1)\n"
+        "    try: os.killpg(proc.pid, signal.SIGKILL)\n"
+        "    except OSError: pass\n"
+        "    proc.wait()\n"
+        "def on_signal(signum, frame):\n"
+        "    raise SystemExit(128 + signum)\n"
+        "for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT): signal.signal(sig, on_signal)\n"
         "code = 1\n"
         "err_msg = ''\n"
         "try:\n"
-        "    proc = subprocess.Popen(spec['argv'], cwd=spec['cwd'], env=env, stdin=stdin_fp, stdout=out_fp, stderr=err_fp)\n"
-        "    code = proc.wait()\n"
+        "    stdin_path = spec.get('stdin_path')\n"
+        "    stdin_fp = open(stdin_path, 'rb') if stdin_path else subprocess.DEVNULL\n"
+        "    out_fp = open(spec['stdout_path'], 'wb')\n"
+        "    err_fp = open(spec['stderr_path'], 'wb')\n"
+        "    if not os.path.exists(stop_path):\n"
+        "        proc = subprocess.Popen(spec['argv'], cwd=spec['cwd'], env=dict(spec['env']), stdin=stdin_fp,\n"
+        "                                stdout=out_fp, stderr=err_fp, start_new_session=True)\n"
+        "        tmp = os.path.join(run_dir, 'pgid.tmp')\n"
+        "        open(tmp, 'w', encoding='utf-8').write(str(proc.pid))\n"
+        "        os.replace(tmp, os.path.join(run_dir, 'pgid'))\n"
+        "        while True:\n"
+        "            try:\n"
+        "                code = proc.wait(timeout=0.5)\n"
+        "                break\n"
+        "            except subprocess.TimeoutExpired:\n"
+        "                if os.path.exists(stop_path) or not os.path.isdir(run_dir):\n"
+        "                    err_msg = 'stopped by the runner'\n"
+        "                    break\n"
         "except OSError as exc:\n"
         "    err_msg = str(exc)\n"
+        "except SystemExit as exc:\n"
+        "    err_msg = f'wrapper ended by signal (exit {exc.code})'\n"
         "finally:\n"
-        "    if hasattr(stdin_fp, 'close'): stdin_fp.close()\n"
-        "    out_fp.close()\n"
-        "    err_fp.close()\n"
-        "tmp = spec['exit_path'] + '.tmp'\n"
-        "open(tmp, 'w', encoding='utf-8').write(json.dumps({'exit_code': code, 'error': err_msg}))\n"
-        "os.replace(tmp, spec['exit_path'])\n"
+        "    end_group()\n"
+        "    if proc is not None and proc.returncode is not None and not err_msg: code = proc.returncode\n"
+        "    try:\n"
+        "        tmp = spec['exit_path'] + '.tmp'\n"
+        "        open(tmp, 'w', encoding='utf-8').write(json.dumps({'exit_code': code, 'error': err_msg}))\n"
+        "        os.replace(tmp, spec['exit_path'])\n"
+        "    except OSError:\n"
+        "        pass\n"
     )
 
 
@@ -110,12 +147,14 @@ class OrcaTerminalSession:
         orca: OrcaCommandRunner | None = None,
         poll_interval: float = _POLL_INTERVAL_S,
         liveness_interval: float = _LIVENESS_INTERVAL_S,
+        stop_grace: float = _STOP_GRACE_S,
     ) -> None:
         self._runner_id = runner_id
         self._logs_dir = logs_dir
         self._orca: OrcaCommandRunner = orca or SubprocessOrcaRunner()
         self._poll_interval = poll_interval
         self._liveness_interval = liveness_interval
+        self._stop_grace = stop_grace
 
     def available(self) -> bool:
         return not isinstance(self._orca, SubprocessOrcaRunner) or shutil.which("orca") is not None
@@ -170,13 +209,13 @@ class OrcaTerminalSession:
             ("terminal", "create", "--worktree", f"path:{cwd}", "--title", title, "--command", cmd_str, "--json"),
             cwd=cwd,
         )
-        if rc != 0:
-            shutil.rmtree(run_dir, ignore_errors=True)
-            raise OrcaTerminalError(f"orca terminal create failed ({rc}): {err.strip() or out.strip()}")
-
-        handle = _parse_handle(out)
+        handle = _parse_handle(out) if rc == 0 else None
         if not handle:
+            # create may have timed out after the terminal already started the wrapper.
+            await self._stop_cli(run_dir, exit_path)
             shutil.rmtree(run_dir, ignore_errors=True)
+            if rc != 0:
+                raise OrcaTerminalError(f"orca terminal create failed ({rc}): {err.strip() or out.strip()}")
             raise OrcaTerminalError("orca terminal create returned no terminal handle")
 
         start = time.monotonic()
@@ -188,25 +227,28 @@ class OrcaTerminalSession:
             while not exit_path.exists():
                 if cancel_event.is_set():
                     status = "interrupted"
-                    await self._close_terminal(handle, cwd)
                     break
                 now = time.monotonic()
                 if now - start >= timeout_seconds:
                     status = "timed_out"
                     timeout_kind = "hard"
-                    await self._close_terminal(handle, cwd)
                     break
                 if now - last_live_check >= self._liveness_interval:
                     last_live_check = now
                     # A failed `list` is not proof the terminal is gone; only a listing without it is.
                     if await self._is_alive(handle, cwd) is False and not exit_path.exists():
                         status = "failed"
-                        await self._close_terminal(handle, cwd)
                         break
                 await asyncio.sleep(self._poll_interval)
         except asyncio.CancelledError:
+            await self._stop_cli(run_dir, exit_path)
             await self._close_terminal(handle, cwd)
+            shutil.rmtree(run_dir, ignore_errors=True)
             raise
+        if status != "succeeded":
+            # The workspace stays held by the caller until this returns, so the CLI's group must be gone first.
+            await self._stop_cli(run_dir, exit_path)
+            await self._close_terminal(handle, cwd)
 
         stdout_bytes = stdout_path.read_bytes() if stdout_path.exists() else b""
         if on_stdout_line is not None:
@@ -247,6 +289,30 @@ class OrcaTerminalSession:
             timeout_kind=timeout_kind,
         )
 
+    async def _stop_cli(self, run_dir: Path, exit_path: Path) -> None:
+        # Ask the wrapper to end the CLI's process group; if it does not report back in time (killed, never started
+        # the CLI), end the group named in its pgid file here and wait until no member is left.
+        try:
+            (run_dir / "stop").touch()
+        except OSError:
+            pass
+        deadline = time.monotonic() + self._stop_grace
+        while not exit_path.exists() and time.monotonic() < deadline:
+            if not (run_dir / "pgid").exists() and not (run_dir / "pgid.tmp").exists() and self._wrapper_never_ran(run_dir):
+                break
+            await asyncio.sleep(self._poll_interval)
+        if exit_path.exists():
+            return
+        try:
+            pgid = int((run_dir / "pgid").read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            return
+        await asyncio.to_thread(_kill_group, pgid, _GROUP_GONE_WAIT_S)
+
+    def _wrapper_never_ran(self, run_dir: Path) -> bool:
+        # No output files means the wrapper has not opened them; with the stop file in place it will not start the CLI.
+        return not (run_dir / "stdout.log").exists()
+
     async def _is_alive(self, handle: str, cwd: Path) -> bool | None:
         # None: Orca did not answer, so whether the terminal is alive is unknown.
         rc, out, _ = await self._orca.run(
@@ -272,6 +338,20 @@ class OrcaTerminalSession:
             await self._orca.run(("terminal", "close", "--terminal", handle, "--json"), cwd=cwd)
         except OrcaTerminalError:
             pass
+
+
+def _kill_group(pgid: int, wait_seconds: float) -> None:
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        return
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except OSError:
+            return
+        time.sleep(0.05)
 
 
 def _parse_handle(raw: str) -> str | None:
