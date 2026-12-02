@@ -1,9 +1,9 @@
-# Standalone writable multi-slot Runner node service (W1-W4):
-#   python -m runner.worker_service --config worker-runner.toml
-# Designed for MBP + Mac Mini software development nodes: supports multi-slot, writable hb-* worktrees,
-# workspace_write_refusal guard, tool_gate -> PermissionPort authorization, and optional Orca visible terminals.
+# Standalone writable Runner node for SDE runs (docs/runner.md §11): python -m runner.worker_service --config <toml>.
+# Several slots, writable hb-* worktrees behind workspace_write_refusal, every tool call put to Hibernaut's
+# PermissionPort, and optionally the CLI in a visible Orca terminal.
 from __future__ import annotations
 
+import math
 import re
 import sys
 import tomllib
@@ -108,9 +108,7 @@ def worker_driver(
     else:
         raise ValueError(f"unsupported worker cli {cli!r}; expected claude, grok, or cursor-agent")
 
-    if interactive:
-        return OrcaCLIDriver(base=base, interactive_surface="orca")
-    return base
+    return OrcaCLIDriver(base=base) if interactive else base
 
 
 def _parse_worker_drivers(raw: object, *, node_surface: str) -> dict[str, CLIDriver]:
@@ -134,13 +132,15 @@ def _parse_worker_drivers(raw: object, *, node_surface: str) -> dict[str, CLIDri
         model = item.get("model")
         if model is not None and (not isinstance(model, str) or not _NAME_RE.fullmatch(model)):
             raise ValueError(f"executors.{name}.model must be a valid model name")
-        interactive = bool(item.get("interactive", node_surface == "orca"))
+        interactive = item.get("interactive", node_surface == "orca")
+        if not isinstance(interactive, bool):
+            raise ValueError(f"executors.{name}.interactive must be true or false")
         if interactive and node_surface != "orca":
-            raise ValueError(
-                f"executors.{name}.interactive=true requires runner.interactive_surface = 'orca'"
-            )
+            raise ValueError(f'executors.{name}.interactive = true needs runner.interactive_surface = "orca"')
         idle_raw = item.get("idle_timeout_seconds", 300.0)
-        idle = float(idle_raw) if isinstance(idle_raw, (int, float)) and not isinstance(idle_raw, bool) else None
+        if isinstance(idle_raw, bool) or not isinstance(idle_raw, (int, float)) or not 0 < idle_raw < math.inf:
+            raise ValueError(f"executors.{name}.idle_timeout_seconds must be a positive number")
+        idle = float(idle_raw)
         drivers[name] = worker_driver(
             name,
             cli=cast(DriverKind, cli_raw),
@@ -169,6 +169,12 @@ def parse_worker_service_config(raw: Mapping[str, Any], *, base_dir: Path) -> Ru
         raise ValueError("runner.worker_service requires runner.readonly_only = false (use agent_service for read-only)")
     if not config.projects:
         raise ValueError("at least one [projects.<key>] is required")
+    hb = config.namespaces.get("hb")
+    if set(config.namespaces) != {"hb"} or hb is None or hb.allowed_callers != ("hibernaut",):
+        raise ValueError('[namespaces] must be only hb, with allowed_callers = ["hibernaut"]')
+    # An Orca terminal opens in an Orca worktree; a plain git worktree is unknown to Orca.
+    if config.interactive_surface == "orca" and config.worktree_backend != "orca":
+        raise ValueError('runner.interactive_surface = "orca" needs runner.worktree_backend = "orca"')
 
     relay = cast(Mapping[str, Any], raw["relay"])
     url = str(relay.get("url", ""))

@@ -792,7 +792,7 @@ def push_task_branch(
     remote: str = "origin",
     allowed_prefix: str = "hb/",
 ) -> CommandOutput:
-    """Push a committed task branch under allowed_prefix without force. Never pushes main/master."""
+    # A writable node's own push of a task branch: under the prefix only, never main/master, never forced, never dirty.
     clean_branch = branch.strip()
     if not clean_branch or clean_branch in ("main", "master") or not clean_branch.startswith(allowed_prefix):
         raise WorkspaceIsolationError(

@@ -1536,6 +1536,10 @@ def build_daemon_from_config(
                     built[name] = _steward(role, project, no_terminal)
                 if role.sde is None:
                     continue
+                if project is not None and daemon.runner is not None and name in config.runner.sde_roles:
+                    # The run reports the hb/* branch its node pushed; this host's SDE review and PR delivery do not run.
+                    built[name] = daemon.runner.remote_sde(name, project, interactive=role.interactive)
+                    continue
                 built[name] = SDEExecutor(
                     profile=role.profile,
                     options=role.sde,

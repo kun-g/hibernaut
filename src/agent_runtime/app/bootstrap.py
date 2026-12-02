@@ -37,6 +37,7 @@ from agent_runtime.adapters.storage_sqlite import (
     SQLiteSessionStoreAdapter,
     SQLiteTimerAdapter,
 )
+from agent_runtime.adapters.remote_sde import RemoteSDEExecutor
 from agent_runtime.adapters.runner_bridge import HostSlots, RunnerExecutorBridge
 from agent_runtime.app.config import (
     CollaborationConfig,
@@ -189,6 +190,17 @@ class RunnerHandle:
             fallback_runner_id=self._link.runner_id if self._fallback is not None else None,
             session_owners=self._nodes,
             host_slots=host_slots if self._fallback is not None else None,
+        )
+
+    def remote_sde(self, role_name: str, project: ProjectConfig, *, interactive: bool) -> RemoteSDEExecutor:
+        # [runner] sde_roles: the role's Runs in this project go to a writable node, whose [executors] names the role.
+        return RemoteSDEExecutor(
+            runner=self._port,
+            executor_id=role_name,
+            project_key=project.name,
+            interactive=interactive,
+            timeout_seconds=self._link.timeout_seconds,
+            node_wait_seconds=self._link.node_wait_seconds,
         )
 
     def apply(self, config: HibernautConfig) -> None:

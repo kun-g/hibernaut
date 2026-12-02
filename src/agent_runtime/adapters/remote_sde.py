@@ -1,48 +1,22 @@
-# Multi-machine writable SDE executor over RunnerPort (W1-W4):
-# Dispatches writable coding runs (with optional Orca visible terminal) to MBP / Mac Mini worker_service nodes,
-# pushes restricted hb/* task branches for control-plane review & PRDelivery, preserves hard affinity when the
-# assigned node goes offline, and supports merged_head_sha remote worktree reclaim.
+# An SDE role run on a writable relay node (runner.worker_service, docs/runner.md §11) instead of this host. Everything
+# RunnerExecutorBridge does holds: each tool call goes to the PermissionPort, a defer suspends with its approval, Runs
+# wait node_wait_seconds for a node, and a CLI session resumes only on the node that made it. This adds the writable
+# side: the node pushes the hb/* task branch of a successful Run, the outcome names that branch and HEAD, and a
+# workspace whose node is offline suspends the Run rather than letting it start over on another machine.
 from __future__ import annotations
 
-import asyncio
 import json
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import Any, cast
 
-from agent_runtime.adapters.runner_bridge import run_telemetry
-from agent_runtime.core.ports import PermissionPort
-from runner.protocol import ToolCall, ToolDecision
-
-
-class _RemoteToolPolicy:
-    def __init__(self, permissions: PermissionPort) -> None:
-        self._permissions = permissions
-        self.deferred: tuple[ToolCall, str] | None = None
-
-    async def authorize(self, call: ToolCall) -> ToolDecision:
-        decision = self._permissions.check(call.tool_name, call.args)
-        if decision.action == "defer":
-            self.deferred = (call, decision.reason)
-        return ToolDecision(action=decision.action, reason=decision.reason)
-from agent_runtime.core.models import (
-    Emit,
-    Event,
-    RunCancelled,
-    RunOutcome,
-    SessionRef,
-    Suspend,
-    new_id,
-)
+from agent_runtime.adapters.runner_bridge import RunnerExecutorBridge, render_events_prompt, translate_run_result
+from agent_runtime.core.models import Emit, Event, RunOutcome, SessionRef, Silent, Suspend, new_id
 from agent_runtime.core.ports import RunCapabilities
-from runner.protocol import (
-    InterruptRequest,
-    ReclaimRequest,
-    ReclaimResult,
-    RunRequest,
-    RunResult,
-    RunnerPort,
-)
-from runner.registry import AffinityBusyError, NoEligibleRunnerError, NodeAffinityOfflineError
+from runner.protocol import PUSH_BRANCH_KEY, ReclaimRequest, ReclaimResult, RunnerPort, RunRequest, RunResult
+from runner.registry import NodeAffinityOfflineError
+
+_OFFLINE_KIND = "remote_sde_affinity_offline"
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,186 +31,95 @@ class RemoteBranchArtifact:
 BranchReviewCallback = Callable[[RemoteBranchArtifact, RunCapabilities], Awaitable[tuple[bool, str]]]
 
 
-class RemoteSDEExecutor:
+class RemoteSDEExecutor(RunnerExecutorBridge):
     def __init__(
         self,
         *,
         runner: RunnerPort,
         executor_id: str,
         project_key: str,
-        interactive: bool = True,
+        interactive: bool = False,
         push_branch: bool = True,
+        executor_calls_tools: bool | None = True,
         authorize_tools: bool = True,
         timeout_seconds: float = 1800.0,
         interrupt_poll_interval: float = 0.05,
+        node_wait_seconds: float = 60.0,
         on_branch_ready: BranchReviewCallback | None = None,
     ) -> None:
-        self._runner = runner
-        self._executor_id = executor_id
-        self._project_key = project_key
+        super().__init__(
+            runner=runner,
+            executor_id=executor_id,
+            project_key=project_key,
+            timeout_seconds=timeout_seconds,
+            interrupt_poll_interval=interrupt_poll_interval,
+            executor_calls_tools=executor_calls_tools,
+            authorize_tools=authorize_tools,
+            node_wait_seconds=node_wait_seconds,
+            # Writable work never falls back to this host, and several nodes run the same executor.
+            session_owners=True,
+        )
         self._interactive = interactive
         self._push_branch = push_branch
-        self._authorize_tools = authorize_tools
-        self._timeout_seconds = timeout_seconds
-        self._interrupt_poll_interval = interrupt_poll_interval
         self._on_branch_ready = on_branch_ready
-
-    @property
-    def executor_id(self) -> str:
-        return self._executor_id
+        # Keyed by session: an inbox runs one batch at a time, so a session never has two Runs here at once.
+        self._branches: dict[str, RemoteBranchArtifact] = {}
 
     async def execute(
         self,
         events: Sequence[Event],
-        session: SessionRef,
+        session: SessionRef | None,
         caps: RunCapabilities,
     ) -> RunOutcome:
-        run_id = new_id("run")
-        work_key = session.work_key or session.correlation_key or session.session_id
-        prompt = _render_sde_prompt(events)
-        name_hint = _derive_name_hint(work_key)
-
-        policy = _RemoteToolPolicy(caps.permissions)
-        req = RunRequest(
-            run_id=run_id,
-            namespace="hb",
-            project_key=self._project_key,
-            owner_scope=session.inbox_id,
-            work_key=work_key,
-            name_hint=name_hint,
-            executor_id=self._executor_id,
-            executor_session_id=session.executor_session_id,
-            readonly=False,
-            interactive=self._interactive,
-            authorize_tools=self._authorize_tools,
-            prompt=prompt,
-            timeout_seconds=self._timeout_seconds,
-            metadata={
-                "session_id": session.session_id,
-                "correlation_key": session.correlation_key,
-                "push_branch": self._push_branch,
-                "event_ids": [ev.event_id for ev in events],
-            },
-        )
-
+        if session is None:
+            session = SessionRef(
+                session_id=new_id("sess"), inbox_id=events[0].inbox_id, correlation_key=events[0].correlation_key
+            )
+        carried = _offline_prompt(session)
+        if carried is not None:
+            pending = session.pending_request_id
+            answers = [ev for ev in events if ev.payload.get("approval_request_id") == pending]
+            if any(ev.payload.get("approved") is not True for ev in answers):
+                return Emit(
+                    messages=(f"[{self.executor_id}] 已拒绝在原节点上线后续跑；工作区留在原节点，未迁移。",),
+                    session_id=session.session_id,
+                    executor_session_id=session.executor_session_id,
+                    status="stopped",
+                )
+            # The task the suspended Run was given comes first, then whatever arrived since.
+            events = [
+                Event(inbox_id=session.inbox_id, source="remote_sde", external_id=pending or new_id("apr"),
+                      payload={"body": carried}, session_id=session.session_id),
+                *(ev for ev in events if ev not in answers),
+            ]
+            session = replace(session, pending_request_id=None, checkpoint=None)
         try:
-            result = await self._run_with_interrupt(req, policy=policy, caps=caps)
+            outcome = await super().execute(events, session, caps)
         except NodeAffinityOfflineError as exc:
-            # W4-2: Assigned write tasks stay pinned to their original machine; never drift to another node.
-            checkpoint = json.dumps(
-                {
-                    "kind": "remote_sde_affinity_offline",
-                    "runner_id": exc.runner_id,
-                    "work_key": work_key,
-                    "prompt": prompt,
-                },
-                ensure_ascii=False,
-            )
+            # The workspace holds commits only that node has; another node would start the work over.
+            request_id = new_id("apr")
             return Suspend(
-                request_id=new_id("apr"),
+                request_id=request_id,
                 prompt=(
-                    f"[{self._executor_id}] 任务 {work_key} 已绑定节点 {exc.runner_id}，该节点当前离线。"
-                    "已保持写亲和不迁移，等节点开盖重连后批准或重放即可原地续跑。"
+                    f"需要人工确认（{request_id}）：[{self.executor_id}] 任务 {exc.work_key} 的工作区在节点 "
+                    f"{exc.runner_id} 上，该节点离线。节点重新连上后批准，就在原节点续跑；拒绝则停止，不迁移到其他机器。"
                 ),
-                session_checkpoint=checkpoint,
+                session_checkpoint=json.dumps(
+                    {"kind": _OFFLINE_KIND, "runner_id": exc.runner_id, "prompt": render_events_prompt(events)},
+                    ensure_ascii=False,
+                ),
                 session_id=session.session_id,
                 executor_session_id=session.executor_session_id,
             )
-        except (AffinityBusyError, NoEligibleRunnerError) as exc:
-            return Emit(
-                messages=(f"[{self._executor_id}] failed (rate_limit): {exc}",),
-                session_id=session.session_id,
-                executor_session_id=session.executor_session_id,
-                status="failed",
-            )
+        finally:
+            branch = self._branches.pop(session.session_id, None)
+        if branch is not None and self._on_branch_ready is not None and isinstance(outcome, Emit):
+            passed, detail = await self._on_branch_ready(branch, caps)
+            verdict = f"Review: {'pass' if passed else 'changes_requested'} — {detail}"
+            outcome = replace(outcome, messages=(*outcome.messages[:-1], f"{outcome.messages[-1]}\n{verdict}"))
+        return outcome
 
-        if policy.deferred is not None:
-            call, reason = policy.deferred
-            checkpoint = json.dumps(
-                {
-                    "kind": "remote_sde_tool_defer",
-                    "tool_name": call.tool_name,
-                    "args": dict(call.args),
-                    "reason": reason,
-                    "prompt": prompt,
-                },
-                ensure_ascii=False,
-            )
-            return Suspend(
-                request_id=new_id("apr"),
-                prompt=f"[{self._executor_id}] 节点 {result.runner_id} 请求执行工具 {call.tool_name}（原因：{reason}），请批准或拒绝。",
-                session_checkpoint=checkpoint,
-                session_id=session.session_id,
-                executor_session_id=result.executor_session_id,
-                telemetry=run_telemetry(result),
-            )
-
-        if result.status == "interrupted":
-            raise RunCancelled(result.error_summary or "interrupted", telemetry=run_telemetry(result))
-
-        if result.status == "refused":
-            return Emit(
-                messages=(f"[{self._executor_id}] refused ({result.runner_id}): {result.error_summary or 'refused'}",),
-                session_id=session.session_id,
-                executor_session_id=result.executor_session_id,
-                status="refused",
-                telemetry=run_telemetry(result),
-            )
-
-        if result.status in ("failed", "timed_out"):
-            return Emit(
-                messages=(
-                    f"[{self._executor_id}] failed on {result.runner_id} ({result.error_kind or result.status}): "
-                    f"{result.error_summary or ''}".strip(),
-                ),
-                session_id=session.session_id,
-                executor_session_id=result.executor_session_id,
-                status="failed",
-                telemetry=run_telemetry(result),
-            )
-
-        branch = result.worktree_ref.branch if result.worktree_ref else None
-        head_sha = result.worktree_ref.head_sha if result.worktree_ref else None
-        summary = result.stdout_excerpt.strip()
-        if result.structured_output and isinstance(result.structured_output.get("summary"), str):
-            summary = str(result.structured_output["summary"])
-
-        review_note = ""
-        if self._on_branch_ready is not None and branch and head_sha:
-            artifact = RemoteBranchArtifact(
-                runner_id=result.runner_id,
-                work_key=work_key,
-                branch=branch,
-                head_sha=head_sha,
-                summary=summary,
-            )
-            passed, detail = await self._on_branch_ready(artifact, caps)
-            review_note = f"\nReview: {'pass' if passed else 'changes_requested'} — {detail}"
-
-        lines = [
-            f"[{self._executor_id}] done on runner={result.runner_id}",
-            f"Branch: {branch or 'n/a'} | HEAD: {head_sha or 'n/a'}",
-        ]
-        if summary:
-            lines.append(summary)
-        if review_note:
-            lines.append(review_note.strip())
-
-        return Emit(
-            messages=("\n".join(lines),),
-            session_id=session.session_id,
-            executor_session_id=result.executor_session_id,
-            status="done",
-            telemetry=run_telemetry(result),
-        )
-
-    async def reclaim_merged(
-        self,
-        *,
-        owner_scope: str,
-        work_key: str,
-        merged_head_sha: str,
-    ) -> ReclaimResult:
+    async def reclaim_merged(self, *, owner_scope: str, work_key: str, merged_head_sha: str) -> ReclaimResult:
         return await self._runner.reclaim_workspace(
             ReclaimRequest(
                 namespace="hb",
@@ -247,51 +130,46 @@ class RemoteSDEExecutor:
             )
         )
 
-    async def _run_with_interrupt(
-        self,
-        req: RunRequest,
-        *,
-        policy: _RemoteToolPolicy,
-        caps: RunCapabilities,
-    ) -> RunResult:
-        run_task = asyncio.create_task(self._runner.run(req, authorizer=policy.authorize if self._authorize_tools else None))
-        sent_interrupt = False
-        try:
-            while not run_task.done():
-                if not sent_interrupt and caps.is_interrupted():
-                    sent_interrupt = True
-                    await self._runner.interrupt(InterruptRequest(run_id=req.run_id, reason="new_event"))
-                await asyncio.sleep(self._interrupt_poll_interval)
-            return await run_task
-        except asyncio.CancelledError:
-            if not run_task.done():
-                await self._runner.interrupt(InterruptRequest(run_id=req.run_id, reason="shutdown"))
-                try:
-                    await run_task
-                except BaseException:
-                    pass
-            raise
+    def _prepare_request(self, req: RunRequest, events: Sequence[Event], session: SessionRef) -> RunRequest:
+        # A read-only Run (an event may ask for one) has nothing to push.
+        return replace(
+            req,
+            interactive=req.interactive or self._interactive,
+            metadata={**req.metadata, PUSH_BRANCH_KEY: self._push_branch and not req.readonly},
+        )
+
+    def _translate(self, result: RunResult, session: SessionRef, events: Sequence[Event]) -> RunOutcome:
+        outcome = translate_run_result(result, session_id=session.session_id)
+        ref = result.worktree_ref
+        if (
+            result.status != "succeeded" or ref is None or not ref.branch or not ref.head_sha
+            or not isinstance(outcome, (Emit, Silent))
+        ):
+            return outcome
+        body = outcome.messages if isinstance(outcome, Emit) else ()
+        self._branches[session.session_id] = RemoteBranchArtifact(
+            runner_id=result.runner_id, work_key=ref.work_key, branch=ref.branch, head_sha=ref.head_sha,
+            summary="\n".join(body),
+        )
+        header = f"[{self.executor_id}] done on runner={result.runner_id}\nBranch: {ref.branch} | HEAD: {ref.head_sha}"
+        return Emit(
+            messages=("\n".join((header, *body)),),
+            session_id=session.session_id,
+            executor_session_id=result.executor_session_id,
+            status="done",
+            telemetry=outcome.telemetry,
+        )
 
 
-def _render_sde_prompt(events: Sequence[Event]) -> str:
-    parts: list[str] = []
-    for ev in events:
-        title = ev.payload.get("title") or ev.payload.get("subject")
-        body = ev.payload.get("requirements") or ev.payload.get("body") or ev.payload.get("text")
-        if title and body:
-            parts.append(f"# {title}\n\n{body}")
-        elif body:
-            parts.append(str(body))
-        elif title:
-            parts.append(str(title))
-        else:
-            parts.append(json.dumps(ev.payload, ensure_ascii=False))
-    return "\n\n---\n\n".join(parts)
-
-
-def _derive_name_hint(work_key: str) -> str | None:
-    if "#" in work_key:
-        num = work_key.rsplit("#", 1)[1].strip()
-        if num.isdigit():
-            return f"issue-{num}"
-    return None
+def _offline_prompt(session: SessionRef) -> str | None:
+    if not session.pending_request_id:
+        return None
+    try:
+        parsed: object = json.loads(session.checkpoint or "")
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    raw = cast(dict[str, Any], parsed)
+    prompt = raw.get("prompt")
+    return prompt if raw.get("kind") == _OFFLINE_KIND and isinstance(prompt, str) else None

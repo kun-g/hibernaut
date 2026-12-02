@@ -715,6 +715,9 @@ SESSION_RUNNER_KEY: Final = "session_runner_id"
 # RunRequest.metadata key: the only node this run may go to (its workspace is busy there). Where, not what: it stays out
 # of run_identity, so a retry that pins its run_id is still the same request.
 PINNED_RUNNER_KEY: Final = "pinned_runner_id"
+# RunRequest.metadata key of a writable run (runner.worker_service): present, the result's worktree_ref is read after the
+# run; true, a successful run's task branch is pushed too. It changes what runs, so it is part of run_identity.
+PUSH_BRANCH_KEY: Final = "push_branch"
 
 
 def run_identity(req: RunRequest, caller_id: str) -> RunIdentity:
@@ -722,8 +725,9 @@ def run_identity(req: RunRequest, caller_id: str) -> RunIdentity:
     # workspace and executor, and ask for the same execution (prompt, session, interactive, schema, timeouts, ...).
     # Hub and daemon both refuse a run_id reused for anything else.
     execution = {k: v for k, v in req.to_dict().items() if k not in _NON_EXECUTION_FIELDS}
-    if SESSION_RUNNER_KEY in req.metadata:
-        execution[SESSION_RUNNER_KEY] = req.metadata[SESSION_RUNNER_KEY]
+    for key in (SESSION_RUNNER_KEY, PUSH_BRANCH_KEY):
+        if key in req.metadata:
+            execution[key] = req.metadata[key]
     digest = hashlib.sha256(
         json.dumps(execution, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     ).hexdigest()

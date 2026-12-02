@@ -117,11 +117,14 @@ Hibernaut 指名一个专用 CLI agent 时，由另一台 macOS 上的 Runner �
 - **中断与断线**：新事件、停机按 §6 中断节点上的 Run。执行中断线按瞬时故障退避重试，节点回来后重跑同一批事件。
 - **不做**：写工作区、`Bash` 与 git 历史查询、`claude` 以外的 CLI、多槽位、多项目、节点自动 fetch 与自动更新、无 TLS 或不限来源地址的非回环监听。
 
-## 11. 多机可写 SDE 开发节点（`runner.worker_service`，W1–W4 定稿）
+## 11. 多机可写 SDE 开发节点（`runner.worker_service`）
 
-在保留 §9 试点与 §10 只读远端节点安全契约不变的前提下，新增独立可写多槽节点服务 `python -m runner.worker_service`（部署见 [`deploy/runner/WRITABLE.md`](../deploy/runner/WRITABLE.md)，交互架构蓝图见 [`docs/distributed_sde_blueprint.html`](distributed_sde_blueprint.html)）：
+§9 试点与 §10 只读节点的契约不变。另加一种节点服务 `python -m runner.worker_service`：可写、多槽，跑 SDE 角色的开发轮。部署见 [`deploy/runner/WRITABLE.md`](../deploy/runner/WRITABLE.md)，交互蓝图见 [`docs/distributed_sde_blueprint.html`](distributed_sde_blueprint.html)。
 
-- **单主控 + 多可写节点（W1-A）**：主控通过 `RemoteSDEExecutor`（`src/agent_runtime/adapters/remote_sde.py`）经 `RunnerPort` 调度多台 Mac（MBP / Mac Mini）并行执行可写开发轮，主控统一负责评审、审批与 `PRDelivery`。
-- **受限 `hb/*` 分支回流（W2-A）**：开发轮在目标机提交后，由 `RunnerDaemon` 在 `metadata.push_branch = true` 时调用 `worktree.push_task_branch()` 推送受限 `hb/*` 分支（严禁推 `main`/`master`、严禁强推、严禁带未提交改动推送），回传 `worktree_ref.head_sha` 供主控评审与合并；合并后传 `merged_head_sha` 调 `reclaim_workspace` 回收远端 `hb-*` 目录。
-- **写工具双门禁（W3-A）**：节点默认挂 `workspace_write_refusal`（`Edit/Write/MultiEdit/Read` 解析符号链接锁死在本次 `hb-*` 内，`Bash` 拦截强推/PR 合并等危险命令后交主控 `PermissionPort` 三态审批），子进程沿用 `CHILD_ENV_ALLOWLIST` 白名单。
-- **一步到位 Orca 可见终端 + 原机硬亲和（W4-B）**：`src/runner/orca_terminal.py` 提供纯标准库 `OrcaTerminalSession` 与 `OrcaCLIDriver`，支持在目标机打开可见 Orca 终端供随时接管（缺 Orca 时 `refused`，绝不静默降级 headless）；已接写任务硬亲和留在原机，原机离线不漂移。
+- **控制面接入（默认关闭）**：`[runner]` 用 `relay` 模式，`sde_roles = ["sde"]` 列出要派到可写节点的 SDE 角色。列出的角色在各项目的 Inbox 里换成 `RemoteSDEExecutor`（`adapters/remote_sde.py`），以角色名作执行器名派单，节点的 `[executors.<角色名>]` 接单；项目之外的 Inbox 仍用本机 `SDEExecutor`。不写 `sde_roles`（默认）时一切照旧。它与 `executors` 一样不占本机槽，须给角色写 `max_concurrency`；不能与 `readonly_only = true` 同用。
+- **复用 Relay 执行器的全部约束**：`RemoteSDEExecutor` 是 `RunnerExecutorBridge` 的子类：每次工具调用经 `PermissionPort` 判定，`defer` 挂起并在批准后只放行一次同参调用，等 `node_wait_seconds` 找节点，CLI 会话只在建它的节点上续接。
+- **原机硬亲和**：写工作区绑定在建它的节点上。该节点离线超过 `node_wait_seconds` 时 Run 返回 `Suspend`（检查点记下原任务），不迁到别的机器；节点重连后批准即在原节点按原任务续跑，拒绝则以 `stopped` 结束。
+- **`hb/*` 分支回流**：`RemoteSDEExecutor` 在请求的 `metadata.push_branch`（`runner.protocol.PUSH_BRANCH_KEY`）里要求推送。带这个键的写 Run 结束后，节点重新读取 worktree（`WorktreeManager.snapshot_ref`），成功时由节点自己调用 `worktree.push_task_branch()`：只推命名空间前缀下的分支，不推 `main` / `master`，不强推，工作区有未提交改动时拒绝。推送失败时 Run 记为 `failed`。结果里的 `worktree_ref`（分支、`head_sha`）进入 `Emit` 首行，`on_branch_ready` 回调可在此评审。合并后用 `reclaim_merged(merged_head_sha=…)` 回收节点上的 `hb-*` 目录。不带这个键的 Run（其他 Relay 执行器）行为不变。远端 Run 不走本机 SDE 的评审与 `PRDelivery`。
+- **写工具守卫**：节点挂 `workspace_write_refusal`：`Read` / `Edit` / `Write` / `MultiEdit` 的路径（解析符号链接后）必须在本次 worktree 内，且不能写 `.git` 下的文件；`Bash` 中的 `git … push`、`gh pr merge` / `gh pr create`、`gh api` 直接拒绝（分支由节点推送），其余命令交 Hibernaut 的 `PermissionPort`。这是一道筛子，不替代 `PermissionPort`。子进程沿用 `CHILD_ENV_ALLOWLIST` 白名单。
+- **Orca 可见终端**：节点 `interactive_surface = "orca"`（要求 `worktree_backend = "orca"`）时，交互 Run 的 CLI 在该 worktree 的 Orca 终端里运行（`orca terminal create --worktree path:<worktree> --command …`），输出同时写入终端与节点日志，Run 结束、中断或超时后关闭终端。CLI 拿到的环境只有节点的白名单，不继承终端 shell 的环境。终端供人观看与关闭，不能键入接管（提示词经 stdin 给出）。`OrcaCLIDriver` 保留底层驱动的能力声明（含工具授权）。Orca 不在或打不开终端时 Run 以 `refused`（`config_error`）结束，不降级为后台子进程。
+- **不做**：节点间迁移写工作区；远端 Run 的本机评审与 PR 交付；在节点能力里声明只读与可写（可写执行器名请勿与只读节点的执行器同名）。

@@ -1,38 +1,42 @@
-# Orca visible terminal launcher & CLI driver inside src/runner/ (W4: one-shot interactive terminal support).
-# Strictly zero business/agent_runtime imports; never silently falls back to headless when interactive=True.
+# A writable node's interactive Run: the CLI runs in a visible Orca terminal of the Run's worktree, which a person can
+# watch and close. A node without Orca, or an Orca that will not open the terminal, refuses the Run: it never falls back
+# to a headless subprocess.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import dataclasses
+import hashlib
 import json
 import os
 import shlex
 import shutil
+import sys
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Protocol, cast
 
-from runner.cli_drivers import (
-    CommandSpec,
-    ParsedCLIOutput,
-    TemplateCLIDriver,
-    ToolHookStyle,
-)
+from runner.cli_drivers import CommandSpec, ParsedCLIOutput, TemplateCLIDriver, ToolHookStyle
 from runner.protocol import (
+    MAX_STDOUT_EXCERPT_BYTES,
     DriverKind,
     ExecutorCapability,
     InteractiveSurfaceKind,
     LogRef,
-    MAX_STDOUT_EXCERPT_BYTES,
     RunRequest,
 )
-from runner.supervisor import SupervisedRunOutput
+from runner.supervisor import SupervisedRunOutput, build_child_env
 from runner.tool_gate import ToolGateBinding
 
 _POLL_INTERVAL_S: Final = 0.2
 _LIVENESS_INTERVAL_S: Final = 5.0
+_ORCA_TIMEOUT_S: Final = 90.0
+_STDERR_EXCERPT_CHARS: Final = 32_768
+_ORCA_ERRORS: Final = (OSError, TimeoutError, ValueError, RuntimeError)
 
 
 class OrcaTerminalError(RuntimeError):
@@ -40,51 +44,62 @@ class OrcaTerminalError(RuntimeError):
 
 
 class OrcaCommandRunner(Protocol):
+    # `orca <args> --json`: exit code, stdout, stderr.
     async def run(self, args: Sequence[str], *, cwd: Path) -> tuple[int, str, str]: ...
 
 
 class SubprocessOrcaRunner:
     async def run(self, args: Sequence[str], *, cwd: Path) -> tuple[int, str, str]:
+        if shutil.which("orca") is None:
+            raise OrcaTerminalError("orca is not installed on this node")
+        # The allowlist the CLI gets: the terminal Orca opens is not handed the node's own secrets.
         proc = await asyncio.create_subprocess_exec(
-            "orca",
-            *args,
-            cwd=str(cwd),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            "orca", *args, "--json", cwd=str(cwd), env=build_child_env(os.environ),
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
-        out, err = await proc.communicate()
-        return (
-            proc.returncode if proc.returncode is not None else 1,
-            out.decode("utf-8", errors="replace"),
-            err.decode("utf-8", errors="replace"),
-        )
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=_ORCA_TIMEOUT_S)
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        return proc.returncode or 0, out.decode(errors="replace"), err.decode(errors="replace")
 
 
-def _wrapper_script() -> str:
-    return (
-        "import json, os, subprocess, sys\n"
-        "spec = json.loads(open(sys.argv[1], encoding='utf-8').read())\n"
-        "env = dict(os.environ)\n"
-        "env.update(spec['env'])\n"
-        "stdin_path = spec.get('stdin_path')\n"
-        "stdin_fp = open(stdin_path, 'rb') if stdin_path else subprocess.DEVNULL\n"
-        "out_fp = open(spec['stdout_path'], 'wb')\n"
-        "err_fp = open(spec['stderr_path'], 'wb')\n"
-        "code = 1\n"
-        "err_msg = ''\n"
-        "try:\n"
-        "    proc = subprocess.Popen(spec['argv'], cwd=spec['cwd'], env=env, stdin=stdin_fp, stdout=out_fp, stderr=err_fp)\n"
-        "    code = proc.wait()\n"
-        "except OSError as exc:\n"
-        "    err_msg = str(exc)\n"
-        "finally:\n"
-        "    if hasattr(stdin_fp, 'close'): stdin_fp.close()\n"
-        "    out_fp.close()\n"
-        "    err_fp.close()\n"
-        "tmp = spec['exit_path'] + '.tmp'\n"
-        "open(tmp, 'w', encoding='utf-8').write(json.dumps({'exit_code': code, 'error': err_msg}))\n"
-        "os.replace(tmp, spec['exit_path'])\n"
-    )
+# Runs inside the terminal with the node's interpreter (-I). The CLI gets exactly the node's filtered child environment,
+# not the terminal shell's; its output goes to the terminal and to files the node reads back.
+_WRAPPER: Final = """\
+import json, os, subprocess, sys, threading
+spec = json.load(open(sys.argv[1], encoding='utf-8'))
+def pump(src, path, dst):
+    with open(path, 'wb') as fp:
+        for chunk in iter(lambda: src.read1(65536), b''):
+            fp.write(chunk)
+            fp.flush()
+            try:
+                dst.write(chunk)
+                dst.flush()
+            except OSError:
+                pass
+code, error = 1, ''
+try:
+    stdin = open(spec['stdin_path'], 'rb') if spec['stdin_path'] else subprocess.DEVNULL
+    proc = subprocess.Popen(spec['argv'], cwd=spec['cwd'], env=spec['env'], stdin=stdin,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    pumps = [threading.Thread(target=pump, args=(proc.stdout, spec['stdout_path'], sys.stdout.buffer)),
+             threading.Thread(target=pump, args=(proc.stderr, spec['stderr_path'], sys.stderr.buffer))]
+    for t in pumps:
+        t.start()
+    code = proc.wait()
+    for t in pumps:
+        t.join()
+except OSError as exc:
+    error = str(exc)
+tmp = spec['exit_path'] + '.tmp'
+with open(tmp, 'w', encoding='utf-8') as fp:
+    json.dump({'exit_code': code, 'error': error}, fp)
+os.replace(tmp, spec['exit_path'])
+"""
 
 
 class OrcaTerminalSession:
@@ -103,11 +118,6 @@ class OrcaTerminalSession:
         self._poll_interval = poll_interval
         self._liveness_interval = liveness_interval
 
-    def available(self) -> bool:
-        return isinstance(self._orca, SubprocessOrcaRunner) and shutil.which("orca") is not None or not isinstance(
-            self._orca, SubprocessOrcaRunner
-        )
-
     async def execute(
         self,
         *,
@@ -120,145 +130,149 @@ class OrcaTerminalSession:
         timeout_seconds: float,
         cancel_event: asyncio.Event,
     ) -> SupervisedRunOutput:
-        if not self.available():
-            raise OrcaTerminalError("orca binary is not installed on this node")
-
+        # mkdtemp makes the directory owner-only: the spec holds the child environment.
         run_dir = Path(tempfile.mkdtemp(prefix=f"hb-orca-{run_id}-"))
-        os.chmod(run_dir, 0o700)
-        stdout_path = run_dir / "stdout.log"
-        stderr_path = run_dir / "stderr.log"
-        exit_path = run_dir / "exit.json"
-        wrapper_path = run_dir / "wrap.py"
-        spec_path = run_dir / "spec.json"
-        stdin_path: Path | None = None
-        if stdin_text is not None:
-            stdin_path = run_dir / "stdin.txt"
-            stdin_path.write_text(stdin_text, encoding="utf-8")
-
-        wrapper_path.write_text(_wrapper_script(), encoding="utf-8")
-        spec_path.write_text(
-            json.dumps(
-                {
-                    "argv": list(argv),
-                    "cwd": str(cwd),
-                    "env": dict(env),
-                    "stdin_path": str(stdin_path) if stdin_path else None,
-                    "stdout_path": str(stdout_path),
-                    "stderr_path": str(stderr_path),
-                    "exit_path": str(exit_path),
-                },
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
-
-        cmd_str = f"exec python3 -I {shlex.quote(str(wrapper_path))} {shlex.quote(str(spec_path))}"
-        rc, out, err = await self._orca.run(
-            ("terminal", "create", "--cwd", str(cwd), "--title", title, "--command", cmd_str, "--json"),
-            cwd=cwd,
-        )
-        if rc != 0:
-            shutil.rmtree(run_dir, ignore_errors=True)
-            raise OrcaTerminalError(f"orca terminal create failed ({rc}): {err.strip() or out.strip()}")
-
-        handle = _parse_handle(out)
-        if not handle:
-            shutil.rmtree(run_dir, ignore_errors=True)
-            raise OrcaTerminalError("orca terminal create returned no terminal handle")
-
-        start = time.monotonic()
-        last_live_check = start
-        status = "succeeded"
-        timeout_kind: str | None = None
-
         try:
-            while not exit_path.exists():
-                if cancel_event.is_set():
-                    status = "interrupted"
-                    await self._close_terminal(handle, cwd)
-                    break
-                now = time.monotonic()
-                if now - start >= timeout_seconds:
-                    status = "timed_out"
-                    timeout_kind = "hard"
-                    await self._close_terminal(handle, cwd)
-                    break
-                if now - last_live_check >= self._liveness_interval:
-                    last_live_check = now
-                    if not await self._is_alive(handle, cwd) and not exit_path.exists():
-                        status = "failed"
-                        break
-                await asyncio.sleep(self._poll_interval)
-        except asyncio.CancelledError:
-            await self._close_terminal(handle, cwd)
-            raise
+            stdout_path, stderr_path, exit_path = run_dir / "stdout", run_dir / "stderr", run_dir / "exit.json"
+            stdin_path: Path | None = None
+            if stdin_text is not None:
+                stdin_path = run_dir / "stdin"
+                stdin_path.write_text(stdin_text, encoding="utf-8")
+            wrapper_path, spec_path = run_dir / "wrap.py", run_dir / "spec.json"
+            wrapper_path.write_text(_WRAPPER, encoding="utf-8")
+            spec_path.write_text(json.dumps({
+                "argv": list(argv), "cwd": str(cwd), "env": dict(env),
+                "stdin_path": str(stdin_path) if stdin_path else None,
+                "stdout_path": str(stdout_path), "stderr_path": str(stderr_path), "exit_path": str(exit_path),
+            }), encoding="utf-8")
+            # `exec` ends the terminal's shell with the wrapper.
+            command = shlex.join(["exec", sys.executable, "-I", str(wrapper_path), str(spec_path)])
+            handle = await self._create(cwd, title, command)
+            try:
+                status, timeout_kind, note = await self._wait(handle, cwd, exit_path, timeout_seconds, cancel_event)
+            finally:
+                # Orca keeps the tab of a command that ended; an unfinished one is stopped by closing it.
+                await self._close(handle, cwd)
+            return self._collect(run_id, stdout_path, stderr_path, exit_path, status, timeout_kind, note)
+        finally:
+            shutil.rmtree(run_dir, ignore_errors=True)
 
-        stdout_bytes = stdout_path.read_bytes() if stdout_path.exists() else b""
-        stderr_bytes = stderr_path.read_bytes() if stderr_path.exists() else b""
+    async def _call(self, *args: str, cwd: Path) -> dict[str, Any]:
+        try:
+            rc, out, err = await self._orca.run(args, cwd=cwd)
+            if rc != 0:
+                raise OrcaTerminalError(f"orca {' '.join(args[:2])} failed ({rc}): {(err or out).strip()[:2000]}")
+            reply: object = json.loads(out)
+        except OrcaTerminalError:
+            raise
+        except _ORCA_ERRORS as exc:
+            raise OrcaTerminalError(f"orca {' '.join(args[:2])}: {type(exc).__name__} {exc}") from exc
+        result = cast(dict[str, Any], reply).get("result") if isinstance(reply, dict) else None
+        if not isinstance(result, dict) or not cast(dict[str, Any], reply).get("ok"):
+            raise OrcaTerminalError(f"orca {' '.join(args[:2])} returned no result")
+        return cast(dict[str, Any], result)
+
+    async def _create(self, cwd: Path, title: str, command: str) -> str:
+        create = asyncio.ensure_future(self._call(
+            "terminal", "create", "--worktree", f"path:{cwd}", "--title", title, "--command", command, cwd=cwd))
+        try:
+            created = await asyncio.shield(create)
+        except asyncio.CancelledError:
+            # The create may still land: close the terminal it opens rather than leak it.
+            with contextlib.suppress(OrcaTerminalError):
+                late = _handle((await create).get("terminal"))
+                if late is not None:
+                    await self._close(late, cwd)
+            raise
+        handle = _handle(created.get("terminal"))
+        if handle is None:
+            raise OrcaTerminalError("orca terminal create returned no terminal handle")
+        return handle
+
+    async def _wait(
+        self, handle: str, cwd: Path, exit_path: Path, timeout_seconds: float, cancel_event: asyncio.Event,
+    ) -> tuple[str, str | None, str]:
+        start = last_check = time.monotonic()
+        while not exit_path.exists():
+            if cancel_event.is_set():
+                return "interrupted", None, ""
+            now = time.monotonic()
+            if now - start >= timeout_seconds:
+                return "timed_out", "hard", ""
+            if now - last_check >= self._liveness_interval:
+                last_check = now
+                # Only a terminal Orca no longer lists has ended; a failed listing says nothing about it.
+                listed = await self._listed(handle, cwd)
+                if listed is False and not exit_path.exists():
+                    return "failed", None, f"Orca terminal {handle} closed before the CLI exited"
+            await asyncio.sleep(self._poll_interval)
+        return "succeeded", None, ""
+
+    async def _listed(self, handle: str, cwd: Path) -> bool | None:
+        try:
+            result = await self._call("terminal", "list", "--worktree", f"path:{cwd}", "--limit", "500", cwd=cwd)
+        except OrcaTerminalError:
+            return None
+        terms: object = result.get("terminals")
+        if not isinstance(terms, list):
+            return None
+        return any(_handle(t) == handle for t in cast(list[object], terms))
+
+    async def _close(self, handle: str, cwd: Path) -> None:
+        with contextlib.suppress(OrcaTerminalError):
+            await self._call("terminal", "close", "--terminal", handle, cwd=cwd)
+
+    def _collect(
+        self, run_id: str, stdout_path: Path, stderr_path: Path, exit_path: Path, status: str,
+        timeout_kind: str | None, note: str,
+    ) -> SupervisedRunOutput:
+        stdout = stdout_path.read_bytes() if stdout_path.exists() else b""
+        stderr = stderr_path.read_bytes() if stderr_path.exists() else b""
         exit_code: int | None = None
         if exit_path.exists():
             try:
-                raw_exit = cast(dict[str, Any], json.loads(exit_path.read_text(encoding="utf-8")))
-                ec = raw_exit.get("exit_code")
-                if isinstance(ec, int):
-                    exit_code = ec
-                if raw_exit.get("error"):
-                    stderr_bytes += f"\n{raw_exit['error']}".encode("utf-8")
+                raw: object = json.loads(exit_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
-                pass
-        if status == "succeeded" and exit_code not in (0, None):
+                raw = None
+            if isinstance(raw, dict):
+                exit_info = cast(dict[str, Any], raw)
+                code = exit_info.get("exit_code")
+                exit_code = code if isinstance(code, int) and not isinstance(code, bool) else None
+                if isinstance(error := exit_info.get("error"), str) and error:
+                    note = f"{note}\n{error}".strip()
+        if status == "succeeded" and exit_code != 0:
             status = "failed"
-
-        self._logs_dir.mkdir(parents=True, exist_ok=True)
-        final_log = self._logs_dir / f"{run_id}.orca.log"
-        combined = stdout_bytes + (b"\n--- stderr ---\n" + stderr_bytes if stderr_bytes else b"")
-        final_log.write_bytes(combined)
-        shutil.rmtree(run_dir, ignore_errors=True)
-
+        if note:
+            stderr += f"\n{note}".encode()
+        day_dir = self._logs_dir / datetime.now(UTC).strftime("%Y-%m-%d")
+        day_dir.mkdir(parents=True, exist_ok=True)
+        log_path = day_dir / f"{run_id}.log"
+        combined = stdout + (b"\n--- stderr ---\n" + stderr if stderr else b"")
+        log_path.write_bytes(combined)
         return SupervisedRunOutput(
             status=status,
             exit_code=exit_code,
-            stdout_excerpt=stdout_bytes.decode("utf-8", errors="replace")[:MAX_STDOUT_EXCERPT_BYTES],
-            stderr_excerpt=stderr_bytes.decode("utf-8", errors="replace")[:32_768],
+            stdout_excerpt=stdout.decode(errors="replace")[:MAX_STDOUT_EXCERPT_BYTES],
+            stderr_excerpt=stderr.decode(errors="replace")[-_STDERR_EXCERPT_CHARS:],
             log_ref=LogRef(
-                runner_id=self._runner_id,
-                path=str(final_log),
-                bytes=len(combined),
+                runner_id=self._runner_id, path=str(log_path), bytes=len(combined),
+                sha256=hashlib.sha256(combined).hexdigest(),
             ),
             timeout_kind=timeout_kind,
         )
 
-    async def _is_alive(self, handle: str, cwd: Path) -> bool:
-        rc, out, _ = await self._orca.run(("terminal", "list", "--json"), cwd=cwd)
-        return rc == 0 and handle in out
 
-    async def _close_terminal(self, handle: str, cwd: Path) -> None:
-        await self._orca.run(("terminal", "close", "--handle", handle), cwd=cwd)
-
-
-def _parse_handle(raw: str) -> str | None:
-    try:
-        parsed: object = json.loads(raw)
-    except ValueError:
+def _handle(terminal: object) -> str | None:
+    if not isinstance(terminal, dict):
         return None
-    if isinstance(parsed, dict):
-        d = cast(dict[str, Any], parsed)
-        for key in ("handle", "id", "terminal_id"):
-            val = d.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-    return None
-
-
-def _empty_env() -> dict[str, str]:
-    return {}
+    handle = cast(dict[str, Any], terminal).get("handle")
+    return handle if isinstance(handle, str) and handle.strip() else None
 
 
 @dataclass(frozen=True, slots=True)
 class OrcaCLIDriver:
+    # A template driver whose Runs the node may open in an Orca terminal; it builds and parses commands the same way.
     base: TemplateCLIDriver
-    interactive_surface: InteractiveSurfaceKind = "orca"
-    extra_env: dict[str, str] = field(default_factory=_empty_env)
 
     @property
     def executor_id(self) -> str:
@@ -277,29 +291,13 @@ class OrcaCLIDriver:
         return self.base.tool_hook
 
     def capability(self, *, interactive_surface: InteractiveSurfaceKind = "none") -> ExecutorCapability:
-        surface: InteractiveSurfaceKind = "orca" if interactive_surface == "orca" and self.interactive_surface == "orca" else "none"
-        return ExecutorCapability(
-            executor_id=self.base.executor_id,
-            driver=self.base.driver_kind,
-            supports_resume=bool(self.base.resume_args),
-            supports_stream_json=self.base.supports_stream_json,
-            interactive_surface=surface,
-        )
+        # Everything else, tool_authorization included, is the base driver's: the hub picks nodes by it.
+        return dataclasses.replace(self.base.capability(), interactive_surface=interactive_surface)
 
     def build_command(
         self, req: RunRequest, workdir: Path, *, tool_gate: ToolGateBinding | None = None
     ) -> CommandSpec:
-        spec = self.base.build_command(req, workdir, tool_gate=tool_gate)
-        if not self.extra_env:
-            return spec
-        merged = dict(spec.env)
-        merged.update(self.extra_env)
-        return CommandSpec(
-            argv=spec.argv,
-            stdin_text=spec.stdin_text,
-            env=merged,
-            idle_timeout_seconds=spec.idle_timeout_seconds,
-        )
+        return self.base.build_command(req, workdir, tool_gate=tool_gate)
 
     def parse_output(self, stdout: str, stderr: str, exit_code: int | None) -> ParsedCLIOutput:
         return self.base.parse_output(stdout, stderr, exit_code)

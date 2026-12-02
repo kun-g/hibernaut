@@ -1,16 +1,16 @@
-# Standalone writable multi-slot SDE Runner node (MBP / Mac Mini)
+# Writable multi-slot SDE Runner node (MBP / Mac Mini). See deploy/runner/WRITABLE.md.
 # Start with: python3 -m runner.worker_service --config worker-runner.toml
 
 [runner]
 runner_id = "mac-mini"              # On your MBP use e.g. "my-mbp"
-max_concurrent = 2                  # Multi-slot concurrent writable SDE runs
-readonly_only = false               # Writable hb-* worktrees enabled
-worktree_backend = "orca"           # "orca" (macOS with Orca) or "git"
-interactive_surface = "orca"        # "orca" enables visible Orca terminal takeover; "none" for headless
+max_concurrent = 2                  # Writable SDE runs at once
+readonly_only = false               # Required: this service runs writable hb-* worktrees
+worktree_backend = "orca"           # "orca" (needed for Orca terminals) or "git"
+interactive_surface = "orca"        # "orca": interactive runs open a visible Orca terminal; "none": headless only
 state_dir = "./runner-worker-state"
 logs_dir = "./runner-worker-logs"
 
-[namespaces.hb]
+[namespaces.hb]                     # The only namespace; only Hibernaut may call it
 prefix = "hb"
 allowed_callers = ["hibernaut"]
 
@@ -19,13 +19,13 @@ checkout_path = "/Users/you/workspace/hibernaut"
 default_base_ref = "origin/main"
 
 [relay]
-# Direct TLS over private network (recommended for MBP + Mac Mini):
+# Direct TLS over the private network (or ws://127.0.0.1:<port>/ws/runner at the end of an SSH tunnel, without ca_file):
 url = "wss://hb-host.local:8791/ws/runner"
 token_file = "/Users/you/.config/hibernaut/mac-mini.token"   # chmod 0600, >= 32 chars
 ca_file = "/Users/you/.config/hibernaut/runner-ca.pem"
 
-[executors.sde]
-cli = "claude"
+[executors.sde]                     # The name of the SDE role listed in the hub's [runner] sde_roles
+cli = "claude"                      # claude | grok | cursor-agent
 command = "/Users/you/.local/bin/claude"
-interactive = true                  # Opens visible Orca terminal on this node for human takeover
+interactive = true                  # Needs interactive_surface = "orca"; false runs it headless
 idle_timeout_seconds = 300

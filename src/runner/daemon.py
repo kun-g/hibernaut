@@ -25,6 +25,7 @@ from runner.protocol import (
     ErrorKind,
     InterruptRequest,
     InterruptResult,
+    PUSH_BRANCH_KEY,
     ReclaimRequest,
     ReclaimResult,
     RunIdentity,
@@ -598,11 +599,12 @@ class RunnerDaemon:
             parsed = ParsedCLIOutput()
 
         final_wt_ref = resolved.ref
-        if not req.readonly and resolved.workdir.exists():
+        # Only a writable SDE run (RemoteSDEExecutor) asks for its worktree's state after the run, and for the push.
+        if PUSH_BRANCH_KEY in req.metadata and not req.readonly and resolved.workdir.exists():
             final_wt_ref = await _to_thread_to_completion(
                 self._worktrees.snapshot_ref, req.work_key, resolved.branch, resolved.workdir
             )
-            if status == "succeeded" and bool(req.metadata.get("push_branch")):
+            if status == "succeeded" and req.metadata[PUSH_BRANCH_KEY] is True:
                 try:
                     push_out = await _to_thread_to_completion(
                         push_task_branch,

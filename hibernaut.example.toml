@@ -477,7 +477,7 @@ gh_command = "gh"
 
 # 可选：让 CLI agent 经 Runner 运行（默认关闭，不写这一段时一切照旧）。每次工具调用先经权限策略：放行、拒绝，或挂起
 # 整个 Run 等人批准（批准只放行一次参数相同的调用）。只换下 executors 列出的 CLI agent，角色执行器（sde、code-reviewer、
-# steward）不变。改这一段要重启（executors 除外）。设计与限制见 docs/runner.md §6、§7。
+# steward）不变，relay 下 sde_roles 列出的 SDE 角色除外。改这一段要重启（executors 除外）。设计与限制见 docs/runner.md §6、§7。
 # [runner]
 # enabled = true
 # mode = "in_process"                    # in_process：本进程执行 | relay：本进程只调度，由远端节点反向连入执行
@@ -487,6 +487,9 @@ gh_command = "gh"
 # allow_tools = ["Read", "Grep", "Glob", "Edit", "Write"]   # 工具名按各 CLI 的叫法；不在这里也不在内置名单里的工具一律挂起问人
 # block_tools = ["WebFetch"]             # 优先于 allow_tools；参数含 rm -rf 等危险内容的调用始终拒绝
 # readonly_only = false                  # true = 这些 agent 的每个 Run 都只读，不论事件怎么写
+# sde_roles = ["sde"]                    # relay：这些 SDE 角色在项目里的 Run 派给可写节点（runner.worker_service），节点推 hb/* 分支，
+#                                        # 不走本机评审与 PR 交付；不填 = SDE 都在本机。须给角色写 max_concurrency，不能与
+#                                        # readonly_only = true 同用。节点部署见 deploy/runner/WRITABLE.md、docs/runner.md §11
 # timeout_seconds = 1800                 # 单次 Run 的硬上限
 # node_wait_seconds = 60                 # 没有空槽（relay：或没有节点在线）时最多等多久，超时按执行失败处理
 # in_process：

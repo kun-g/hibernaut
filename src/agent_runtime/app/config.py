@@ -486,6 +486,9 @@ class RunnerLinkConfig:
     mode: RunnerMode = "in_process"
     # The CLI agents that run on the runner; the others keep running as local subprocesses.
     executors: tuple[str, ...] = ()
+    # relay: SDE roles whose project Runs go to writable nodes (runner.worker_service) as RemoteSDEExecutor, named there
+    # by the role's name. Empty keeps every SDE role on this host.
+    sde_roles: tuple[str, ...] = ()
     timeout_seconds: float = 1800.0
     # How long a Run waits for a node with a free slot (relay: also for nodes to connect) before it fails.
     node_wait_seconds: float = 60.0
@@ -1100,8 +1103,8 @@ def runner_driver(agent: AgentConfig, template: CLITemplate) -> TemplateCLIDrive
 
 
 def remote_executors(link: RunnerLinkConfig) -> tuple[str, ...]:
-    # Executors whose Runs go to relay nodes; in_process Runs execute on this host.
-    return link.executors if link.enabled and link.mode == "relay" else ()
+    # Executors and SDE roles whose Runs go to relay nodes; in_process Runs execute on this host.
+    return (*link.executors, *link.sde_roles) if link.enabled and link.mode == "relay" else ()
 
 
 def _remote_limit(name: str, agents: Mapping[str, AgentConfig], templates: Mapping[str, CLITemplate]) -> int | None:
@@ -1241,10 +1244,18 @@ def parse_runner_link(
         if fallback_model and not _FALLBACK_MODEL_RE.fullmatch(fallback_model):
             raise ValueError("runner.fallback_model must be a model name")
 
+    sde_roles = names("sde_roles")
+    if sde_roles:
+        if not enabled or mode != "relay":
+            raise ValueError('runner.sde_roles needs runner.enabled = true and mode = "relay": they run on writable nodes')
+        if readonly_only:
+            raise ValueError("runner.sde_roles cannot go with readonly_only = true: an SDE run writes its worktree")
     gateable = [n for n, t in templates.items() if n in agents and tool_hook_style(agents[n], t) is not None]
     executors = names("executors") if "executors" in item else tuple(gateable)
+    if both := sorted(set(executors) & set(sde_roles)):
+        raise ValueError(f"runner.executors and runner.sde_roles both name {', '.join(both)}")
     if enabled:
-        if not executors:
+        if not executors and not sde_roles:
             raise ValueError("runner.executors names no CLI executor to run (claude, grok and cursor-agent have a tool hook)")
         for name in executors:
             if name not in templates or name not in agents:
@@ -1258,6 +1269,7 @@ def parse_runner_link(
         enabled=enabled,
         mode=mode,
         executors=executors,
+        sde_roles=sde_roles,
         timeout_seconds=seconds("timeout_seconds", defaults.timeout_seconds),
         node_wait_seconds=seconds("node_wait_seconds", defaults.node_wait_seconds, zero=True),
         allow_tools=frozenset(names("allow_tools")),
@@ -1971,11 +1983,15 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     _validate_pretest_inboxes(runtime, projects)
 
     runner = parse_runner_link(raw.get("runner"), agents=agents, templates=executors, base_dir=base_dir)
+    for name in runner.sde_roles:
+        if name not in roles or roles[name].sde is None:
+            raise ValueError(f"runner.sde_roles: '{name}' is not an SDE role")
     for name in remote_executors(runner):
         # The pool cannot know the nodes' free slots when it admits a Run: this bounds how many wait for a node or a
         # fallback to this host.
         if _remote_limit(name, agents, executors) is None:
-            raise ValueError(f"runner.executors: '{name}' runs on relay nodes and needs max_concurrency in "
+            where = "sde_roles" if name in runner.sde_roles else "executors"
+            raise ValueError(f"runner.{where}: '{name}' runs on relay nodes and needs max_concurrency in "
                              f"[agents.{name}] or [executors.{name}]")
     # Runs of agents sent to relay nodes take no slot of this host, so this host's slots do not cap their limits, nor
     # those of a project whose Runs may go there. An alias of a remote driver not listed for relay runs here.

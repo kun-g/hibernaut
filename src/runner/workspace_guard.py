@@ -2,6 +2,7 @@
 # The CLI runs as the node's own user, so a path outside the workspace may be the relay token or another login.
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, Final
 from collections.abc import Mapping
@@ -61,8 +62,9 @@ def _relative_glob(value: object) -> bool:
     return pattern is not None and not pattern.startswith(("/", "~")) and ".." not in pattern
 
 
-# Writable SDE node tools: file tools are strictly confined to the run's hb-* worktree; Bash is screened for
-# destructive/exfiltration patterns here and then sent to Hibernaut's PermissionPort for allow/block/defer.
+# A writable SDE node: file tools stay inside the run's hb-* worktree and keep out of git's own files there. The node
+# pushes the task branch itself once the run succeeds, so the CLI never pushes or merges; every Bash call that passes
+# here still goes to Hibernaut's PermissionPort (allow / block / defer).
 _WRITE_TOOL_ARGS: Final[Mapping[str, frozenset[str]]] = {
     **_TOOL_ARGS,
     "Edit": frozenset({"file_path", "old_string", "new_string", "replace_all"}),
@@ -70,20 +72,18 @@ _WRITE_TOOL_ARGS: Final[Mapping[str, frozenset[str]]] = {
     "MultiEdit": frozenset({"file_path", "edits"}),
     "Bash": frozenset({"command", "description", "timeout", "run_in_background"}),
 }
-_WRITE_PATHS: Final[Mapping[str, str]] = {
-    **_PATHS,
-    "Edit": "file_path",
-    "Write": "file_path",
-    "MultiEdit": "file_path",
-}
+_WRITE_PATHS: Final[Mapping[str, str]] = {**_PATHS, "Edit": "file_path", "Write": "file_path", "MultiEdit": "file_path"}
+_NEEDS_PATH: Final = frozenset({"Read", "Edit", "Write", "MultiEdit"})
+_WRITES: Final = frozenset({"Edit", "Write", "MultiEdit"})
 WORKSPACE_WRITE_TOOLS: Final = tuple(_WRITE_TOOL_ARGS)
 
-_FORBIDDEN_BASH_TOKENS: Final[tuple[str, ...]] = (
-    "git push --force",
-    "git push -f",
-    "git push --force-with-lease",
-    "gh pr merge",
-    "gh pr create",
+# A screen, not the gate: what it misses still meets the PermissionPort.
+_FORBIDDEN_BASH: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
+    # git, its global options (-C <dir>, -c k=v, --git-dir=…), then the push subcommand.
+    (re.compile(r"(?:^|[\s;&|(`$])git(?:\s+-\S+(?:\s+[^-\s]\S*)?)*\s+push\b"),
+     "git push (the node pushes the task branch itself)"),
+    (re.compile(r"(?:^|[\s;&|(`$])gh\s+pr\s+(?:merge|create)\b"), "gh pr merge / gh pr create"),
+    (re.compile(r"(?:^|[\s;&|(`$])gh\s+api\b"), "gh api"),
 )
 
 
@@ -98,15 +98,21 @@ def workspace_write_refusal(workdir: Path, tool_name: str, args: Mapping[str, An
         if not isinstance(cmd, str) or not cmd.strip():
             return "Bash command must be a non-empty string"
         lowered = " ".join(cmd.lower().split())
-        for bad in _FORBIDDEN_BASH_TOKENS:
-            if bad in lowered:
-                return f"Bash command containing {bad!r} is forbidden on writable runner nodes"
+        for pattern, what in _FORBIDDEN_BASH:
+            if pattern.search(lowered):
+                return f"{what} is not run on writable runner nodes"
         return None
     path_key = _WRITE_PATHS[tool_name]
-    required_path = tool_name in ("Read", "Edit", "Write", "MultiEdit")
-    if (path_key in args or required_path) and not _inside(workdir, args.get(path_key)):
+    if (path_key in args or tool_name in _NEEDS_PATH) and not _inside(workdir, args.get(path_key)):
         return f"{path_key} must be a path inside the workspace"
+    if tool_name in _WRITES and _in_git_dir(workdir, args[path_key]):
+        return f"{path_key} must not be in .git: hooks and config there run on the node and the main checkout"
     glob_key = _GLOBS.get(tool_name)
     if glob_key is not None and glob_key in args and not _relative_glob(args[glob_key]):
         return f"{glob_key} must be a pattern inside the workspace"
     return None
+
+
+def _in_git_dir(workdir: Path, value: str) -> bool:
+    root = workdir.resolve()
+    return ".git" in (root / value).resolve().relative_to(root).parts

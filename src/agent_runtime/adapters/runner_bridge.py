@@ -215,7 +215,7 @@ class RunnerExecutorBridge:
         interactive = any(bool(ev.payload.get("interactive")) for ev in events) or (state is not None and state.interactive)
         policy = _ToolPolicy(permissions=caps.permissions, spent=self._spent_approvals)
         # What the Run was asked to do, without the notes about approvals: a later approval of it starts from here.
-        task_prompt = _render_events_prompt(fresh) if fresh else ""
+        task_prompt = render_events_prompt(fresh) if fresh else ""
         prompt = task_prompt
         if state is not None and pending_id and answers:
             task_prompt = "\n\n---\n\n".join(p for p in (state.prompt, task_prompt) if p)
@@ -544,7 +544,7 @@ def _translate_status(result: RunResult, *, session_id: str) -> RunOutcome:
     )
 
 
-def _render_events_prompt(events: Sequence[Event]) -> str:
+def render_events_prompt(events: Sequence[Event]) -> str:
     parts: list[str] = []
     for ev in events:
         body = ev.payload.get("body") or ev.payload.get("text") or ev.payload.get("requirements")
