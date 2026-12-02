@@ -168,7 +168,8 @@ class RunnerDaemon:
         self._stream_pipe: StreamPipe = stream_pipe or NoopStreamPipe()
         self._active_runs: dict[str, _InFlightRun] = {}
         self._completed_runs: dict[str, RunResult] = {}
-        # At least every slot's: a node that finished while away replays its in-flight runs' results on reconnect.
+        # Bounds memory only: the SDE never replays a finished run_id (after a lost connection it sends a new one, and
+        # the commits still on the node ride in that turn's bundle).
         self._bundled = RecentBundles(max(BUNDLES_KEPT, self._config.max_concurrent))
         self._run_identities: dict[str, RunIdentity] = {}
         self._active_slots = 0
