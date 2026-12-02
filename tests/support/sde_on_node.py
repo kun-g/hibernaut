@@ -249,5 +249,14 @@ def answer(outcome: Suspend, **payload: Any) -> tuple[list[Event], SessionRef]:
     return [event], session
 
 
+def timer_wake(outcome: Suspend) -> tuple[list[Event], SessionRef]:
+    # The follow-up timer firing on a timed Suspend.
+    events, session = answer(outcome)
+    wake = Event(inbox_id=events[0].inbox_id, source="timer:follow_up", external_id=f"t-{outcome.request_id}",
+                 payload={"event_type": "suspend.elapsed", "approval_request_id": outcome.request_id},
+                 correlation_key=events[0].correlation_key)
+    return [wake], session
+
+
 def temp_root() -> tempfile.TemporaryDirectory[str]:
     return tempfile.TemporaryDirectory(prefix="sde_on_node_")

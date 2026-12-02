@@ -77,6 +77,7 @@ from agent_runtime.adapters.executor_cli.remote_dev import (
     local_branch,
     mirror,
     name_hint,
+    publish,
 )
 from agent_runtime.adapters.executor_cli.project_guidance import (
     ENTRY_FILE,
@@ -1096,13 +1097,31 @@ class SDEExecutor:
         branch = await asyncio.to_thread(local_branch, workdir)
         access = ToolAccess(grants=_grants(state.tool_access.get("grants")),
                             rejected=dict(state.tool_access.get("rejected") or {}))
-        state.tool_access = {}
-        turn = await remote.develop(owner_scope=state.inbox_id or "-", work_key=self._work_key(state),
-                                    name_hint=name_hint(branch), prompt=prompt, system=system, schema=schema,
-                                    native=native, caps=caps, access=access)
-        state.runner_id, state.remote_dirty = turn.runner_id, turn.dirty
         pin, _ = await asyncio.to_thread(self._guidance_inputs, state)
         remote_name = self._delivery.config.remote if self._delivery is not None else "origin"
+        # Commits made here (the delivery step's base merge and version) go up first: the node fast-forwards to
+        # them before its turn, so a fix round works on the tree the failed check ran on.
+        sent = await asyncio.to_thread(publish, workdir, remote=remote_name, branch=branch, base=pin.commit)
+        if sent:
+            _log.info("%s: %s before the development turn", state.work_key, sent)
+        try:
+            turn = await remote.develop(owner_scope=state.inbox_id or "-", work_key=self._work_key(state),
+                                        name_hint=name_hint(branch), prompt=prompt, system=system, schema=schema,
+                                        native=native, caps=caps, access=access)
+        except NodeUnavailable as away:
+            # An answer the turn never reached is used when the node is back; one it may have used is spent.
+            if away.started:
+                state.tool_access = {}
+            raise
+        except BaseException:
+            state.tool_access = {}
+            raise
+        state.tool_access = {}
+        state.runner_id, state.remote_dirty = turn.runner_id, turn.dirty
+        if turn.dirty:
+            # The node pushes nothing while its tree is dirty; the turn is sent back to commit first.
+            _log.info("development turn of %s on %s left uncommitted changes", state.work_key, turn.runner_id)
+            return _validate_report(turn.report), turn.native
         how = await asyncio.to_thread(mirror, workdir, remote=remote_name, branch=turn.branch, head=turn.head,
                                       base=pin.commit, runner_id=turn.runner_id)
         _log.info("development turn of %s on %s: %s %s", state.work_key, turn.runner_id, turn.branch, how)

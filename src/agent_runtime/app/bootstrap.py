@@ -196,6 +196,9 @@ class RunnerHandle:
         # The development turns of the SDE roles in [runner.sde]: on writable relay nodes, never on this host.
         if not self._nodes or not self._link.sde.roles:
             return None
+        if project.delivery is None:
+            # Nodes never open a PR themselves: without this host's delivery step the work could not leave the node.
+            return None
         sde = self._link.sde
         return RemoteDevelopment(runner=self._port, executor_id=sde.executor, project_key=project.name,
                                  timeout_seconds=sde.timeout_seconds, node_wait_seconds=self._link.node_wait_seconds,

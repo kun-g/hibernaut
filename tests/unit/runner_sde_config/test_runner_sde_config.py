@@ -27,6 +27,9 @@ def test_off_by_default() -> None:
 def test_listed_roles_develop_on_nodes_and_others_here(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(TOKEN_ENV, "t" * 40)
     raw = _with_sde(tmp_path, relay(executors=[], sde={"roles": ["sde"], "executor": "dev", "bash": "policy"}))
+    raw["projects"]["hibernaut"]["delivery"] = {"open_pr": True}
+    raw["projects"]["plain"] = {"inbox_id": "proj:plain", "repo": "kun-g/plain", "checkout": str(tmp_path / "plain"),
+                                "worktree_backend": "git"}
     config = parse_config(raw)
     assert config.runner.executors == ()
     assert config.runner.sde == RunnerSDEConfig(roles=("sde",), executor="dev", bash="policy")
@@ -42,6 +45,9 @@ def test_listed_roles_develop_on_nodes_and_others_here(tmp_path: Path, monkeypat
         # An inbox of no project has no project on the nodes: its SDE develops here.
         other = daemon.pool._worker_factory("proj:unknown", "w")._executors["sde"]  # type: ignore[attr-defined]
         assert other._remote is None
+        # A project without this host's delivery step keeps its development here: a node never opens the PR.
+        plain = daemon.pool._worker_factory("proj:plain", "w")._executors["sde"]  # type: ignore[attr-defined]
+        assert plain._remote is None
     finally:
         daemon.close()
 

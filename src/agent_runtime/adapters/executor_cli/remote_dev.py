@@ -35,7 +35,10 @@ class RemoteWait(Exception):
 
 
 class NodeUnavailable(RemoteWait):
-    pass
+    def __init__(self, message: str, *, started: bool = False) -> None:
+        super().__init__(message)
+        # The turn reached the node before it went away: a grant it was given may have been used.
+        self.started = started
 
 
 class ToolDeferred(RemoteWait):
@@ -164,7 +167,8 @@ class RemoteDevelopment:
         except (NoEligibleRunnerError, NodeAffinityOfflineError) as exc:
             raise NodeUnavailable(str(exc)) from None
         except RunnerConnectionLostError as exc:
-            raise NodeUnavailable(f"lost the connection to {exc.runner_id or 'the node'} during the turn") from None
+            raise NodeUnavailable(f"lost the connection to {exc.runner_id or 'the node'} during the turn",
+                                  started=True) from None
         owned = f"{result.executor_session_id}@{result.runner_id}" if result.executor_session_id else native
         if policy.deferred is not None and result.status == "interrupted" and not interrupted:
             call, reason = policy.deferred
@@ -221,6 +225,29 @@ def name_hint(branch: str) -> str:
 
 def _ancestor(workdir: Path, older: str, newer: str) -> bool:
     return _git(workdir, "merge-base", "--is-ancestor", older, newer).returncode == 0
+
+
+def publish(workdir: Path, *, remote: str, branch: str, base: str) -> str:
+    # Pushes the local task branch when it holds commits of the task the remote branch lacks. Never forced: a remote
+    # branch that is not behind this one is an error. Returns what was done, "" when nothing was.
+    if _git(workdir, "rev-list", "--count", f"{base}..HEAD").stdout.strip() in ("", "0"):
+        return ""
+    local = _git(workdir, "rev-parse", "HEAD").stdout.strip()
+    env = remote_env(os.environ)
+    listed = _git(workdir, "ls-remote", remote, f"refs/heads/{branch}", env=env)
+    if listed.returncode != 0:
+        raise RemoteDevError(f"cannot read {branch} on {remote}: {(listed.stderr or listed.stdout).strip()[:300]}")
+    there = listed.stdout.split()[0] if listed.stdout.split() else ""
+    if there == local:
+        return ""
+    if there and not (_git(workdir, "cat-file", "-e", f"{there}^{{commit}}").returncode == 0
+                      and _ancestor(workdir, there, local)):
+        raise RemoteDevError(f"{branch} on {remote} ({there[:12]}) has commits this worktree lacks; not pushed")
+    pushed = _git(workdir, "push", "--quiet", remote, f"HEAD:refs/heads/{branch}", env=env)
+    if pushed.returncode != 0:
+        raise RemoteDevError(f"push of {branch} to {remote} was rejected: "
+                             f"{(pushed.stderr or pushed.stdout).strip()[:300]}")
+    return f"pushed {branch} at {local[:12]}"
 
 
 def mirror(workdir: Path, *, remote: str, branch: str, head: str, base: str, runner_id: str) -> str:

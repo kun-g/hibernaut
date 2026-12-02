@@ -18,11 +18,11 @@ Hibernaut 的 SDE 角色列进 `[runner.sde] roles` 后，它的开发轮派到�
 
 就位之前保持 `[runner.sde] bash = "defer"`：节点上每次 `Bash` 都发卡问人。
 
-1. **专用 macOS 账号**（非管理员，需要管理员建）。节点服务和 CLI 都在这个账号里跑；账号里只放 CLI 自己的登录、Relay 令牌和下面第 2 步的推送凭据，不放云服务、飞书等凭据，也不放能登录 Hibernaut 主机的 SSH 私钥。账号须保持图形登录（launchd 用户服务与 CLI 钥匙串登录依赖它）。CLI 用 `Bash` 能读到本节点的 Relay 令牌；这枚令牌只能以本节点名、从登记的地址连入。
+1. **专用 macOS 账号**（非管理员，需要管理员建）。节点服务和 CLI 都在这个账号里跑；账号里只放 CLI 自己的登录、Relay 令牌和下面第 2 步的推送凭据，不放云服务、飞书等凭据，也不放能登录 Hibernaut 主机的 SSH 私钥。账号须保持图形登录（launchd 用户服务与 CLI 钥匙串登录依赖它）。CLI 的文件工具只能动任务 worktree，但 `Bash` 能读到本账号里的 Relay 令牌和推送凭据，所以 `bash = "defer"` 时每条命令先经人看过。
 2. **只能推 `hb/*` 的凭据**：一把只给这个仓库的 deploy key（勾选写权限）或细粒度令牌，放在专用账号里，`git push origin hb/x` 能推。仓库侧由第 3 步的 ruleset 挡住其他分支。
-3. **GitHub ruleset**（仓库 Settings → Rules，需要仓库管理员）：对 `main`（或全部非 `hb/*` 分支）禁止推送、禁止强推、禁止删除，bypass 列表不含节点的凭据；对 `hb/*` 禁止强推。验证：用节点凭据 `git push origin HEAD:main` 被拒，`git push --force origin hb/x` 被拒。
+3. **GitHub ruleset**（仓库 Settings → Rules，需要仓库管理员）：一条规则对「全部分支，排除 `hb/**`」限制创建、更新、删除并禁止强推，bypass 只放仓库管理员（和交付用的账号），不放节点的 deploy key；另一条对 `hb/**` 禁止强推。验证：用节点凭据 `git push origin HEAD:main`、`git push origin HEAD:refs/heads/other` 都被拒，`git push --force origin hb/x` 被拒，`git push origin hb/x` 能推。
 
-三项都验证过后，才可以改 `bash = "policy"`（重启 Hibernaut）。
+三项都验证过后，`Bash` 仍能读到同账号里的令牌和推送凭据；要改 `bash = "policy"`，还要把节点服务和 CLI 分到两个账号（未做，需求文档「按默认定」）。在那之前保持 `defer`。
 
 ## 启用
 
@@ -68,10 +68,10 @@ Hibernaut 的 SDE 角色列进 `[runner.sde] roles` 后，它的开发轮派到�
    ```toml
    [runner.nodes.mm5]
    token_file = "~/.config/hibernaut/runner-mm5.token"
-   address = "100.64.0.2"
+   address = "127.0.0.1"     # 走 SSH 隧道时 Hub 看到的来源；直连 TLS 写节点的私网地址
 
    [runner.sde]
-   roles = ["sde"]          # 须 interactive = false
+   roles = ["sde"]          # 须 interactive = false；项目要有 [projects.<p>.delivery]，否则仍在本机开发
    executor = "sde"         # 节点 [executors.<id>] 的名字
    bash = "defer"
    ```
