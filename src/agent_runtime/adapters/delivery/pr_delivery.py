@@ -488,7 +488,10 @@ def _remote_problem(prefix: str, proc: subprocess.CompletedProcess[str]) -> _Pro
     return error(f"{prefix}: {_tail(output, 800)}", f"{_operation(proc.args)}时，{why}")
 
 
-_NOT_MERGEABLE = re.compile(r"\bnot mergeable\b|cannot be cleanly created|\bmerge conflicts?\b", re.I)
+# gh's words for a merge GitHub could not build. "not mergeable" alone also covers review, draft and branch-policy
+# refusals, so it counts as a conflict only when GitHub reports the PR CONFLICTING / DIRTY.
+_CONFLICT_REFUSAL = re.compile(r"cannot be cleanly created", re.I)
+_NOT_MERGEABLE = re.compile(r"\bnot mergeable\b", re.I)
 
 _HANDBACK_SUMMARY = {"conflict": "合入最新基线时出现了冲突", "checks": "推送前的仓库检查未通过",
                      "ci": "合并前的 CI 检查未通过"}
@@ -1183,7 +1186,9 @@ class PRDelivery:
                     method = f"--{cfg.merge_method}"
                     merged = self._gh(cwd, "pr", "merge", str(rec.pr_number), method, "--match-head-commit",
                                       rec.head_sha, check=False)
-                    if merged.returncode != 0 and _NOT_MERGEABLE.search(merged.stderr or merged.stdout):
+                    refusal = merged.stderr or merged.stdout
+                    if merged.returncode != 0 and (_CONFLICT_REFUSAL.search(refusal) or (
+                            _NOT_MERGEABLE.search(refusal) and self._conflicting(cwd, rec.pr_number))):
                         # The base moved into a conflict after CI passed; GitHub's mergeability was not known yet.
                         moved = True
                         rec.history.append(f"PR #{rec.pr_number} could not be merged into {cfg.remote}/"

@@ -1746,6 +1746,9 @@ def build_daemon_from_config(
                 new_event_policy="interrupt",
             )
 
+        digest_at = config.runtime.approval_digest_at
+        _next_digest = (lambda: next_digest_at(digest_at, datetime.now(UTC))) if digest_at is not None else None
+
         def _cli_worker_factory(inbox_id: str, worker_id: str) -> AgentWorker:
             # Both raise (InboxRefused by way of the pool, AmbiguousProjectMatch) before any lease, executor or
             # workspace exists for the inbox.
@@ -1788,9 +1791,6 @@ def build_daemon_from_config(
                 new_event_policy=config.runtime.new_event_policy,
                 next_digest=_next_digest,
             )
-
-        digest_at = config.runtime.approval_digest_at
-        _next_digest = (lambda: next_digest_at(digest_at, datetime.now(UTC))) if digest_at is not None else None
 
         def _cli_on_reports(reports: list[RunReport]) -> None:
             if daemon.gdrive_result_writer is None:
