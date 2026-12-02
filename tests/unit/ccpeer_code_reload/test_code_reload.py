@@ -8,6 +8,8 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
+
 import ccpeer
 from ccpeer import Receiver, ReceiverConfig
 from ccpeer.__main__ import build_parser
@@ -15,6 +17,12 @@ from ccpeer.receiver import EXIT_CODE_CHANGED, code_fingerprint, config_from, ru
 from tests.support.ccpeer_support import short_socket_dir
 
 PACKAGE = Path(ccpeer.__file__).parent
+
+
+@pytest.fixture(autouse=True)
+def no_ps(monkeypatch: pytest.MonkeyPatch) -> None:
+    # On macOS the receiver reads its start time with `ps`, a subprocess a unit test may not start; it is optional.
+    monkeypatch.setattr("ccpeer.receiver._proc_start", lambda pid: None)
 
 
 def package_copy(root: Path) -> Path:

@@ -102,10 +102,11 @@ class _AsLocalSDE:
     def check(self, tool_name: str, args: dict[str, Any]) -> PermissionDecision:
         if tool_name in self._denied:
             return PermissionDecision(action="block", reason=f"{tool_name} is denied to an SDE developer")
-        decision = self._inner.check(tool_name, args)
+        report = tool_name == STRUCTURED_OUTPUT_TOOL
         # StructuredOutput is the CLI's report for --json-schema: it acts on nothing, and without it the turn
-        # returns no report.
-        if decision.action == "defer" and (tool_name in self._allowed or tool_name == STRUCTURED_OUTPUT_TOOL):
+        # returns no report. Only its name is judged: a report quoting a command (rm -rf in test evidence) is text.
+        decision = self._inner.check(tool_name, {} if report else args)
+        if decision.action == "defer" and (tool_name in self._allowed or report):
             return PermissionDecision(action="allow", reason=f"{tool_name} runs without asking, as on this host")
         return decision
 
