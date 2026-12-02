@@ -807,7 +807,8 @@ def sync_task_branch(workdir: Path, branch: str, *, remote: str = "origin") -> s
     # stale one would send the commits of earlier turns again.
     fetched = _run_cmd(["git", "fetch", "--quiet", remote, f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"],
                        cwd=workdir)
-    if fetched.returncode != 0:
+    tracked = _run_cmd(["git", "rev-parse", "--verify", "--quiet", f"refs/remotes/{remote}/{branch}"], cwd=workdir)
+    if fetched.returncode != 0 and tracked.stdout.strip() != remote_sha:
         return f"cannot fetch {remote}/{branch}: {(fetched.stderr or fetched.stdout).strip()[:300]}"
     if head == remote_sha or _is_ancestor(workdir, remote_sha, head):
         return None

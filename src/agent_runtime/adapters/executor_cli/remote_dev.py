@@ -1,6 +1,6 @@
 # The SDE's development turn on a writable Runner node (docs/requirements/writable-sde.md): the node runs the CLI in its
-# own hb-* worktree and pushes the task branch; this host mirrors that branch into the task's local worktree, where
-# the review and the delivery work as they do for a local turn.
+# own hb-* worktree and sends its new commits back as a git bundle; this host takes them into the task's local worktree,
+# where the review and the delivery work as they do for a local turn, and is the only side that pushes hb/* (publish).
 from __future__ import annotations
 
 import asyncio
