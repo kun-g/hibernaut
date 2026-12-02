@@ -78,9 +78,9 @@ _WRITE_PATHS: Final[Mapping[str, str]] = {
 }
 WORKSPACE_WRITE_TOOLS: Final = tuple(_WRITE_TOOL_ARGS)
 
-# The node pushes the task branch itself after the Run (push_task_branch), and Hibernaut's delivery opens and merges
-# the PR, so the CLI does none of it. A text match is only a first screen: the git credential that pushes nothing but
-# hb/* and the repository ruleset are what hold (docs/requirements/writable-sde.md).
+# The Run's commits go back to Hibernaut as a bundle and Hibernaut pushes, opens and merges, so the CLI does none of it.
+# A text match is only a first screen: what holds is that the node has no push credential
+# (docs/requirements/writable-sde.md).
 _FORBIDDEN_BASH_TOKENS: Final[tuple[str, ...]] = (
     "git push",
     "gh pr merge",

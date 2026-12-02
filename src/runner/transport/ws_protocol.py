@@ -26,6 +26,8 @@ CLOSE_SUPERSEDED: Final = 4009
 
 _WS_GUID: Final = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 DEFAULT_MAX_MESSAGE_BYTES: Final = 1_048_576
+# What the hub reads from a node after its hello: a writable Run's result carries its commits as a bundle.
+MAX_NODE_MESSAGE_BYTES: Final = 33_554_432
 
 
 class WSConnectionClosed(Exception):

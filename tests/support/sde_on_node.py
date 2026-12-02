@@ -105,6 +105,15 @@ def write_and_commit(path: str, content: str, message: str) -> list[dict[str, An
     ]
 
 
+def host_workdir(outcome: Any) -> Path:
+    return Path(outcome.messages[0].split("Workdir: ", 1)[1].splitlines()[0])
+
+
+def host_log(outcome: Any, n: int) -> list[str]:
+    # The task branch in this host's worktree: the node never pushes, its commits come back in a bundle.
+    return git(host_workdir(outcome), "log", "--format=%s", f"-{n}").splitlines()
+
+
 class AllowExcept:
     def __init__(self, deferred: frozenset[str] = frozenset()) -> None:
         self.deferred = deferred

@@ -791,9 +791,9 @@ class WorktreeManager:
 
 
 def sync_task_branch(workdir: Path, branch: str, *, remote: str = "origin") -> str | None:
-    # Before a Run that pushes its branch: take in what reached the remote branch since this node last pushed (the
-    # control plane's delivery merges the base and sets the version there). Only a fast-forward; anything else is
-    # reported, never forced. Returns why the worktree cannot continue, or None.
+    # Before a Run that returns a bundle: take in what the control plane pushed to the task branch since (the node's
+    # earlier commits, the delivery's base merge and version). Only a fast-forward; anything else is reported, never
+    # forced. Returns why the worktree cannot continue, or None.
     listed = _run_cmd(["git", "ls-remote", "--heads", remote, f"refs/heads/{branch}"], cwd=workdir)
     if listed.returncode != 0:
         return f"cannot read {remote}/{branch}: {(listed.stderr or listed.stdout).strip()[:300]}"
@@ -803,11 +803,18 @@ def sync_task_branch(workdir: Path, branch: str, *, remote: str = "origin") -> s
     head = _git_head_sha(workdir)
     if head is None:
         return "cannot read the worktree HEAD"
+    # Always, even when nothing is new here: the remote-tracking ref is what the end-of-run bundle leaves out, so a
+    # stale one would send the commits of earlier turns again.
+    fetched = _run_cmd(["git", "fetch", "--quiet", remote, f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"],
+                       cwd=workdir)
+    tracked = _run_cmd(["git", "rev-parse", "--verify", "--quiet", f"refs/remotes/{remote}/{branch}"], cwd=workdir)
+    if fetched.returncode != 0 and tracked.stdout.strip() != remote_sha:
+        return f"cannot fetch {remote}/{branch}: {(fetched.stderr or fetched.stdout).strip()[:300]}"
+    if fetched.returncode == 0:
+        # The branch may have moved since ls-remote: go by what was fetched.
+        remote_sha = _run_cmd(["git", "rev-parse", f"refs/remotes/{remote}/{branch}"], cwd=workdir).stdout.strip()
     if head == remote_sha or _is_ancestor(workdir, remote_sha, head):
         return None
-    fetched = _run_cmd(["git", "fetch", "--quiet", remote, f"refs/heads/{branch}"], cwd=workdir)
-    if fetched.returncode != 0:
-        return f"cannot fetch {remote}/{branch}: {(fetched.stderr or fetched.stdout).strip()[:300]}"
     if not _is_ancestor(workdir, head, remote_sha):
         return f"{branch} here ({head[:12]}) and on {remote} ({remote_sha[:12]}) have diverged; a person reconciles them"
     merged = _run_cmd(["git", "merge", "--ff-only", "--quiet", remote_sha], cwd=workdir)
@@ -820,19 +827,16 @@ def _is_ancestor(workdir: Path, ancestor: str, descendant: str) -> bool:
     return _run_cmd(["git", "merge-base", "--is-ancestor", ancestor, descendant], cwd=workdir).returncode == 0
 
 
-def push_task_branch(
-    workdir: Path,
-    branch: str,
-    *,
-    remote: str = "origin",
-    allowed_prefix: str = "hb/",
-) -> CommandOutput:
-    """Push a committed task branch under allowed_prefix without force. Never pushes main/master."""
-    clean_branch = branch.strip()
-    if not clean_branch or clean_branch in ("main", "master") or not clean_branch.startswith(allowed_prefix):
-        raise WorkspaceIsolationError(
-            f"refusing to push branch {clean_branch!r}: must start with {allowed_prefix!r} and never main/master"
-        )
-    if _git_is_dirty(workdir):
-        raise WorkspaceIsolationError("refusing to push branch with uncommitted changes in worktree")
-    return _run_cmd(["git", "push", remote, f"HEAD:refs/heads/{clean_branch}"], cwd=workdir)
+def bundle_task_commits(workdir: Path, dest: Path, *, remote: str = "origin") -> bool:
+    # The Run's commits that no branch of the remote holds, as a git bundle at dest for the control plane, which
+    # pushes them itself: the node holds no push credential. False when there is nothing new to send.
+    new = _run_cmd(["git", "rev-list", "--count", "HEAD", "--not", f"--remotes={remote}"], cwd=workdir)
+    if new.returncode != 0:
+        raise RuntimeError(f"git rev-list failed: {(new.stderr or new.stdout).strip()[:300]}")
+    if new.stdout.strip() == "0":
+        return False
+    made = _run_cmd(["git", "bundle", "create", "--quiet", str(dest), "HEAD", "--not", f"--remotes={remote}"],
+                    cwd=workdir)
+    if made.returncode == 0:
+        return True
+    raise RuntimeError(f"git bundle failed: {(made.stderr or made.stdout).strip()[:300]}")

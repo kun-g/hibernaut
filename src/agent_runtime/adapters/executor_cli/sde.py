@@ -74,6 +74,7 @@ from agent_runtime.adapters.executor_cli.remote_dev import (
     RemoteDevelopment,
     ToolAccess,
     ToolDeferred,
+    holds,
     is_remote_session,
     local_branch,
     mirror,
@@ -405,6 +406,8 @@ class _State:
     # the tool call a person is asked about (tool_name, args, reason, grants) and the answers for the next turn.
     runner_id: str = ""
     remote_dirty: bool = False
+    # The node HEAD this host last took in; the node reclaims its worktree once the merged head holds it.
+    node_head: str = ""
     tool_defer: dict[str, Any] = field(default_factory=_no_project)
     tool_access: dict[str, Any] = field(default_factory=_no_project)
 
@@ -1123,7 +1126,8 @@ class SDEExecutor:
             _log.info("%s: %s before the development turn", state.work_key, sent)
         try:
             turn = await remote.develop(owner_scope=state.inbox_id or "-", work_key=self._work_key(state),
-                                        name_hint=name_hint(branch), prompt=prompt, system=system, schema=schema,
+                                        name_hint=name_hint(branch), track_branch=branch, prompt=prompt,
+                                        system=system, schema=schema,
                                         native=native, caps=caps, access=access)
         except NodeUnavailable as away:
             # An answer the turn never reached is used when the node is back; one it may have used is spent.
@@ -1139,8 +1143,9 @@ class SDEExecutor:
             # The node pushes nothing while its tree is dirty; the turn is sent back to commit first.
             _log.info("development turn of %s on %s left uncommitted changes", state.work_key, turn.runner_id)
             return _validate_report(turn.report), turn.native
-        how = await asyncio.to_thread(mirror, workdir, remote=remote_name, branch=turn.branch, head=turn.head,
-                                      base=pin.commit, runner_id=turn.runner_id)
+        how = await asyncio.to_thread(mirror, workdir, remote=remote_name, branch=branch, head=turn.head,
+                                      bundle=turn.bundle, base=pin.commit, runner_id=turn.runner_id)
+        state.node_head = turn.head or ""
         _log.info("development turn of %s on %s: %s %s", state.work_key, turn.runner_id, turn.branch, how)
         return _validate_report(turn.report), turn.native
 
@@ -1666,12 +1671,16 @@ class SDEExecutor:
         return self._deliver(session_id, native, state, record, exit_note=exit_note)
 
     async def _reclaim_remote(self, state: _State, record: DeliveryRecord) -> str:
-        # The node's worktree goes once the PR is merged; the node checks it is clean and its HEAD was pushed.
+        # The node's worktree goes once the PR is merged. The node never pushes, so its gate cannot see its HEAD on a
+        # remote; this host vouches for it when the merged head holds the node HEAD it took in.
         if self._remote is None:
             return f"Runner worktree: kept on {state.runner_id} (this host no longer sends work to runner nodes)"
+        merged = record.pushed_sha or None
+        if merged and state.node_head and await asyncio.to_thread(holds, Path(state.workdir), merged, state.node_head):
+            merged = state.node_head
         try:
             res = await self._remote.reclaim(owner_scope=state.inbox_id or "-", work_key=self._work_key(state),
-                                             merged_head=record.pushed_sha or None)
+                                             merged_head=merged)
         except Exception as exc:  # noqa: BLE001 -- the node may be away; the task is done either way
             return f"Runner worktree: kept on {state.runner_id} ({type(exc).__name__}: {exc})"
         if res.reclaimed:
