@@ -61,8 +61,8 @@ def _relative_glob(value: object) -> bool:
     return pattern is not None and not pattern.startswith(("/", "~")) and ".." not in pattern
 
 
-# Writable SDE node tools: file tools are strictly confined to the run's hb-* worktree; Bash is screened for
-# destructive/exfiltration patterns here and then sent to Hibernaut's PermissionPort for allow/block/defer.
+# Writable SDE node tools: file tools are confined to the run's hb-* worktree; Bash is screened for pushes and PR
+# commands here and then sent to Hibernaut's PermissionPort for allow/block/defer.
 _WRITE_TOOL_ARGS: Final[Mapping[str, frozenset[str]]] = {
     **_TOOL_ARGS,
     "Edit": frozenset({"file_path", "old_string", "new_string", "replace_all"}),
@@ -78,10 +78,11 @@ _WRITE_PATHS: Final[Mapping[str, str]] = {
 }
 WORKSPACE_WRITE_TOOLS: Final = tuple(_WRITE_TOOL_ARGS)
 
+# The node pushes the task branch itself after the Run (push_task_branch), and Hibernaut's delivery opens and merges
+# the PR, so the CLI does none of it. A text match is only a first screen: the git credential that pushes nothing but
+# hb/* and the repository ruleset are what hold (docs/requirements/writable-sde.md).
 _FORBIDDEN_BASH_TOKENS: Final[tuple[str, ...]] = (
-    "git push --force",
-    "git push -f",
-    "git push --force-with-lease",
+    "git push",
     "gh pr merge",
     "gh pr create",
 )

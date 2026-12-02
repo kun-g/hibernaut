@@ -406,10 +406,15 @@ class WorktreeManager:
             hint = sanitize_name_hint(work_key, name_hint)
             # Resolves for different work_keys run concurrently in worker threads; a name another record holds
             # (even one still 'creating', whose directory does not exist yet) is taken.
-            held = self._conn.execute("SELECT dir_name, branch FROM workspaces").fetchall()
-            existing_branches = _local_branches(primary) | set(registered.keys()) | {str(r[1]) for r in held}
+            # Branch names are per repository: another project's record does not take one here. Directory names
+            # are per parent directory, which projects may share.
+            held = self._conn.execute("SELECT dir_name, branch, project_key, workdir FROM workspaces").fetchall()
+            existing_branches = (_local_branches(primary) | set(registered.keys())
+                                 | {str(r[1]) for r in held if r[2] == project.project_key})
             dir_name, branch = self._allocate_names(
-                policy.prefix, hint, base_dir, existing_branches, held_dirs={str(r[0]) for r in held}
+                policy.prefix, hint, base_dir, existing_branches,
+                held_dirs={str(r[0]) for r in held if Path(str(r[3])).parent == base_dir.resolve()
+                           or r[2] == project.project_key},
             )
             target_dir = (base_dir / dir_name).resolve()
 
@@ -783,6 +788,36 @@ class WorktreeManager:
             head_sha=_git_head_sha(workdir),
             dirty=_git_is_dirty(workdir),
         )
+
+
+def sync_task_branch(workdir: Path, branch: str, *, remote: str = "origin") -> str | None:
+    # Before a Run that pushes its branch: take in what reached the remote branch since this node last pushed (the
+    # control plane's delivery merges the base and sets the version there). Only a fast-forward; anything else is
+    # reported, never forced. Returns why the worktree cannot continue, or None.
+    listed = _run_cmd(["git", "ls-remote", "--heads", remote, f"refs/heads/{branch}"], cwd=workdir)
+    if listed.returncode != 0:
+        return f"cannot read {remote}/{branch}: {(listed.stderr or listed.stdout).strip()[:300]}"
+    remote_sha = listed.stdout.split()[0] if listed.stdout.split() else ""
+    if not remote_sha:
+        return None
+    head = _git_head_sha(workdir)
+    if head is None:
+        return "cannot read the worktree HEAD"
+    if head == remote_sha or _is_ancestor(workdir, remote_sha, head):
+        return None
+    fetched = _run_cmd(["git", "fetch", "--quiet", remote, f"refs/heads/{branch}"], cwd=workdir)
+    if fetched.returncode != 0:
+        return f"cannot fetch {remote}/{branch}: {(fetched.stderr or fetched.stdout).strip()[:300]}"
+    if not _is_ancestor(workdir, head, remote_sha):
+        return f"{branch} here ({head[:12]}) and on {remote} ({remote_sha[:12]}) have diverged; a person reconciles them"
+    merged = _run_cmd(["git", "merge", "--ff-only", "--quiet", remote_sha], cwd=workdir)
+    if merged.returncode != 0:
+        return f"cannot fast-forward {branch} to {remote}: {(merged.stderr or merged.stdout).strip()[:300]}"
+    return None
+
+
+def _is_ancestor(workdir: Path, ancestor: str, descendant: str) -> bool:
+    return _run_cmd(["git", "merge-base", "--is-ancestor", ancestor, descendant], cwd=workdir).returncode == 0
 
 
 def push_task_branch(

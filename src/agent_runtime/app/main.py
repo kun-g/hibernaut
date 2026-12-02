@@ -1558,6 +1558,9 @@ def build_daemon_from_config(
                     live_peers=usage.peers,
                     memory=memory_access,
                     attempts=attempts,
+                    remote=(daemon.runner.remote_development(project)
+                            if daemon.runner is not None and project is not None and name in config.runner.sde.roles
+                            else None),
                 )
             return built
 

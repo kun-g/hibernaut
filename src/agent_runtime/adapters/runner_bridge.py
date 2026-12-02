@@ -46,13 +46,13 @@ _INERT_ARGS: Mapping[str, frozenset[str]] = {
 }
 
 
-def _call_key(tool_name: str, args: Mapping[str, Any]) -> str:
+def call_key(tool_name: str, args: Mapping[str, Any]) -> str:
     inert = _INERT_ARGS.get(tool_name, frozenset())
     return json.dumps([tool_name, {k: v for k, v in args.items() if k not in inert}], sort_keys=True)
 
 
 @dataclass(frozen=True, slots=True)
-class _Grant:
+class Grant:
     # One approved call, good for one use. The request id keeps a retried Run from using it again.
     request_id: str
     key: str
@@ -66,7 +66,7 @@ class _DeferState:
     prompt: str
     readonly: bool
     interactive: bool
-    grants: tuple[_Grant, ...] = ()
+    grants: tuple[Grant, ...] = ()
 
     def dump(self) -> str:
         return json.dumps(
@@ -97,23 +97,23 @@ class _DeferState:
                 prompt=str(raw["prompt"]),
                 readonly=bool(raw["readonly"]),
                 interactive=bool(raw["interactive"]),
-                grants=tuple(_Grant(request_id=str(g["request_id"]), key=str(g["key"])) for g in raw["grants"]),
+                grants=tuple(Grant(request_id=str(g["request_id"]), key=str(g["key"])) for g in raw["grants"]),
             )
         except (KeyError, TypeError, ValueError):
             return None
 
 
 @dataclass(slots=True)
-class _ToolPolicy:
+class ToolPolicy:
     permissions: PermissionPort
     spent: set[str]
-    grants: list[_Grant] = field(default_factory=lambda: list[_Grant]())
+    grants: list[Grant] = field(default_factory=lambda: list[Grant]())
     rejected: dict[str, str] = field(default_factory=lambda: dict[str, str]())
     deferred: tuple[ToolCall, str] | None = None
 
     async def authorize(self, call: ToolCall) -> ToolDecision:
         decision = self.permissions.check(call.tool_name, call.args)
-        key = _call_key(call.tool_name, call.args)
+        key = call_key(call.tool_name, call.args)
         if decision.action != "block" and key in self.rejected:
             return ToolDecision(action="block", reason=self.rejected[key])
         if decision.action == "defer":
@@ -213,13 +213,15 @@ class RunnerExecutorBridge:
             or (state is not None and state.readonly)
         )
         interactive = any(bool(ev.payload.get("interactive")) for ev in events) or (state is not None and state.interactive)
-        policy = _ToolPolicy(permissions=caps.permissions, spent=self._spent_approvals)
+        policy = ToolPolicy(permissions=caps.permissions, spent=self._spent_approvals)
         # What the Run was asked to do, without the notes about approvals: a later approval of it starts from here.
         task_prompt = _render_events_prompt(fresh) if fresh else ""
         prompt = task_prompt
         if state is not None and pending_id and answers:
             task_prompt = "\n\n---\n\n".join(p for p in (state.prompt, task_prompt) if p)
-            prompt = f"{task_prompt}\n\n---\n\n{_apply_answer(policy, state, pending_id, answers)}"
+            note = apply_answer(policy, tool_name=state.tool_name, args=state.args, grants=state.grants,
+                                request_id=pending_id, answers=answers)
+            prompt = f"{task_prompt}\n\n---\n\n{note}"
         name_hint = _derive_hb_name_hint(work_key)
 
         req = RunRequest(
@@ -246,25 +248,9 @@ class RunnerExecutorBridge:
         req = self._prepare_request(req, events, session)
         stop = asyncio.Event()
         run_task = asyncio.create_task(self._submit(req, policy.authorize if gated else None, stop))
-        interrupted = False
-        interrupt_accepted = False
-        try:
-            while not run_task.done():
-                if not interrupt_accepted and caps.is_interrupted():
-                    interrupted = True
-                    stop.set()
-                    interrupt_accepted = await self._try_interrupt(run_id, "new_event")
-                await asyncio.wait({run_task}, timeout=self._interrupt_poll_interval)
-        except asyncio.CancelledError:
-            # The worker cancels execute() on interrupt or shutdown; the run must not outlive this Run, or the next
-            # Run on the same work_key would start a second CLI in the same worktree.
-            stop.set()
-            await _uncancellable(self._stop_run(run_task, run_id))
-            telemetry = _stopped_telemetry(run_task)
-            if telemetry is not None:
-                # It says which node ran (and stopped) the Run; the worker records it.
-                raise RunCancelled(telemetry.stderr or "interrupted", telemetry=telemetry) from None
-            raise
+        interrupted = await follow_run(
+            (self._runner, self._fallback), run_task, run_id, caps, stop, self._interrupt_poll_interval
+        )
         result = run_task.result()
         # A Run stopped for new events goes back to its inbox and asks again; only one stopped by the defer suspends.
         if policy.deferred is not None and result.status == "interrupted" and not interrupted:
@@ -281,12 +267,12 @@ class RunnerExecutorBridge:
             request_id = new_id("apr")
             if (
                 state is not None and pending_id and not answers
-                and _call_key(state.tool_name, state.args) == _call_key(call.tool_name, call.args)
+                and call_key(state.tool_name, state.args) == call_key(call.tool_name, call.args)
             ):
                 request_id = pending_id  # the person has already been asked about this very call
             return Suspend(
                 request_id=request_id,
-                prompt=_approval_prompt(request_id, deferred),
+                prompt=approval_prompt(request_id, deferred.tool_name, deferred.args, deferred.reason),
                 session_checkpoint=deferred.dump(),
                 session_id=session.session_id,
                 executor_session_id=self._owned(result) or session.executor_session_id,
@@ -318,37 +304,13 @@ class RunnerExecutorBridge:
         return translate_run_result(result, session_id=session.session_id)
 
     async def _submit(self, req: RunRequest, authorizer: ToolAuthorizer | None, stop: asyncio.Event) -> RunResult:
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + self._node_wait_seconds
-        # Once the workspace has been busy on a node, it is that node's until the wait is over: this host would race it.
-        pinned = False
-        while True:
-            try:
-                if authorizer is None:
-                    result = await self._runner.run(req)
-                else:
-                    result = await self._runner.run(req, authorizer=authorizer)
-                remaining = deadline - loop.time()
-                # slots_full, workspace_busy: nothing ran, and the same request may run once the cause is gone.
-                if result.status != "refused" or result.error_kind != "rate_limit":
-                    return result
-                if not pinned and (result.error_summary or "").startswith("workspace_busy") and result.runner_id:
-                    # Only that node may take it from now on: another node or this host would race the busy workspace.
-                    pinned = True
-                    req = replace(req, metadata={**req.metadata, PINNED_RUNNER_KEY: result.runner_id})
-                if remaining <= 0:
-                    if self._fallback is None or pinned:
-                        return result
-                    return await self._run_fallback(req, authorizer, result.error_summary or "no free slot", stop)
-            except (NoEligibleRunnerError, NodeAffinityOfflineError) as exc:
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    # A workspace bound to a node holds commits only that node has: it waits for that node alone.
-                    if self._fallback is None or pinned or isinstance(exc, (AffinityBusyError, NodeAffinityOfflineError)):
-                        raise
-                    return await self._run_fallback(req, authorizer, str(exc), stop)
-            if await _set_within(stop, min(_NODE_POLL_SECONDS, remaining)):
-                raise RunCancelled("interrupted while waiting for a runner node")
+        async def fall_back(pending: RunRequest, why: str) -> RunResult:
+            return await self._run_fallback(pending, authorizer, why, stop)
+
+        return await submit_waiting(
+            self._runner, req, authorizer, stop, self._node_wait_seconds,
+            fallback=fall_back if self._fallback is not None else None,
+        )
 
     async def _run_fallback(
         self, req: RunRequest, authorizer: ToolAuthorizer | None, why: str, stop: asyncio.Event,
@@ -373,37 +335,116 @@ class RunnerExecutorBridge:
                 # The fallback runner's own slots are taken: wait for one, as long as no new event arrives.
                 if result.status != "refused" or result.error_kind != "rate_limit":
                     return result
-                if await _set_within(stop, _NODE_POLL_SECONDS):
+                if await set_within(stop, _NODE_POLL_SECONDS):
                     raise RunCancelled("interrupted while waiting for a slot on this host")
         finally:
             if release is not None:
                 release()
 
-    async def _try_interrupt(self, run_id: str, reason: InterruptReason) -> bool:
-        # The Run is on one of them, and only that one knows its run_id.
-        for port in (self._runner, self._fallback):
-            if port is None:
-                continue
-            try:
-                res = await port.interrupt(InterruptRequest(run_id=run_id, reason=reason))
-            except Exception:
-                continue
-            if res.accepted or res.state == "already_finished":
-                return True
-        # not_found: the runner has not registered the run yet, so ask again on the next poll.
-        return False
 
-    async def _stop_run(self, run_task: asyncio.Task[RunResult], run_id: str) -> None:
-        accepted = False
+async def submit_waiting(
+    runner: RunnerPort,
+    req: RunRequest,
+    authorizer: ToolAuthorizer | None,
+    stop: asyncio.Event,
+    wait_seconds: float,
+    *,
+    fallback: Callable[[RunRequest, str], Coroutine[Any, Any, RunResult]] | None = None,
+) -> RunResult:
+    # Submits until a node takes the Run or wait_seconds pass. Then: the last refusal (slots_full, workspace_busy) is
+    # returned, a missing or offline node raises, unless a fallback takes the Run.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + wait_seconds
+    # Once the workspace has been busy on a node, it is that node's until the wait is over: this host would race it.
+    pinned = False
+    while True:
+        try:
+            if authorizer is None:
+                result = await runner.run(req)
+            else:
+                result = await runner.run(req, authorizer=authorizer)
+            remaining = deadline - loop.time()
+            # slots_full, workspace_busy: nothing ran, and the same request may run once the cause is gone.
+            if result.status != "refused" or result.error_kind != "rate_limit":
+                return result
+            if not pinned and (result.error_summary or "").startswith("workspace_busy") and result.runner_id:
+                # Only that node may take it from now on: another node or this host would race the busy workspace.
+                pinned = True
+                req = replace(req, metadata={**req.metadata, PINNED_RUNNER_KEY: result.runner_id})
+            if remaining <= 0:
+                if fallback is None or pinned:
+                    return result
+                return await fallback(req, result.error_summary or "no free slot")
+        except (NoEligibleRunnerError, NodeAffinityOfflineError) as exc:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                # A workspace bound to a node holds commits only that node has: it waits for that node alone.
+                if fallback is None or pinned or isinstance(exc, (AffinityBusyError, NodeAffinityOfflineError)):
+                    raise
+                return await fallback(req, str(exc))
+        if await set_within(stop, min(_NODE_POLL_SECONDS, remaining)):
+            raise RunCancelled("interrupted while waiting for a runner node")
+
+
+async def follow_run(
+    ports: Sequence[RunnerPort | None],
+    run_task: asyncio.Task[RunResult],
+    run_id: str,
+    caps: RunCapabilities,
+    stop: asyncio.Event,
+    poll: float,
+) -> bool:
+    # Waits for the Run, interrupting it once new events arrive; True when it did. When the caller is cancelled
+    # (interrupt policy or shutdown) the Run is stopped and waited for: it must not outlive the caller, or the next Run
+    # on the same work_key would start a second CLI in the same worktree.
+    interrupted = False
+    accepted = False
+    try:
         while not run_task.done():
-            if not accepted:
-                accepted = await self._try_interrupt(run_id, "shutdown")
-            await asyncio.wait({run_task}, timeout=self._interrupt_poll_interval)
-        if not run_task.cancelled():
-            run_task.exception()
+            if not accepted and caps.is_interrupted():
+                interrupted = True
+                stop.set()
+                accepted = await try_interrupt(ports, run_id, "new_event")
+            await asyncio.wait({run_task}, timeout=poll)
+    except asyncio.CancelledError:
+        stop.set()
+        await uncancellable(stop_run(ports, run_task, run_id, poll))
+        telemetry = stopped_telemetry(run_task)
+        if telemetry is not None:
+            # It says which node ran (and stopped) the Run; the worker records it.
+            raise RunCancelled(telemetry.stderr or "interrupted", telemetry=telemetry) from None
+        raise
+    return interrupted
 
 
-async def _uncancellable(coro: Coroutine[Any, Any, None]) -> None:
+async def try_interrupt(ports: Sequence[RunnerPort | None], run_id: str, reason: InterruptReason) -> bool:
+    # The Run is on one of them, and only that one knows its run_id.
+    for port in ports:
+        if port is None:
+            continue
+        try:
+            res = await port.interrupt(InterruptRequest(run_id=run_id, reason=reason))
+        except Exception:
+            continue
+        if res.accepted or res.state == "already_finished":
+            return True
+    # not_found: the runner has not registered the run yet, so ask again on the next poll.
+    return False
+
+
+async def stop_run(
+    ports: Sequence[RunnerPort | None], run_task: asyncio.Task[RunResult], run_id: str, poll: float,
+) -> None:
+    accepted = False
+    while not run_task.done():
+        if not accepted:
+            accepted = await try_interrupt(ports, run_id, "shutdown")
+        await asyncio.wait({run_task}, timeout=poll)
+    if not run_task.cancelled():
+        run_task.exception()
+
+
+async def uncancellable(coro: Coroutine[Any, Any, None]) -> None:
     task = asyncio.ensure_future(coro)
     while not task.done():
         try:
@@ -413,7 +454,7 @@ async def _uncancellable(coro: Coroutine[Any, Any, None]) -> None:
     task.result()
 
 
-async def _set_within(event: asyncio.Event, seconds: float) -> bool:
+async def set_within(event: asyncio.Event, seconds: float) -> bool:
     try:
         await asyncio.wait_for(event.wait(), timeout=seconds)
     except TimeoutError:
@@ -421,14 +462,19 @@ async def _set_within(event: asyncio.Event, seconds: float) -> bool:
     return True
 
 
-def _apply_answer(policy: _ToolPolicy, state: _DeferState, request_id: str, answers: Sequence[Event]) -> str:
-    key = _call_key(state.tool_name, state.args)
+def apply_answer(
+    policy: ToolPolicy, *, tool_name: str, args: Mapping[str, Any], grants: Sequence[Grant], request_id: str,
+    answers: Sequence[Event],
+) -> str:
+    # The person's answer to a deferred call: an approval grants that exact call once, a rejection blocks it for the Run.
+    # Returns the note the resumed CLI is given.
+    key = call_key(tool_name, args)
     approved = all(ev.payload.get("approved") is True for ev in answers)
     comments = [c.strip() for ev in answers if isinstance(c := ev.payload.get("comment"), str) and c.strip()]
-    policy.grants.extend(state.grants)
-    described = f"{state.tool_name} {json.dumps(state.args, ensure_ascii=False)}"
+    policy.grants.extend(grants)
+    described = f"{tool_name} {json.dumps(args, ensure_ascii=False)}"
     if approved:
-        policy.grants.append(_Grant(request_id=request_id, key=key))
+        policy.grants.append(Grant(request_id=request_id, key=key))
         note = (
             f"你上一次停在一个需要人工确认的工具调用：{described}\n"
             "审批结果：已批准。可以用完全相同的参数再调用一次；参数有任何变化都需要重新确认。请继续完成任务。"
@@ -442,15 +488,15 @@ def _apply_answer(policy: _ToolPolicy, state: _DeferState, request_id: str, answ
     return note + "".join(f"\n审批人备注：{c}" for c in comments)
 
 
-def _approval_prompt(request_id: str, state: _DeferState) -> str:
-    shown = json.dumps(state.args, ensure_ascii=False)
+def approval_prompt(request_id: str, tool_name: str, args: Mapping[str, Any], reason: str) -> str:
+    shown = json.dumps(args, ensure_ascii=False)
     if len(shown) > _PROMPT_ARGS_CHARS:
         shown = f"{shown[:_PROMPT_ARGS_CHARS]}…（参数共 {len(shown)} 字符，已截断）"
-    reason = f"\n原因：{state.reason}" if state.reason else ""
-    return f"需要人工确认（{request_id}）：准备执行 {state.tool_name} {shown}{reason}"
+    why = f"\n原因：{reason}" if reason else ""
+    return f"需要人工确认（{request_id}）：准备执行 {tool_name} {shown}{why}"
 
 
-def _stopped_telemetry(run_task: asyncio.Task[RunResult]) -> RunTelemetry | None:
+def stopped_telemetry(run_task: asyncio.Task[RunResult]) -> RunTelemetry | None:
     if run_task.cancelled():
         return None
     exc = run_task.exception()

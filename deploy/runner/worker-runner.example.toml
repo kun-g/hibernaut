@@ -1,12 +1,13 @@
-# Standalone writable multi-slot SDE Runner node (MBP / Mac Mini)
-# Start with: python3 -m runner.worker_service --config worker-runner.toml
+# Writable multi-slot SDE Runner node (MBP / Mac Mini). Setup, verification and rollback: WRITABLE.md.
+# Check with:  python3 -m runner.worker_service --config worker-runner.toml --check
+# Start with:  python3 -m runner.worker_service --config worker-runner.toml
 
 [runner]
-runner_id = "mac-mini"              # On your MBP use e.g. "my-mbp"
-max_concurrent = 2                  # Multi-slot concurrent writable SDE runs
-readonly_only = false               # Writable hb-* worktrees enabled
-worktree_backend = "orca"           # "orca" (macOS with Orca) or "git"
-interactive_surface = "orca"        # "orca" enables visible Orca terminal takeover; "none" for headless
+runner_id = "mm5"                   # Same name as [runner.nodes.<id>] in the Hibernaut host's hibernaut.toml
+max_concurrent = 2                  # Concurrent writable SDE runs on this node
+readonly_only = false               # Writable hb-* worktrees
+worktree_backend = "git"            # "git", or "orca" when Orca manages worktrees on this node
+interactive_surface = "none"        # Hibernaut sends headless runs only; the Orca terminal driver comes later
 state_dir = "./runner-worker-state"
 logs_dir = "./runner-worker-logs"
 
@@ -15,17 +16,19 @@ prefix = "hb"
 allowed_callers = ["hibernaut"]
 
 [projects.hibernaut]
-checkout_path = "/Users/you/workspace/hibernaut"
+checkout_path = "/Users/YOU/runner-worker/hibernaut"   # hb-* worktrees sit next to it; pushes go to its origin
 default_base_ref = "origin/main"
 
 [relay]
-# Direct TLS over private network (recommended for MBP + Mac Mini):
-url = "wss://hb-host.local:8791/ws/runner"
-token_file = "/Users/you/.config/hibernaut/mac-mini.token"   # chmod 0600, >= 32 chars
-ca_file = "/Users/you/.config/hibernaut/runner-ca.pem"
+# Through the SSH tunnel of REMOTE.md (both ends listen on 127.0.0.1):
+url = "ws://127.0.0.1:8790/ws/runner"
+# Or direct TLS over a private network, with ca_file:
+# url = "wss://hb-host.local:8790/ws/runner"
+# ca_file = "/Users/YOU/.config/hibernaut/runner-ca.pem"
+token_file = "/Users/YOU/.config/hibernaut/runner-mm5.token"   # this account only, 0600, >= 32 chars
 
-[executors.sde]
+[executors.sde]                     # Name matches [runner.sde] executor on the Hibernaut host
 cli = "claude"
-command = "/Users/you/.local/bin/claude"
-interactive = true                  # Runs the CLI in an Orca terminal on this node (output goes to files; no takeover)
+command = "/Users/YOU/.local/bin/claude"
+interactive = false                 # Headless; [runner.sde] refuses interactive roles
 idle_timeout_seconds = 300

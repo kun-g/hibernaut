@@ -26,4 +26,7 @@ def test_workspace_write_refusal_enforces_worktree_and_bash_guard(tmp_path: Path
     # Refused destructive Bash commands
     assert workspace_write_refusal(wt, "Bash", {"command": "git push --force origin main"}) is not None
     assert workspace_write_refusal(wt, "Bash", {"command": "gh pr merge 12"}) is not None
+    # The node pushes the branch itself; the CLI pushes nothing, not even to its own branch.
+    assert workspace_write_refusal(wt, "Bash", {"command": "git push origin HEAD:main"}) is not None
+    assert workspace_write_refusal(wt, "Bash", {"command": "git  push origin hb/issue-1"}) is not None
     assert workspace_write_refusal(wt, "UnknownTool", {}) is not None

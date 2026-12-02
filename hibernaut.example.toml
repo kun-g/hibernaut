@@ -477,7 +477,7 @@ gh_command = "gh"
 
 # 可选：让 CLI agent 经 Runner 运行（默认关闭，不写这一段时一切照旧）。每次工具调用先经权限策略：放行、拒绝，或挂起
 # 整个 Run 等人批准（批准只放行一次参数相同的调用）。只换下 executors 列出的 CLI agent，角色执行器（sde、code-reviewer、
-# steward）不变。改这一段要重启（executors 除外）。设计与限制见 docs/runner.md §6、§7。
+# steward）不变，[runner.sde] 列出的 SDE 除外（见下）。改这一段要重启（executors 除外）。设计与限制见 docs/runner.md §6、§7。
 # [runner]
 # enabled = true
 # mode = "in_process"                    # in_process：本进程执行 | relay：本进程只调度，由远端节点反向连入执行
@@ -510,6 +510,16 @@ gh_command = "gh"
 #                                        # （Read / Grep / Glob）执行；要求 readonly_only = true，runner_id 写本机名（不能是 local）
 # fallback_model = "sonnet"              # 可选，本机回落用的模型
 # 远端只读 Agent 节点（专用执行器 + 加密隧道）的完整配置、验证与回退见 deploy/runner/REMOTE.md。
+# [runner.sde]                           # 可选，要求 relay：这些 SDE 角色的开发轮派到可写节点（runner.worker_service），
+# roles = ["sde"]                        # 评审与交付仍在本机。角色须 interactive = false（节点只跑 headless）。
+#                                        # 只在 [projects.<p>.delivery] open_pr = true 的项目里派到节点，其余项目仍在本机开发
+#                                        # 只派 SDE、不派 CLI agent 时写 executors = []
+# executor = "sde"                       # 节点 worker-runner.toml 里 [executors.<id>] 的名字
+# timeout_seconds = 3600                 # 一个开发轮的硬上限
+# bash = "defer"                         # defer：节点上每次 Bash 都问人（专用账号、只能推 hb/* 的凭据、ruleset 就位前）
+#                                        # policy：Bash 与其他工具一样按权限策略判定
+# 节点不在线或没有空槽时任务等节点（每 5 分钟重试，不算失败、不发卡）。需求见 docs/requirements/writable-sde.md，
+# 部署、验证与回退见 deploy/runner/WRITABLE.md。
 
 # 项目记忆（Memory Hub）。不写这一段用下列默认值；改动要重启。同一项目的 Inbox 共用 <memory_root>/projects/<project_key>/。
 # 设计与写入策略见 docs/architecture.md §14。

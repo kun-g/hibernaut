@@ -37,6 +37,7 @@ from agent_runtime.adapters.storage_sqlite import (
     SQLiteSessionStoreAdapter,
     SQLiteTimerAdapter,
 )
+from agent_runtime.adapters.executor_cli.remote_dev import RemoteDevelopment
 from agent_runtime.adapters.runner_bridge import HostSlots, RunnerExecutorBridge
 from agent_runtime.app.config import (
     CollaborationConfig,
@@ -190,6 +191,19 @@ class RunnerHandle:
             session_owners=self._nodes,
             host_slots=host_slots if self._fallback is not None else None,
         )
+
+    def remote_development(self, project: ProjectConfig) -> RemoteDevelopment | None:
+        # The development turns of the SDE roles in [runner.sde]: on writable relay nodes, never on this host.
+        if not self._nodes or not self._link.sde.roles:
+            return None
+        if project.delivery is None or not project.delivery.open_pr:
+            # Nodes push hb/* and never open a PR themselves: only a project whose delivery pushes and opens PRs
+            # develops on them.
+            return None
+        sde = self._link.sde
+        return RemoteDevelopment(runner=self._port, executor_id=sde.executor, project_key=project.name,
+                                 timeout_seconds=sde.timeout_seconds, node_wait_seconds=self._link.node_wait_seconds,
+                                 bash=sde.bash)
 
     def apply(self, config: HibernautConfig) -> None:
         pass
