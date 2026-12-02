@@ -434,6 +434,54 @@ def table_exists(conn: sqlite3.Connection, table: str) -> bool:
     return row is not None
 
 
+def peer_message_rows(conn: sqlite3.Connection, limit: int = 20) -> list[dict[str, Any]]:
+    # The latest ccpeer messages; `stopped` marks a result for a task attempt Hibernaut had stopped (peer_stopped):
+    # Hibernaut reported it and did not take it as the task's result.
+    if not table_exists(conn, "peer_messages"):
+        return []
+    stopped: dict[tuple[str, str], str] = {}
+    if table_exists(conn, "peer_stopped"):
+        for r in conn.execute("SELECT task_id, attempt_id, reason FROM peer_stopped").fetchall():
+            stopped[(str(r["task_id"]), str(r["attempt_id"]))] = str(r["reason"])
+    rows: list[dict[str, Any]] = []
+    pm_rows = conn.execute(
+        "SELECT msg_id, receiver, kind, from_addr, body, ts, consumed_at "
+        "FROM peer_messages ORDER BY ts DESC LIMIT ?", (limit,)
+    ).fetchall()
+    for r in pm_rows:
+        body_raw = str(r["body"] or "").strip()
+        body_parsed = _parse_json(body_raw)
+        if body_parsed is None and body_raw.startswith("'") and body_raw.endswith("'"):
+            body_parsed = _parse_json(body_raw[1:-1])
+        body_dict = as_dict(body_parsed)
+        task_id = ""
+        attempt_id = ""
+        status = ""
+        summary = ""
+        if body_dict:
+            task_id = str(body_dict.get("task_id") or "")
+            attempt_id = str(body_dict.get("attempt_id") or "")
+            status = str(body_dict.get("status") or "")
+            summary = str(body_dict.get("summary") or body_dict.get("question") or "")[:160]
+        else:
+            summary = body_raw[:160]
+        rows.append(
+            {
+                "msg_id": r["msg_id"],
+                "kind": r["kind"],
+                "from_addr": r["from_addr"],
+                "task_id": task_id,
+                "attempt_id": attempt_id,
+                "status": status,
+                "summary": summary,
+                "ts_iso": datetime.fromtimestamp(float(r["ts"]), UTC).astimezone().isoformat(timespec="seconds"),
+                "consumed_at": r["consumed_at"],
+                "stopped_reason": stopped.get((task_id, attempt_id), "") if r["kind"] == "user" else "",
+            }
+        )
+    return rows
+
+
 def _read_hb_data(cfg: DashboardConfig, proc_info: dict[str, Any]) -> dict[str, Any]:
     by_pid: dict[int, dict[str, Any]] = proc_info["by_pid"]
     result: dict[str, Any] = {
@@ -866,40 +914,7 @@ def _read_hb_data(cfg: DashboardConfig, proc_info: dict[str, Any]) -> dict[str, 
                         }
                     )
 
-            if table_exists(conn, "peer_messages"):
-                pm_rows = conn.execute(
-                    "SELECT msg_id, receiver, kind, from_addr, body, ts, consumed_at "
-                    "FROM peer_messages ORDER BY ts DESC LIMIT 20"
-                ).fetchall()
-                for r in pm_rows:
-                    body_raw = str(r["body"] or "").strip()
-                    body_parsed = _parse_json(body_raw)
-                    if body_parsed is None and body_raw.startswith("'") and body_raw.endswith("'"):
-                        body_parsed = _parse_json(body_raw[1:-1])
-                    body_dict = as_dict(body_parsed)
-                    task_id = ""
-                    status = ""
-                    summary = ""
-                    if body_dict:
-                        task_id = str(body_dict.get("task_id") or "")
-                        status = str(body_dict.get("status") or "")
-                        summary = str(body_dict.get("summary") or body_dict.get("question") or "")[:160]
-                    else:
-                        summary = body_raw[:160]
-                    result["peer_messages"].append(
-                        {
-                            "msg_id": r["msg_id"],
-                            "kind": r["kind"],
-                            "from_addr": r["from_addr"],
-                            "task_id": task_id,
-                            "status": status,
-                            "summary": summary,
-                            "ts_iso": datetime.fromtimestamp(float(r["ts"]), UTC)
-                            .astimezone()
-                            .isoformat(timespec="seconds"),
-                            "consumed_at": r["consumed_at"],
-                        }
-                    )
+            result["peer_messages"] = peer_message_rows(conn)
 
             if table_exists(conn, "timers"):
                 tm_rows = conn.execute(

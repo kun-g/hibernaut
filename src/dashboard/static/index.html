@@ -844,7 +844,7 @@ function renderCcpeerTab(snap) {
     </div>
 
     <div class="panel-box">
-      <div class="panel-head"><h3>ccpeer 最近交接消息（peer_messages · ${peers.length}）</h3></div>
+      <div class="panel-head"><h3>ccpeer 最近交接消息（peer_messages · ${peers.length}）</h3>${peers.some(p => p.stopped_reason) ? `<span class="pill red">${peers.filter(p => p.stopped_reason).length} 条已停任务的结果未接收</span>` : ""}</div>
       <div class="tbl-scroll">
         <table>
           <thead><tr><th>时间</th><th>Task / Session</th><th>状态</th><th>摘要</th><th>已消费</th></tr></thead>
@@ -855,7 +855,7 @@ function renderCcpeerTab(snap) {
                 <td class="mono">${esc(p.task_id || p.from_addr || "-")}</td>
                 <td>${p.status ? statusPill(p.status) : statusPill(p.kind)}</td>
                 <td class="cell-wrap">${esc(p.summary || "-")}</td>
-                <td class="mono">${p.consumed_at ? '<span class="pill green">已消费</span>' : '<span class="pill amber">待消费</span>'}</td>
+                <td class="mono">${p.stopped_reason ? `<span class="pill red" title="${esc(p.stopped_reason)}">已停任务的结果·未接收</span>` : p.consumed_at ? '<span class="pill green">已消费</span>' : '<span class="pill amber">待消费</span>'}</td>
               </tr>
             `).join("") : `<tr><td colspan="5" class="empty">暂无 ccpeer 消息</td></tr>`}
           </tbody>

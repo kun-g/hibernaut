@@ -91,6 +91,11 @@ class _ListCollector:
         self._items = None
 
 
+def _is_rule(line: str) -> bool:
+    # Google's Markdown export writes the rule as `\---` (or `\_\_\_`), escaped like any other punctuation.
+    return _RULE.match(_MD_ESCAPE.sub(r"\1", line)) is not None
+
+
 def _metadata_text(line: str) -> str:
     # Google's Markdown export turns metadata lines into headings and escapes punctuation such as executor\_id.
     return _MD_ESCAPE.sub(r"\1", _ATX_PREFIX.sub("", line.strip()).rstrip("#").strip())
@@ -143,14 +148,14 @@ def parse_task_markdown(raw_text: str, dropped: list[str] | None = None) -> tupl
     text = raw_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     lines = text.split("\n")
     start = next((i for i, ln in enumerate(lines) if ln.strip()), len(lines))
-    if start == len(lines) or not _RULE.match(lines[start]):
+    if start == len(lines) or not _is_rule(lines[start]):
         return {}, text.strip()
 
     close: int | None = None
     in_list = False
     for idx in range(start + 1, len(lines)):
         line = lines[idx].strip()
-        if _RULE.match(line) or _SETEXT_EQ.match(line):
+        if _is_rule(line) or _SETEXT_EQ.match(_MD_ESCAPE.sub(r"\1", line)):
             close = idx
             break
         if not line:
@@ -355,10 +360,13 @@ class DriveTaskPoller:
         in_progress_folder_id: str | None = None,
         done_folder_id: str | None = None,
         failed_folder_id: str | None = None,
+        sessions: SessionStorePort | None = None,
     ) -> None:
         self._handler = handler
         self._client = client
         self._default_inbox_id = default_inbox_id
+        # None: a revision goes where its frontmatter says even while the file's task is open in another inbox.
+        self._sessions = sessions
         self._root_folder_id = root_folder_id
         self._explicit_ids = (
             pending_folder_id,
@@ -395,6 +403,20 @@ class DriveTaskPoller:
     def _is_open(self, inbox_id: str, external_id: str) -> bool:
         return self._handler.has_open_event(inbox_id=inbox_id, source=_SOURCE, external_id=external_id)
 
+    def _open_task_inbox(self, file_id: str) -> str | None:
+        # One file is one task (work key gdrive:<id>): where an earlier revision is still queued or its session is
+        # still open, a new revision follows it there instead of starting a second session elsewhere.
+        key = f"{_GDRIVE_KEY_PREFIX}{file_id}"
+        if self._sessions is not None:
+            for status in ("active", "suspended"):
+                for session in self._sessions.list_sessions(status=status):
+                    if session.correlation_key == key and session.parent_session_id is None:
+                        return session.inbox_id
+        for external_id, inbox_id in self._inbox_by_revision.items():
+            if external_id.startswith(f"{key}:") and self._is_open(inbox_id, external_id):
+                return inbox_id
+        return None
+
     def poll_once(self) -> list[IngestResult]:
         # A file stays in 待执行/ until its Run starts (DriveResultWriter.on_run_started moves it), so every poll
         # sees queued files again: the Inbox state, not the folder, says whether one is already taken.
@@ -424,6 +446,13 @@ class DriveTaskPoller:
                 self._refuse(meta, problem)
                 continue
             inbox_id = frontmatter.get("scope") or self._default_inbox_id
+            open_inbox = self._open_task_inbox(meta.file_id)
+            if open_inbox is not None and open_inbox != inbox_id:
+                logging.getLogger(__name__).warning(
+                    "Drive task %s (%s): revision %s goes to %s, where the file's task is open, not to %s",
+                    meta.file_id, meta.name, meta.modified_time, open_inbox, inbox_id,
+                )
+                inbox_id = open_inbox
             listed[external_id] = inbox_id
             if self._is_open(inbox_id, external_id):
                 continue

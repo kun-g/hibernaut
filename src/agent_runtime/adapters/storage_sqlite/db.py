@@ -143,6 +143,18 @@ CREATE TABLE IF NOT EXISTS peer_messages (
 CREATE INDEX IF NOT EXISTS idx_peer_messages_open
     ON peer_messages (receiver, kind, consumed_at, ts);
 
+-- Task attempts Hibernaut stopped and told their session about: a result that names one arrives after nobody waits
+-- for it, and is reported (and marked consumed) instead of staying open.
+CREATE TABLE IF NOT EXISTS peer_stopped (
+    receiver TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    inbox_id TEXT,
+    reason TEXT NOT NULL,
+    stopped_at TEXT NOT NULL,
+    PRIMARY KEY (receiver, task_id, attempt_id)
+);
+
 -- Per-task facts that outlive one session and are read by other executors (keyed like workspaces).
 CREATE TABLE IF NOT EXISTS task_metadata (
     work_key TEXT PRIMARY KEY,

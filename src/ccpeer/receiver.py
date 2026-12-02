@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -38,6 +39,17 @@ MAX_LINE_BYTES: Final = 64 * 1024 * 1024
 MAX_SOCKET_PATH: Final = 103
 
 EXIT_CONFLICT: Final = 2
+# The package changed on disk; the supervisor (systemd Restart=always, launchd KeepAlive) starts the new code.
+EXIT_CODE_CHANGED: Final = 3
+CODE_DIR: Final = Path(__file__).resolve().parent
+DEFAULT_CODE_CHECK_SEC: Final = 30.0
+
+
+def code_fingerprint(code_dir: Path = CODE_DIR) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(code_dir.glob("*.py")):
+        digest.update(path.name.encode() + b"\0" + path.read_bytes() + b"\0")
+    return digest.hexdigest()
 
 
 def state_dir(name: str, state_root: PathLike | None = None) -> Path:
@@ -127,6 +139,9 @@ class ReceiverConfig:
     socket_dir: Path = DEFAULT_SOCKET_DIR
     heartbeat_sec: float = 60.0
     read_timeout_sec: float = 30.0
+    # How often the receiver compares its package on disk with the code it started from; 0 never.
+    code_check_sec: float = DEFAULT_CODE_CHECK_SEC
+    code_dir: Path = CODE_DIR
 
     def __post_init__(self) -> None:
         if not NAME_RE.fullmatch(self.name):
@@ -157,12 +172,17 @@ class Receiver:
         self._pid_domain = pid_domain()
         self._started_ms = int(time.time() * 1000)
         self._session_id = str(uuid.uuid4())
+        self._code: str | None = None
+        self.code_changed = False
 
     # --- lifecycle -------------------------------------------------------------------------------------------
 
     def start(self) -> None:
         if len(self.socket_path) > MAX_SOCKET_PATH:
             raise ValueError(f"socket path too long for AF_UNIX ({len(self.socket_path)} bytes): {self.socket_path}")
+        if self.config.code_check_sec > 0:
+            # Taken before serving: a change merged while this process imported the package is seen at once.
+            self._code = self._fingerprint()
         self.dir.mkdir(parents=True, exist_ok=True)
         self._acquire_lock()
         self._check_conflicts()
@@ -191,10 +211,18 @@ class Receiver:
         if server is None:
             raise RuntimeError("start() first")
         next_beat = time.monotonic() + self.config.heartbeat_sec
+        next_code_check = time.monotonic() + self.config.code_check_sec
         while not self._stop.is_set():
             if time.monotonic() >= next_beat:
                 self._register()
                 next_beat = time.monotonic() + self.config.heartbeat_sec
+            if self._code is not None and time.monotonic() >= next_code_check:
+                next_code_check = time.monotonic() + self.config.code_check_sec
+                current = self._fingerprint()
+                if current is not None and current != self._code:
+                    self.log(f"ccpeer code changed in {self.config.code_dir}; exiting so the supervisor starts it")
+                    self.code_changed = True
+                    break
             try:
                 conn, _ = server.accept()
             except TimeoutError:
@@ -204,6 +232,14 @@ class Receiver:
                     break
                 raise
             threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def _fingerprint(self) -> str | None:
+        try:
+            return code_fingerprint(self.config.code_dir)
+        except OSError as exc:
+            # A file swapped mid-update: the next check reads it again.
+            self.log(f"cannot read ccpeer code in {self.config.code_dir}: {exc}")
+            return None
 
     def close(self) -> None:
         if self._server is not None:
@@ -356,14 +392,15 @@ def run(config: ReceiverConfig, log: Callable[[str], None] | None = None) -> int
     finally:
         receiver.close()
         receiver.log(f"ccpeer receiver {config.name} (pid {receiver.pid}) stopped")
-    return 0
+    return EXIT_CODE_CHANGED if receiver.code_changed else 0
 
 
 def config_from(name: str, config_dirs: Iterable[PathLike] | None, state_root: PathLike | None = None,
-                socket_dir: PathLike | None = None, heartbeat_sec: float = 60.0) -> ReceiverConfig:
+                socket_dir: PathLike | None = None, heartbeat_sec: float = 60.0,
+                code_check_sec: float = DEFAULT_CODE_CHECK_SEC) -> ReceiverConfig:
     dirs = tuple(Path(os.path.expanduser(str(d))) for d in config_dirs) if config_dirs else default_config_dirs()
     return ReceiverConfig(
         name=name, config_dirs=dirs,
         state_root=Path(os.path.expanduser(str(state_root))) if state_root is not None else DEFAULT_STATE_ROOT,
         socket_dir=Path(str(socket_dir)) if socket_dir is not None else DEFAULT_SOCKET_DIR,
-        heartbeat_sec=heartbeat_sec)
+        heartbeat_sec=heartbeat_sec, code_check_sec=code_check_sec)

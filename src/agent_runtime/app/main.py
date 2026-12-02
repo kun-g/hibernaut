@@ -1058,6 +1058,7 @@ def build_daemon(
                 in_progress_folder_id=gdrive_in_progress_folder_id or None,
                 done_folder_id=gdrive_done_folder_id or None,
                 failed_folder_id=gdrive_failed_folder_id or None,
+                sessions=sessions,
             )
             if gdrive_client is not None
             else None
@@ -1875,6 +1876,7 @@ def build_daemon_from_config(
             in_progress_folder_id=config.gdrive.in_progress_folder_id or None,
             done_folder_id=config.gdrive.done_folder_id or None,
             failed_folder_id=config.gdrive.failed_folder_id or None,
+            sessions=daemon.sessions,
         )
 
     if switchboard is not None and attach:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import math
@@ -657,10 +658,11 @@ class SDEExecutor:
         else:
             work = self._finish(r.session_id, r.native, r.state, caps, review=r.state.review_status,
                                 note=r.state.review_note, approved=r.approved, progress=progress)
-        return await self._guarded(r.session_id, r.native, work, r.state.resume_log)
+        return await self._guarded(r.session_id, r.native, work, r.state.resume_log, inbox_id=r.state.inbox_id)
 
     async def _guarded(
-        self, session_id: str, native: str | None, work: Awaitable[RunOutcome], notes: Sequence[str] = ()
+        self, session_id: str, native: str | None, work: Awaitable[RunOutcome], notes: Sequence[str] = (),
+        *, inbox_id: str | None = None,
     ) -> RunOutcome:
         self._ended.pop(session_id, None)
         try:
@@ -673,7 +675,22 @@ class SDEExecutor:
         ended = self._ended.pop(session_id, None)
         if ended is not None and isinstance(outcome, Emit):
             await self._record_end(session_id, ended)
+        if isinstance(outcome, Emit) and outcome.status in ("stopped", "failed"):
+            outcome = await self._tell_stopped(session_id, outcome, ended.detail if ended else "", inbox_id)
         return outcome
+
+    async def _tell_stopped(self, session_id: str, outcome: Emit, reason: str, inbox_id: str | None) -> Emit:
+        # A session left open in its terminal would otherwise go on and hand in a result nobody reads (12-01).
+        terminal = self._terminal
+        if not isinstance(terminal, OrcaVisibleRunner):
+            return outcome
+        try:
+            note = await terminal.tell_stopped(session_id, reason or outcome.status, inbox_id=inbox_id)
+        except Exception as exc:  # noqa: BLE001 -- the task has ended either way; the notice is best effort
+            note = f"Terminal: could not tell the session that the task stopped: {type(exc).__name__} {exc}"
+        if not note or not outcome.messages:
+            return outcome
+        return dataclasses.replace(outcome, messages=(*outcome.messages[:-1], f"{outcome.messages[-1]}\n{note}"))
 
     async def _record_end(self, session_id: str, ended: AttemptResult) -> None:
         if self._attempts is not None:
@@ -705,7 +722,7 @@ class SDEExecutor:
         native = session.executor_session_id if session is not None and session.executor_id == self.executor_id else None
         notes: list[str] = [restart_note] if restart_note else []
         return await self._guarded(session_id, native, self._start(events, session, caps, run, session_id, native, notes),
-                                   notes)
+                                   notes, inbox_id=events[0].inbox_id if events else None)
 
     async def _start(
         self,

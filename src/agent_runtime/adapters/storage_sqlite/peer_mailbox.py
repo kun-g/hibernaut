@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from agent_runtime.adapters.storage_sqlite.db import SQLiteDatabase
@@ -17,6 +18,20 @@ class PeerRecord:
     body: str
     ts: float
     record: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class StrayResult:
+    record: PeerRecord
+    task_id: str
+    attempt_id: str
+    inbox_id: str | None
+    reason: str
+    stopped_at: str
+
+
+# Stopped attempts older than this are forgotten; a session told to stop does not answer weeks later.
+_STOPPED_KEEP = timedelta(days=30)
 
 
 class SQLitePeerMailbox:
@@ -77,6 +92,48 @@ class SQLitePeerMailbox:
                        ts=float(r["ts"]), record=cast(dict[str, Any], json.loads(r["record_json"])))
             for r in rows
         ]
+
+    def mark_stopped(self, task_id: str, attempt_id: str, inbox_id: str | None, reason: str) -> None:
+        now = datetime.now(UTC)
+        with self._db.transaction() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO peer_stopped (receiver, task_id, attempt_id, inbox_id, reason, stopped_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (self.receiver, task_id, attempt_id, inbox_id, reason, now.isoformat()),
+            )
+            conn.execute("DELETE FROM peer_stopped WHERE receiver = ? AND stopped_at < ?",
+                         (self.receiver, (now - _STOPPED_KEEP).isoformat()))
+
+    def take_strays(self, ids_of: Callable[[str], tuple[str, str] | None]) -> list[StrayResult]:
+        # Open messages that name a stopped attempt (ids_of reads task_id and attempt_id from a body), oldest first;
+        # each is returned once and marked consumed, so no later turn of the task mistakes it for its own result.
+        with self._db.transaction() as conn:
+            stopped = {
+                (str(r["task_id"]), str(r["attempt_id"])): r
+                for r in conn.execute("SELECT task_id, attempt_id, inbox_id, reason, stopped_at FROM peer_stopped "
+                                      "WHERE receiver = ?", (self.receiver,)).fetchall()
+            }
+            if not stopped:
+                return []
+            rows = conn.execute(
+                "SELECT msg_id, kind, from_addr, body, record_json, ts FROM peer_messages "
+                "WHERE receiver = ? AND kind = 'user' AND consumed_at IS NULL ORDER BY ts, rowid",
+                (self.receiver,),
+            ).fetchall()
+            found: list[StrayResult] = []
+            now = utc_now_iso()
+            for r in rows:
+                ids = ids_of(str(r["body"]))
+                hit = stopped.get(ids) if ids is not None else None
+                if ids is None or hit is None:
+                    continue
+                conn.execute("UPDATE peer_messages SET consumed_at = ? WHERE msg_id = ?", (now, r["msg_id"]))
+                record = PeerRecord(msg_id=str(r["msg_id"]), kind=str(r["kind"]), from_addr=r["from_addr"],
+                                    body=str(r["body"]), ts=float(r["ts"]),
+                                    record=cast(dict[str, Any], json.loads(r["record_json"])))
+                found.append(StrayResult(record=record, task_id=ids[0], attempt_id=ids[1], inbox_id=hit["inbox_id"],
+                                         reason=str(hit["reason"]), stopped_at=str(hit["stopped_at"])))
+        return found
 
     def take_controls(self, orig_msg_ids: Collection[str], from_addrs: Collection[str], since: float) -> list[PeerRecord]:
         # Control receipts (`held` and the like) about messages Hibernaut sent, or from the conversation's session.
