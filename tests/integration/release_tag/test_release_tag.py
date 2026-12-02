@@ -51,7 +51,10 @@ class Fixture(unittest.TestCase):
         seed = self.dir / "seed"
         git(self.dir, "clone", "-q", str(self.origin), str(seed))
         (seed / "a.txt").write_text("one\n")
-        git(seed, "add", "a.txt")
+        self.version_file = seed / "backend/internal/version/version.go"
+        self.version_file.parent.mkdir(parents=True)
+        self.version_file.write_text('package version\nvar Version = "v0.9.47"\n')
+        git(seed, "add", ".")
         git(seed, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-m", "one")
         git(seed, "push", "-q", "origin", "HEAD:main")
         self.main = git(seed, "rev-parse", "HEAD")
@@ -71,9 +74,9 @@ class Fixture(unittest.TestCase):
         )
         self.tools = self.make()
 
-    def make(self, config: ReleaseConfig | None = None) -> ReleaseTagTools:
+    def make(self, config: ReleaseConfig | None = None, repo: str = "LambdaTheory/auradesk") -> ReleaseTagTools:
         return ReleaseTagTools(
-            project="auradesk", repo="LambdaTheory/auradesk", checkout=str(self.checkout), inbox_id="proj:auradesk",
+            project="auradesk", repo=repo, checkout=str(self.checkout), inbox_id="proj:auradesk",
             config=config or self.config, events_url="http://127.0.0.1:8080/events", run=self.remote,
             fetch_status=lambda url: self.health.get(url, 503), report=self.reported.append,
             start=self.started.append, sleep=self.wait, clock=lambda: self.now,
@@ -88,6 +91,12 @@ class Fixture(unittest.TestCase):
 
 
 class PlanTests(Fixture):
+    def test_other_repositories_keep_the_numbered_format(self) -> None:
+        tools = self.make(repo="other/auradesk")
+        with self.assertRaises(ToolError):
+            tools.plan("c0.9.54")
+        self.assertIn("pushed", tools.run(tools.plan("c1.2.3-4")))
+
     def test_staging_tag_goes_on_the_remote_main_and_passes_as_staging(self) -> None:
         planned = self.tools.plan("c0.9.47-1")
         self.assertEqual(planned.tool, STAGING)
@@ -105,8 +114,8 @@ class PlanTests(Fixture):
         self.assertIn("c0.9.47-1", planned.summary)
 
     def test_what_cannot_be_released_is_refused(self) -> None:
-        for tag, why in (("v0.9.47-1", "c0.9.47-1"), ("x0.9.47-1", "c<version>-<n>"), ("c0.9.47", "c<version>-<n>"),
-                         ("c0.9.47-1;rm", "c<version>-<n>")):
+        for tag, why in (("v0.9.47-1", "c0.9.47-1"), ("x0.9.47-1", "cX.Y.Z"), ("c00.9.47", "cX.Y.Z"),
+                         ("c0.9.47-1;rm", "cX.Y.Z")):
             with self.subTest(tag=tag), self.assertRaises(ToolError) as caught:
                 self.tools.plan(tag)
             self.assertIn(why, str(caught.exception))
@@ -266,6 +275,35 @@ class StewardTests(Fixture):
         made = tools.run_held(held, approved=True, decided_by=KUN)
         self.assertTrue(made.startswith("approved and made"), made)
         self.assertIn("refs/tags/v0.9.47-1", self.remote_tags())
+
+    def test_rollout_uses_the_version_of_the_target_commit(self) -> None:
+        tools = self.steward()
+        async def request(tag: str) -> tuple[str, bool]:
+            return await tools.call("release_tag", {"tag": tag})
+
+        self.assertTrue(asyncio.run(request("c0.9.47"))[1])
+        self.assertFalse(asyncio.run(request("c0.9.47-1"))[1])
+        self.assertFalse(asyncio.run(request("v0.9.47-1"))[1])
+        [old_approval] = tools.deferred
+        seed = self.dir / "seed"
+        self.version_file.write_text('package version\nconst Version = "0.9.54"\n')
+        git(seed, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qam", "switch version scheme")
+        git(seed, "push", "-q", "origin", "HEAD:main")
+        current = git(seed, "rev-parse", "HEAD")
+        self.assertTrue(tools.run_held(old_approval, approved=True, decided_by=KUN).startswith("approved and made"))
+        self.assertEqual(self.remote_tags()["refs/tags/v0.9.47-1^{}"], self.main)
+        for tag in ("c0.9.54-1", "c0.9.55", "v0.9.54", "c0.09.54", "c０.9.54", "c0.9.54\n"):
+            with self.subTest(tag=tag):
+                self.assertTrue(asyncio.run(request(tag))[1])
+                self.assertNotIn(f"refs/tags/{tag}", self.remote_tags())
+        self.assertFalse(asyncio.run(request("c0.9.54"))[1])
+        self.assertFalse(asyncio.run(request("v0.9.54"))[1])
+        pending = tools.deferred[-1]
+        tools.run_held(pending, approved=True, decided_by="ou_other")
+        self.assertNotIn("refs/tags/v0.9.54", self.remote_tags())
+        self.assertTrue(tools.run_held(pending, approved=True, decided_by=KUN).startswith("approved and made"))
+        for prefix in ("c", "v"):
+            self.assertEqual(self.remote_tags()[f"refs/tags/{prefix}0.9.54^{{}}"], current)
 
     def test_without_release_tools_the_tool_is_not_offered(self) -> None:
         tools = StewardTools(caps=_Caps(), checkout=self.checkout, inbox_id="proj:x", sessions=None,  # type: ignore[arg-type]

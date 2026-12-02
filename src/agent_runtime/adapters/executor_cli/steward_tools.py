@@ -287,12 +287,12 @@ def _ops_definition() -> dict[str, Any]:
 def _release_definition() -> dict[str, Any]:
     return {
         "name": "release_tag",
-        "description": "Release the project by pushing a tag, which its deploy workflow deploys: a staging tag such as "
-                       "c0.9.47-1 goes on the remote main branch and deploys pre-release; a production tag such as "
-                       "v0.9.47-1 goes on the commit of the staging tag with the same version and number, and is held "
+        "description": "Release the project by pushing a tag, which its deploy workflow deploys: a staging tag "
+                       "goes on the remote main branch and deploys pre-release; a production tag goes on the commit "
+                       "of the matching staging tag and is held "
                        "for a person's approval. The deployment's outcome (workflow run, health check, the pre-release "
                        "test asked for) arrives later as a new event in the project's main inbox.",
-        "inputSchema": _schema(("tag",), tag={**_TEXT, "description": "e.g. c0.9.47-1 or v0.9.47-1"}),
+        "inputSchema": _schema(("tag",), tag={**_TEXT, "description": "AuraDesk c0.9.54 / v0.9.54; legacy format c0.9.47-1 / v0.9.47-1"}),
     }
 
 
