@@ -6,7 +6,7 @@
 
 - **N0 · 执行归属**：完整 Agent（`SDEExecutor` + `Reviewer` + `PRDelivery` + `Orca` 终端或 headless CLI）直接在执行节点本地运行；总控台只负责外部接入、按 `work_key` 硬亲和派发、权限审批转发（`PermissionPort`）、挂起检查点存盘与统一账本（`RunLedger` / `Outbox`）。不再需要在总控建镜像 worktree 或经 `origin` 来回同步 `hb/*`。
 - **N1-A · 挂起审批检查点**：节点返回 `Suspend` 时立即释放本地并发槽位，并把 `session_checkpoint` JSON 回传总控存盘（封装在 `AutonomousCheckpoint` 中，绑定原 `runner_id`）；人工批准后，总控把批准事件与原 `inner_checkpoint` 带回原节点续跑。
-- **N2-A · PRDelivery 归属**：推分支、开 PR、检查 CI/合并全部留在节点原地跑完；高风险动作（`sde.launch`、`pr.open`、`pr.merge`、`Bash` 等）仍实时经反向 WebSocket `tool.authorize` 走总控 `PermissionPort`。
+- **N2-A · PRDelivery 归属**：节点负责推分支、开 PR、检查 CI 和合并。启动开发（`sde.launch`）、开 PR（`delivery.open_pr`）和合并（`delivery.merge`）按主控权限策略处理，远端节点通过 Relay 请求授权。节点上的开发 CLI 沿用本机 SDE 的 Bash 权限，CLI 内的 Bash 命令不会逐条向主控申请批准。
 - **N3-A · 三机平权**：配置 `include_host_node = true` 时，主控本机以 `AutonomousNodeDaemon` 身份注册进同一个 `RunnerRelayHub`（共享 `NodeRegistry`、`WorkspaceAffinityStore` 与 `RunnerRouter`），与 Mac Mini、MBP 三机平权调度。
 
 ## 总控台配置（`hibernaut.toml`）
