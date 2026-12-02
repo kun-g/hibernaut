@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import stat
 from collections.abc import AsyncGenerator
@@ -10,7 +11,7 @@ from typing import Any, cast
 from urllib.parse import urlsplit
 
 from connectors import websocket as ws
-from connectors.guard import ArgumentRefused, Service
+from connectors.guard import ArgumentRefused, Service, Tool, schema_arguments
 
 
 def _search_arguments(args: dict[str, Any]) -> dict[str, Any]:
@@ -22,13 +23,54 @@ def _search_arguments(args: dict[str, Any]) -> dict[str, Any]:
     return {"keyword": keyword, "pageSize": 1, "displayMode": 1}
 
 
-SERVICE = Service(
-    title="SCYS", upstream="scys-mcp", tool="contentSearch",
-    description="Search SCYS by keyword and return one result.", origin="https://mcp.scys.com",
+def _pinned_tools() -> dict[str, Tool]:
+    # scys_tools.json pins the upstream tools/list entries of every read-only tool, so a tool added or widened
+    # upstream stays unreachable until it is classified and pinned here.
+    pinned = json.loads((Path(__file__).parent / "scys_tools.json").read_text(encoding="utf-8"))
+    tools: dict[str, dict[str, Any]] = pinned["tools"]
+    if set(tools) & WRITES.keys() or {*tools, *WRITES, SEARCH.name} != set(pinned["upstream_tools"]):
+        raise ValueError("every pinned upstream tool must be classified exactly once")
+    return {name: Tool(name=name, title=spec["title"], description=spec["description"], input_schema=spec["inputSchema"],
+                       normalize=schema_arguments(spec["inputSchema"])) for name, spec in tools.items()}
+
+
+# Tools that change state on SCYS or consume the account's quota, kept off the whitelist. A tool is read-only
+# only if its upstream description says it reads; when in doubt it is listed here.
+WRITES = {
+    "addCoinToTopic": "spends the account's daily anchor coins on a post",
+    "addFavorite": "adds a post to the account's favorites",
+    "topicLike": "likes a post",
+    "tokenrank__setFollowStatus": "follows or unfollows a user",
+    "updateMySetting": "changes the account's settings",
+    "co-creation__submitFeedback": "publishes product feedback",
+    "co-creation__supplementFeedback": "publishes a comment on feedback",
+    "skillhubCreateComment": "publishes a Skill comment or co-creation version",
+    "skillhubManageMySkill": "submits, withdraws, unlists or edits the account's Skill",
+    "skillhubPublish": "previews and submits a Skill release",
+    "skillhubPublishUploadUrl": "issues an upload credential for a Skill package",
+    "skillhubReadmeImageUploadUrl": "issues an upload credential for README images",
+    "skillhubReplyOfficialFeedback": "publishes a reply to official feedback",
+    "skillhubReportInstalled": "updates the server-side install record",
+    "skillhubReportRunEvent": "reports Skill run events",
+    "skillhubUpdateReadme": "overwrites a Skill README",
+    "startAiYiRenChat": "creates a question record and spends model quota",
+    "startLiuXiaoPaiChat": "creates a question record and spends model quota",
+    "startShengcaiAiChat": "creates a question record and spends model quota",
+    # Unclear: step one of a write workflow whose dynamic data may be recorded server-side.
+    "skillhubCreateGuide": "starts the Skill publishing workflow (unclear, treated as a write)",
+    "skillhubInstallGuide": "starts the Skill install workflow and records targets for audit (unclear, treated as a write)",
+}
+
+# contentSearch keeps its original narrow contract: one keyword, one compact result.
+SEARCH = Tool(
+    name="contentSearch", description="Search SCYS by keyword and return one result.",
     input_schema={"type": "object", "properties": {"keyword": {"type": "string"}},
                   "additionalProperties": False, "required": ["keyword"]},
-    normalize=_search_arguments, subject=lambda args: str(args["keyword"]),
+    normalize=_search_arguments,
 )
+
+SERVICE = Service(title="SCYS", upstream="scys-mcp", origin="https://mcp.scys.com",
+                  tools={SEARCH.name: SEARCH, **_pinned_tools()})
 
 
 class ControlConnection:

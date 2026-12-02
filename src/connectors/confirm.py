@@ -17,9 +17,9 @@ async def confirm_once(tty: TextIO, request: str, subject: str) -> bool:
     if not os.isatty(fd) or os.tcgetpgrp(fd) != os.getpgrp():
         return False
     challenge = secrets.token_hex(3)
-    # A late answer to an earlier request must never authorize a subsequent search.
+    # A late answer to an earlier request must never authorize a subsequent call.
     termios.tcflush(fd, termios.TCIFLUSH)
-    tty.write(f"Claude requests one {request} for {subject!r} (one compact result). "
+    tty.write(f"Claude requests one {request} call: {subject} "
               f"Type {challenge} to allow once, or Enter to deny: ")
     tty.flush()
 

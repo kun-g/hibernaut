@@ -97,7 +97,7 @@ PDP 可以放宽或收紧业务许可，但永远放不宽 PEP 的硬白名单�
 | `connectors/guard.py` | `Policy` 结构协议、`Allowlist`、`Service` 硬白名单条目、`ArgumentRefused` |
 | `connectors/transport.py` | Unix socket 行协议（`line_server` / `ask`）、MCP stdio 服务端（`serve_stdio`）、私密文件读取 |
 | `connectors/websocket.py` | 本机控制 socket 用的 WebSocket 客户端（只含客户端一半） |
-| `connectors/scys.py` | SCYS 服务定义（只读 `contentSearch`、参数规整）与 Codex OAuth 所有方客户端 |
+| `connectors/scys.py` | SCYS 服务定义（上游全部只读工具，schema 钉在 `scys_tools.json`；写工具列在 `WRITES` 不放行）与 Codex OAuth 所有方客户端 |
 | `connectors/host.py` | 通用 `HostBroker`（PEP）、profile 登记与撤销、`serving` / `serve`、stdio 入口与 Claude 审批工具 |
 | `connectors/confirm.py` | 前台终端逐次确认（一次性确认码、40 秒超时） |
 | `connectors/receipt.py` | 审计回执 |

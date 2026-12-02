@@ -31,9 +31,10 @@ version = {attr = "agent_runtime.__version__"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-# Built-in role skills and dashboard static assets ship with the package.
+# Built-in role skills, dashboard static assets and the pinned SCYS tool list ship with the package.
 "agent_runtime.adapters.executor_cli" = ["skills/*/*"]
 "dashboard" = ["static/*"]
+"connectors" = ["scys_tools.json"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
