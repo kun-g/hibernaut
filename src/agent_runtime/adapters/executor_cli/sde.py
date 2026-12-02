@@ -68,6 +68,16 @@ from agent_runtime.adapters.executor_cli.process import (
     relayed_work_key,
     target_events,
 )
+from agent_runtime.adapters.executor_cli.remote_dev import (
+    NodeUnavailable,
+    RemoteDevelopment,
+    ToolAccess,
+    ToolDeferred,
+    is_remote_session,
+    local_branch,
+    mirror,
+    name_hint,
+)
 from agent_runtime.adapters.executor_cli.project_guidance import (
     ENTRY_FILE,
     GuidanceDoc,
@@ -101,6 +111,7 @@ from agent_runtime.adapters.executor_cli.reviewer_pool import PickedReviewer, Re
 from agent_runtime.adapters.executor_cli.run_state import TurnSlot, read_state, write_state
 from agent_runtime.adapters.executor_cli.worktree import OrcaWorktreeManager
 from agent_runtime.adapters.memory_fs import baseline_segments
+from agent_runtime.adapters.runner_bridge import Grant, ToolPolicy, apply_answer, approval_prompt
 from agent_runtime.adapters.storage_sqlite.tasks import SQLiteTaskMetadataStore
 from agent_runtime.core.models import (
     ADVICE_SOURCE,
@@ -131,6 +142,8 @@ WAIT_IDLE = "WAIT_IDLE"
 STATE_FORMAT = 1
 _PHASES = ("develop", "review", "deliver")
 _DELIVERY_RETRY_MINUTES = (1, 5, 15)
+# How often a task whose writable node is away (offline, no free slot) tries it again; nobody is asked meanwhile.
+NODE_RETRY_SECONDS = 300
 # Stages whose approval the dispatcher handles first; a permission a person grants (a launch, a delivery gate) and a
 # missing terminal are always asked of a person.
 _TRIAGED = ("needs_input", "delivery_pending", "review_pending", "no_reviewer", "incomplete")
@@ -312,7 +325,7 @@ def _strs(raw: object) -> tuple[str, ...]:
 @dataclass(slots=True)
 class _State:
     stage: Literal["develop", "launch_pending", "terminal_pending", "needs_input", "review_pending", "no_reviewer",
-                   "delivery_pending", "delivery_retry", "delivery_wait", "incomplete"]
+                   "delivery_pending", "delivery_retry", "delivery_wait", "incomplete", "node_wait", "tool_pending"]
     workdir: str
     base_ref: str
     requirements: str
@@ -386,6 +399,12 @@ class _State:
     # The goal of a task whose end is recorded (payload attempt_notes), and what its last report says it tried.
     attempt_goal: str = ""
     attempt_records: list[dict[str, Any]] = field(default_factory=_no_blocking)
+    # Development on a writable Runner node: the node of the last turn, whether it left uncommitted changes there,
+    # the tool call a person is asked about (tool_name, args, reason, grants) and the answers for the next turn.
+    runner_id: str = ""
+    remote_dirty: bool = False
+    tool_defer: dict[str, Any] = field(default_factory=_no_project)
+    tool_access: dict[str, Any] = field(default_factory=_no_project)
 
     def fields(self) -> dict[str, Any]:
         return {f: getattr(self, f) for f in self.__slots__}
@@ -551,9 +570,13 @@ class SDEExecutor:
         pool: ReviewerPool | None = None,
         memory: MemoryAccess | None = None,
         attempts: AttemptNotes | None = None,
+        remote: RemoteDevelopment | None = None,
     ) -> None:
         if options.review and reviewer is None and pool is None:
             raise ValueError(f"executors.{profile.name}: review is on but no reviewer was given")
+        if remote is not None and terminal is not None:
+            # Interactive work never falls back to a background run, and nodes run headless only for now.
+            raise ValueError(f"executors.{profile.name}: development on a runner node is headless; set interactive = false")
         self._profile = profile
         self._options = options
         self._reviewer = reviewer
@@ -577,6 +600,8 @@ class SDEExecutor:
         self._delivery = delivery
         # Reports live exchanges with this task's developer (an independent reviewer); they keep its terminal open.
         self._live_peers = live_peers
+        # None: development turns run here. Otherwise on a writable Runner node; review and delivery stay here.
+        self._remote = remote
         # The code-reviewer executor whose independently dispatched reviews may message this developer.
         self._peer_reviewer = peer_reviewer or (
             reviewer.executor_id if isinstance(reviewer, CoderReviewerExecutor) else options.candidates[0]
@@ -705,7 +730,7 @@ class SDEExecutor:
             answer = _approval([e for e in events if e.source not in (ADVICE_SOURCE, PR_WAKE_SOURCE)
                                 and not is_timed_resume(e)], pending_id)
             if answer is None and any(e.payload.get("approval_request_id") == pending_id and (
-                (is_timed_resume(e) and state.stage in ("delivery_retry", "delivery_wait"))
+                (is_timed_resume(e) and state.stage in ("delivery_retry", "delivery_wait", "node_wait"))
                 or (e.source == PR_WAKE_SOURCE and state.stage == "delivery_wait")
             ) for e in events):
                 answer = True, ""
@@ -753,7 +778,8 @@ class SDEExecutor:
                 state.triage_log, state.triaged, state.recommendation, state.urgent = [], 0, "", False
                 state.question_escalated = False
             who = "the dispatcher" if advice is not None else "a person"
-            if not approved:
+            # A declined tool call is not a stop: the developer is told to do without it, as RunnerExecutorBridge does.
+            if not approved and state.stage != "tool_pending":
                 if state.stage == "review_pending":
                     return await self._finish(session_id, native, state, caps, review="pending",
                                               note=f"retry declined; {state.reason}", progress=progress)
@@ -787,6 +813,16 @@ class SDEExecutor:
                     approval = f"批准 = {state.decision['approve']}" if state.decision else ""
                     answer_text = "\n\n".join(p for p in (approval, reply) if p)
                     prompt = f"## Answer from a person\n{answer_text or '(approved without comment)'}"
+            elif state.stage == "tool_pending":
+                answers = [e for e in events if e.payload.get("approval_request_id") == pending_id
+                           and e.source not in (ADVICE_SOURCE, PR_WAKE_SOURCE) and not is_timed_resume(e)]
+                prompt = self._tool_answer(state, pending_id or "", answers, native, caps)
+                if followups:
+                    prompt += f"\n\n## Follow-up from {who}\n{followups}"
+            elif state.stage == "node_wait":
+                prompt = state.pending_prompt + (f"\n\n## Follow-up from a person\n{followups}" if followups else "")
+                # The launch gate passed for this turn before the node was found away.
+                approved_launch = True
             elif state.stage in ("launch_pending", "terminal_pending"):
                 prompt = state.pending_prompt + (f"\n\n## Follow-up from a person\n{followups}" if followups else "")
                 # Approving a missing terminal only retries; the launch gate still runs.
@@ -995,6 +1031,11 @@ class SDEExecutor:
         contract = _SDE_CONTRACT.format(delivery_rule=_MANAGED_DELIVERY if managed else _STANDALONE_DELIVERY)
         system = role_system_prompt(p, role=SDE_ROLE, contract=contract)
         schema = ATTEMPT_SCHEMA if state.attempt_goal else SDE_SCHEMA
+        if self._remote is not None:
+            return await self._develop_remote(self._remote, native, state, prompt, system, schema, caps)
+        if is_remote_session(native):
+            # A runner node's session lives on that node; this host starts its own.
+            native = None
         args = list(_INTERACTIVE_ROLE_ARGS if self._terminal is not None else _role_args(schema))
         if managed:
             args[args.index("--disallowedTools") + 1] += ",Bash(git push:*),Bash(gh pr create:*),Bash(gh pr merge:*)"
@@ -1044,6 +1085,44 @@ class SDEExecutor:
         sid = raw_sid if isinstance(raw_sid, str) and raw_sid else native
         return _validate_report(result.get("structured_output")), sid
 
+    async def _develop_remote(
+        self, remote: RemoteDevelopment, native: str | None, state: _State, prompt: str, system: str,
+        schema: Mapping[str, Any], caps: RunCapabilities,
+    ) -> tuple[dict[str, Any], str | None]:
+        if state.memory_note:
+            # Nodes have no memory tools.
+            prompt = prompt.replace(f"{state.memory_note}\n\n", "", 1)
+        workdir = Path(state.workdir)
+        branch = await asyncio.to_thread(local_branch, workdir)
+        access = ToolAccess(grants=_grants(state.tool_access.get("grants")),
+                            rejected=dict(state.tool_access.get("rejected") or {}))
+        state.tool_access = {}
+        turn = await remote.develop(owner_scope=state.inbox_id or "-", work_key=self._work_key(state),
+                                    name_hint=name_hint(branch), prompt=prompt, system=system, schema=schema,
+                                    native=native, caps=caps, access=access)
+        state.runner_id, state.remote_dirty = turn.runner_id, turn.dirty
+        pin, _ = await asyncio.to_thread(self._guidance_inputs, state)
+        remote_name = self._delivery.config.remote if self._delivery is not None else "origin"
+        how = await asyncio.to_thread(mirror, workdir, remote=remote_name, branch=turn.branch, head=turn.head,
+                                      base=pin.commit, runner_id=turn.runner_id)
+        _log.info("development turn of %s on %s: %s %s", state.work_key, turn.runner_id, turn.branch, how)
+        return _validate_report(turn.report), turn.native
+
+    def _tool_answer(
+        self, state: _State, request_id: str, answers: Sequence[Event], native: str | None, caps: RunCapabilities,
+    ) -> str:
+        # The same answer semantics as RunnerExecutorBridge: an approval allows that exact call once, a rejection
+        # blocks it for the next turn; either way the developer continues.
+        d = state.tool_defer
+        policy = ToolPolicy(permissions=caps.permissions, spent=set())
+        note = apply_answer(policy, tool_name=str(d.get("tool_name", "")), args=dict(d.get("args") or {}),
+                            grants=_grants(d.get("grants")), request_id=request_id, answers=answers)
+        state.tool_access = {"grants": [{"request_id": g.request_id, "key": g.key} for g in policy.grants],
+                             "rejected": dict(policy.rejected)}
+        state.tool_defer = {}
+        # A resumed session still has the task; a new one needs it again.
+        return note if is_remote_session(native) else f"{state.pending_prompt}\n\n---\n\n{note}"
+
     def _memory_server(self, session_id: str) -> dict[str, Any] | None:
         if self._memory is None:
             return None
@@ -1086,7 +1165,19 @@ class SDEExecutor:
                 state.pending_prompt = ""
                 if progress is not None:
                     progress.phase("develop", state, native, prompt=prompt)
-                report, native = await self._develop(session_id, native, state, prompt, caps, progress)
+                try:
+                    report, native = await self._develop(session_id, native, state, prompt, caps, progress)
+                except NodeUnavailable as away:
+                    # docs/runner.md §3: a writable task waits for its node; it neither fails nor asks anybody.
+                    state.stage, state.reason, state.pending_prompt = "node_wait", str(away), prompt
+                    return self._suspend(session_id, native, state)
+                except ToolDeferred as deferred:
+                    state.stage, state.reason, state.pending_prompt = "tool_pending", deferred.reason, prompt
+                    state.runner_id = deferred.runner_id
+                    state.tool_defer = {"tool_name": deferred.tool_name, "args": deferred.call_args,
+                                        "reason": deferred.reason,
+                                        "grants": [{"request_id": g.request_id, "key": g.key} for g in deferred.grants]}
+                    return self._suspend(session_id, deferred.native or native, state)
                 state.attempt_records = report.get("attempt_records", [])
                 if self._attempts is not None:
                     await asyncio.to_thread(self._attempts.progress, session_id, _tried(state, report["summary"]))
@@ -1284,6 +1375,9 @@ class SDEExecutor:
         check = inspect_worktree(Path(state.workdir), pin.commit)
         if check.error:
             return f"could not inspect {state.workdir}: {check.error}", None
+        if state.remote_dirty:
+            return (f"uncommitted changes in the worktree on runner {state.runner_id}; nothing of them was pushed "
+                    "or reached this host"), check
         if check.changes:
             shown = "\n".join(check.changes[:20]) + ("\n..." if len(check.changes) > 20 else "")
             return f"uncommitted changes in {state.workdir}:\n{shown}", check
@@ -1356,6 +1450,22 @@ class SDEExecutor:
                 "developer can finish. Approve to send the developer back to finish; reject to stop here (the "
                 "worktree stays as it is)."
             )
+        elif state.stage == "node_wait":
+            return Suspend(request_id=request_id or new_id("req"),
+                           prompt=f"[{name}] waiting for a runner node, retry in {NODE_RETRY_SECONDS}s: {state.reason}",
+                           session_checkpoint=state.dump(), session_id=session_id, executor_session_id=native,
+                           resume_after_seconds=NODE_RETRY_SECONDS)
+        elif state.stage == "tool_pending":
+            rid = request_id or new_id("apr")
+            d = state.tool_defer
+            title = _first_line(state.title or state.requirements)
+            prompt = "\n".join([
+                approval_prompt(rid, str(d.get("tool_name", "")), dict(d.get("args") or {}), state.reason),
+                f"任务「{title}」，在节点 {state.runner_id} 上开发。" if title else f"在节点 {state.runner_id} 上开发。",
+                "批准：只放行这一次参数完全相同的调用，开发继续。拒绝：这次不执行，开发换别的办法继续。",
+            ])
+            return Suspend(request_id=rid, prompt=prompt, session_checkpoint=state.dump(), session_id=session_id,
+                           executor_session_id=native)
         elif state.stage == "delivery_wait":
             return Suspend(request_id=request_id or new_id("req"), prompt=state.reason,
                            session_checkpoint=state.dump(), session_id=session_id, executor_session_id=native,
@@ -1515,7 +1625,22 @@ class SDEExecutor:
             return self._suspend(session_id, native, state)
         state.delivery_approval = ""
         exit_note = await self._exit_terminal(session_id, native, state, record)
+        if record.state == "merged" and not record.problem and state.runner_id:
+            exit_note = "\n".join(n for n in (exit_note, await self._reclaim_remote(state, record)) if n)
         return self._deliver(session_id, native, state, record, exit_note=exit_note)
+
+    async def _reclaim_remote(self, state: _State, record: DeliveryRecord) -> str:
+        # The node's worktree goes once the PR is merged; the node checks it is clean and its HEAD was pushed.
+        if self._remote is None:
+            return f"Runner worktree: kept on {state.runner_id} (this host no longer sends work to runner nodes)"
+        try:
+            res = await self._remote.reclaim(owner_scope=state.inbox_id or "-", work_key=self._work_key(state),
+                                             merged_head=record.pushed_sha or None)
+        except Exception as exc:  # noqa: BLE001 -- the node may be away; the task is done either way
+            return f"Runner worktree: kept on {state.runner_id} ({type(exc).__name__}: {exc})"
+        if res.reclaimed:
+            return f"Runner worktree: reclaimed on {state.runner_id}"
+        return f"Runner worktree: kept on {state.runner_id} ({res.status}: {res.reason})"
 
     async def _hand_back(
         self, session_id: str, native: str | None, state: _State, caps: RunCapabilities, handback: dict[str, Any],
@@ -1599,6 +1724,7 @@ class SDEExecutor:
         lines = [
             f"[{name}] delivered ({self._review_status(state)}; {self._settings()})",
             f"Workdir: {state.workdir}",
+            *([f"Developed on runner {state.runner_id}"] if state.runner_id else []),
             *([f"Orca terminal: {state.terminal} (Claude Code session {native})"] if state.terminal else []),
             f"Summary: {state.summary or '(none)'}",
             f"Change: {state.change_kind or '(not reported)'} ({state.change_rationale or 'no rationale'})",
@@ -1656,6 +1782,12 @@ class SDEExecutor:
         text = "\n".join([f"[{self._profile.name}] development failed: {detail}", *(f"Restart: {n}" for n in notes)])
         return Emit(messages=(text,), session_id=session_id, executor_session_id=native, status="failed",
                     chat_reply="开发未完成。请在 hb 任务记录里查看失败原因后重试。")
+
+
+def _grants(raw: object) -> tuple[Grant, ...]:
+    items = cast(list[object], raw) if isinstance(raw, list) else []
+    return tuple(Grant(request_id=str(g["request_id"]), key=str(g["key"]))
+                 for g in (cast(dict[str, Any], i) for i in items if isinstance(i, dict)))
 
 
 def _stays() -> bool:

@@ -90,7 +90,8 @@
 - **Runner Relay**：Hibernaut 进程内的 Runner 反向 WebSocket 端点（`RunnerRelayHub`），Runner 主动连入，凭共享令牌鉴权后接单。`[runner]` 的 `relay` 模式与试点路由各开各的。与 Switchboard 的 relay 无关。
 - **Runner 试点路由**：`[runner_pilot]` 配置的一条默认关闭的路由：只把一个任务级 Inbox 交给一台单槽位的独立 Runner，执行器固定为 `runner-protocol-check`（无工具的协议文件校验）。关闭时该 Inbox 按原路由执行。
 - **远端 Agent 节点**：经 `[runner]` 的 `relay` 模式连入的单槽位、单项目、只读 Runner（`python -m runner.agent_service`），只带一个 CLI 执行器，只执行显式指名该 agent 的事件。与只带协议校验程序的试点节点是两种服务，配置互不通用。
-- **可写 SDE 节点**：`python -m runner.worker_service` 启动的 Runner，可多槽、在 `hb-*` worktree 里改代码并把 `hb/*` 分支推回远端，由控制面的 `RemoteSDEExecutor` 派发。尚未接入 `[runner]`，默认不用。与只读的远端 Agent 节点是两种服务，配置互不通用。
+- **可写 SDE 节点**：`python -m runner.worker_service` 启动的 Runner，可多槽、在 `hb-*` worktree 里改代码并把 `hb/*` 分支推回远端。`[runner.sde]` 列出的 SDE 角色把开发轮派给它，评审与交付仍在主控。与只读的远端 Agent 节点是两种服务，配置互不通用。
+- **开发后端**：SDE 的开发轮在哪里跑：本机（缺省），或经 `[runner.sde]` 在可写 SDE 节点上（`RemoteDevelopment`）。换后端不改评审、交付与审批。
 - **候选提交（`candidate_commit`）**：试点任务载荷里要核验的 40 位完整提交号。与 SDE 交付中的候选分支无关。
 - **汇总摘要（manifest digest）**：试点核验的五份 Runner 协议文件按路径排序的 `<sha256>  <路径>` 清单（`shasum -a 256` 格式）的 SHA-256，用 git 与 `shasum` 即可独立复算。
 

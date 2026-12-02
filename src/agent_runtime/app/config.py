@@ -480,6 +480,22 @@ class RunnerNodeConfig:
     address: str = ""
 
 
+RemoteBash = Literal["defer", "policy"]
+
+
+@dataclass(frozen=True, slots=True)
+class RunnerSDEConfig:
+    # SDE roles whose development turns run on writable relay nodes (runner.worker_service); their review and
+    # delivery stay on this host. Empty: every SDE develops here (docs/requirements/writable-sde.md).
+    roles: tuple[str, ...] = ()
+    # The executor as the nodes declare it ([executors.<id>] in worker-runner.toml).
+    executor: str = "sde"
+    timeout_seconds: float = 3600.0
+    # "defer": every Bash call of a node CLI asks a person, whatever the policy says, until the node's isolation is
+    # in place; "policy": the PermissionPort decides as for any other tool.
+    bash: RemoteBash = "defer"
+
+
 @dataclass(frozen=True, slots=True)
 class RunnerLinkConfig:
     enabled: bool = False
@@ -517,6 +533,7 @@ class RunnerLinkConfig:
     # CLI (runner.agent_service) at this absolute path. runner_id then names this host in the ledger.
     fallback_command: str = ""
     fallback_model: str = ""
+    sde: RunnerSDEConfig = field(default_factory=RunnerSDEConfig)
 
 
 _RUNNER_KEYS = frozenset(f.name for f in dataclasses.fields(RunnerLinkConfig))
@@ -1241,10 +1258,14 @@ def parse_runner_link(
         if fallback_model and not _FALLBACK_MODEL_RE.fullmatch(fallback_model):
             raise ValueError("runner.fallback_model must be a model name")
 
+    sde = _runner_sde(item.get("sde"))
+    if sde.roles and not (enabled and mode == "relay"):
+        raise ValueError('runner.sde.roles needs runner.enabled = true and mode = "relay": writable nodes connect '
+                         "through the relay hub")
     gateable = [n for n, t in templates.items() if n in agents and tool_hook_style(agents[n], t) is not None]
     executors = names("executors") if "executors" in item else tuple(gateable)
     if enabled:
-        if not executors:
+        if not executors and not sde.roles:
             raise ValueError("runner.executors names no CLI executor to run (claude, grok and cursor-agent have a tool hook)")
         for name in executors:
             if name not in templates or name not in agents:
@@ -1279,7 +1300,44 @@ def parse_runner_link(
         nodes=nodes,
         fallback_command=fallback_command,
         fallback_model=fallback_model,
+        sde=sde,
     )
+
+
+def _runner_sde(raw: Any) -> RunnerSDEConfig:
+    defaults = RunnerSDEConfig()
+    if raw is None:
+        return defaults
+    if not isinstance(raw, dict):
+        raise ValueError("[runner.sde] must be a table")
+    item = cast(dict[str, Any], raw)
+    if extra := sorted(set(item) - {f.name for f in dataclasses.fields(RunnerSDEConfig)}):
+        raise ValueError(f"[runner.sde] has unknown keys: {', '.join(extra)}")
+    roles = item.get("roles", [])
+    if not isinstance(roles, list) or not all(isinstance(r, str) and r.strip() for r in cast(list[object], roles)):
+        raise ValueError("runner.sde.roles must be a list of SDE executor names")
+    executor = item.get("executor", defaults.executor)
+    if not isinstance(executor, str) or not _RUNNER_ID_RE.fullmatch(executor):
+        raise ValueError("runner.sde.executor must name the executor the nodes declare")
+    timeout = item.get("timeout_seconds", defaults.timeout_seconds)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("runner.sde.timeout_seconds must be a positive number")
+    bash = item.get("bash", defaults.bash)
+    if bash not in ("defer", "policy"):
+        raise ValueError('runner.sde.bash must be "defer" or "policy"')
+    return RunnerSDEConfig(roles=tuple(dict.fromkeys(str(r).strip() for r in cast(list[object], roles))),
+                           executor=executor, timeout_seconds=float(timeout), bash=bash)
+
+
+def _validate_runner_sde(runner: RunnerLinkConfig, roles: Mapping[str, RoleConfig]) -> None:
+    for name in runner.sde.roles:
+        role = roles.get(name)
+        if role is None or role.sde is None:
+            raise ValueError(f"runner.sde.roles: '{name}' is not an SDE executor")
+        if role.interactive:
+            # Nodes run headless for now, and interactive work never falls back to a background run.
+            raise ValueError(f"runner.sde.roles: '{name}' is interactive; development on a runner node is headless, "
+                             f"so set interactive = false on executors.{name}")
 
 
 def _ip_address(value: str, where: str) -> str:
@@ -1971,6 +2029,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     _validate_pretest_inboxes(runtime, projects)
 
     runner = parse_runner_link(raw.get("runner"), agents=agents, templates=executors, base_dir=base_dir)
+    _validate_runner_sde(runner, roles)
     for name in remote_executors(runner):
         # The pool cannot know the nodes' free slots when it admits a Run: this bounds how many wait for a node or a
         # fallback to this host.

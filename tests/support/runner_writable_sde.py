@@ -6,9 +6,7 @@ import os
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
 
-from agent_runtime.core.models import Event, PermissionDecision
 
 # Set only in the fake Orca shell; a terminal run must not see it.
 SHELL_ONLY_VAR = "HB_TEST_ORCA_SHELL_ONLY"
@@ -71,32 +69,3 @@ class FakeOrca:
     async def drain(self) -> None:
         for proc in self._procs:
             await proc.wait()
-
-
-class AllowAllPermissions:
-    def check(self, tool_name: str, args: dict[str, Any]) -> PermissionDecision:
-        del tool_name, args
-        return PermissionDecision(action="allow")
-
-
-class DummyCaps:
-    def __init__(self) -> None:
-        self._perms = AllowAllPermissions()
-
-    @property
-    def memory(self) -> Any:
-        return None
-
-    @property
-    def timers(self) -> Any:
-        return None
-
-    @property
-    def permissions(self) -> Any:
-        return self._perms
-
-    def poll_folded_events(self) -> list[Event]:
-        return []
-
-    def is_interrupted(self) -> bool:
-        return False

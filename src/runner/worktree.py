@@ -785,6 +785,36 @@ class WorktreeManager:
         )
 
 
+def sync_task_branch(workdir: Path, branch: str, *, remote: str = "origin") -> str | None:
+    # Before a Run that pushes its branch: take in what reached the remote branch since this node last pushed (the
+    # control plane's delivery merges the base and sets the version there). Only a fast-forward; anything else is
+    # reported, never forced. Returns why the worktree cannot continue, or None.
+    listed = _run_cmd(["git", "ls-remote", "--heads", remote, f"refs/heads/{branch}"], cwd=workdir)
+    if listed.returncode != 0:
+        return f"cannot read {remote}/{branch}: {(listed.stderr or listed.stdout).strip()[:300]}"
+    remote_sha = listed.stdout.split()[0] if listed.stdout.split() else ""
+    if not remote_sha:
+        return None
+    head = _git_head_sha(workdir)
+    if head is None:
+        return "cannot read the worktree HEAD"
+    if head == remote_sha or _is_ancestor(workdir, remote_sha, head):
+        return None
+    fetched = _run_cmd(["git", "fetch", "--quiet", remote, f"refs/heads/{branch}"], cwd=workdir)
+    if fetched.returncode != 0:
+        return f"cannot fetch {remote}/{branch}: {(fetched.stderr or fetched.stdout).strip()[:300]}"
+    if not _is_ancestor(workdir, head, remote_sha):
+        return f"{branch} here ({head[:12]}) and on {remote} ({remote_sha[:12]}) have diverged; a person reconciles them"
+    merged = _run_cmd(["git", "merge", "--ff-only", "--quiet", remote_sha], cwd=workdir)
+    if merged.returncode != 0:
+        return f"cannot fast-forward {branch} to {remote}: {(merged.stderr or merged.stdout).strip()[:300]}"
+    return None
+
+
+def _is_ancestor(workdir: Path, ancestor: str, descendant: str) -> bool:
+    return _run_cmd(["git", "merge-base", "--is-ancestor", ancestor, descendant], cwd=workdir).returncode == 0
+
+
 def push_task_branch(
     workdir: Path,
     branch: str,

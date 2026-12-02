@@ -587,7 +587,7 @@ def test_waiting_for_the_node_is_bounded_and_can_be_interrupted(tmp_path: Path, 
         # Advance by the actual delay requested by the bridge, keeping other loop deadlines monotonic.
         heartbeat_at = float("inf")
         monkeypatch.setattr(loop, "time", lambda: clock() + elapsed)
-        monkeypatch.setattr(runner_bridge, "_set_within", retry)
+        monkeypatch.setattr(runner_bridge, "set_within", retry)
         relay = _relay(tmp_path)
         await relay.start()
         event = Event(inbox_id=PILOT, source="t", external_id="1", payload={"candidate_commit": COMMIT})

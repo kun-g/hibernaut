@@ -134,7 +134,8 @@ def _parse_worker_drivers(raw: object, *, node_surface: str) -> dict[str, CLIDri
         model = item.get("model")
         if model is not None and (not isinstance(model, str) or not _NAME_RE.fullmatch(model)):
             raise ValueError(f"executors.{name}.model must be a valid model name")
-        interactive = bool(item.get("interactive", node_surface == "orca"))
+        # Hibernaut sends only headless Runs for now (docs/requirements/writable-sde.md); a terminal is opt-in.
+        interactive = bool(item.get("interactive", False))
         if interactive and node_surface != "orca":
             raise ValueError(
                 f"executors.{name}.interactive=true requires runner.interactive_surface = 'orca'"

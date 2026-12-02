@@ -1,0 +1,256 @@
+# The SDE's development turn on a writable Runner node (docs/requirements/writable-sde.md): the node runs the CLI in its
+# own hb-* worktree and pushes the task branch; this host mirrors that branch into the task's local worktree, where
+# the review and the delivery work as they do for a local turn.
+from __future__ import annotations
+
+import asyncio
+import os
+import subprocess
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+from agent_runtime.adapters.delivery.pr_delivery import remote_env
+from agent_runtime.adapters.runner_bridge import (
+    Grant,
+    ToolPolicy,
+    follow_run,
+    run_telemetry,
+    submit_waiting,
+)
+from agent_runtime.core.models import PermissionDecision, RunCancelled, new_id
+from agent_runtime.core.ports import PermissionPort, RunCapabilities
+from runner.protocol import ReclaimRequest, ReclaimResult, RunRequest, RunnerPort, SESSION_RUNNER_KEY
+from runner.registry import NoEligibleRunnerError, NodeAffinityOfflineError
+from runner.transport.relay_hub import RunnerConnectionLostError
+
+NAMESPACE = "hb"
+BashPolicy = Literal["defer", "policy"]
+
+
+class RemoteWait(Exception):
+    # The turn did not finish and the task waits; it is not a failure.
+    pass
+
+
+class NodeUnavailable(RemoteWait):
+    pass
+
+
+class ToolDeferred(RemoteWait):
+    def __init__(self, *, tool_name: str, args: Mapping[str, Any], reason: str, grants: Sequence[Grant],
+                 native: str | None, runner_id: str) -> None:
+        super().__init__(f"{tool_name} deferred: {reason}")
+        self.tool_name = tool_name
+        self.call_args = dict(args)
+        self.reason = reason
+        self.grants = tuple(grants)
+        self.native = native
+        self.runner_id = runner_id
+
+
+class RemoteDevError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteTurn:
+    runner_id: str
+    report: object
+    # "<executor>:<id>@<runner_id>": a session resumes only on the node that made it.
+    native: str | None
+    branch: str
+    head: str
+    # Uncommitted changes were left on the node; the branch was not pushed.
+    dirty: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ToolAccess:
+    # Answers a person gave to deferred calls, for the next turn: each grant allows one exact call once, a rejection
+    # blocks the call for that turn.
+    grants: tuple[Grant, ...] = ()
+    rejected: Mapping[str, str] = field(default_factory=lambda: dict[str, str]())
+
+
+class _BashWaits:
+    # Until the node's isolation is in place (its own account, a credential that pushes only hb/*, the ruleset), every
+    # Bash call a policy would allow goes to a person; a block still blocks.
+    def __init__(self, inner: PermissionPort) -> None:
+        self._inner = inner
+
+    def check(self, tool_name: str, args: dict[str, Any]) -> PermissionDecision:
+        decision = self._inner.check(tool_name, args)
+        if tool_name == "Bash" and decision.action == "allow":
+            return PermissionDecision(action="defer", reason="Bash on a writable node waits for a person "
+                                                             "(runner.sde.bash = \"defer\")")
+        return decision
+
+
+class RemoteDevelopment:
+    def __init__(
+        self,
+        *,
+        runner: RunnerPort,
+        executor_id: str,
+        project_key: str,
+        timeout_seconds: float,
+        node_wait_seconds: float,
+        bash: BashPolicy = "defer",
+        poll_interval: float = 0.05,
+    ) -> None:
+        self._runner = runner
+        # The executor as the nodes name it ([executors.<id>] of worker-runner.toml).
+        self._executor_id = executor_id
+        self._project_key = project_key
+        self._timeout = timeout_seconds
+        self._node_wait = node_wait_seconds
+        self._bash = bash
+        self._poll = poll_interval
+        # Approvals already used, as in RunnerExecutorBridge: a turn retried after an error does not use one again.
+        self._spent: set[str] = set()
+
+    @property
+    def executor_id(self) -> str:
+        return self._executor_id
+
+    def policy(self, permissions: PermissionPort) -> ToolPolicy:
+        return ToolPolicy(permissions=_BashWaits(permissions) if self._bash == "defer" else permissions,
+                          spent=self._spent)
+
+    async def develop(
+        self,
+        *,
+        owner_scope: str,
+        work_key: str,
+        name_hint: str | None,
+        prompt: str,
+        system: str,
+        schema: Mapping[str, Any],
+        native: str | None,
+        caps: RunCapabilities,
+        access: ToolAccess | None = None,
+    ) -> RemoteTurn:
+        owner, bare = _owned_session(native)
+        policy = self.policy(caps.permissions)
+        if access is not None:
+            policy.grants.extend(access.grants)
+            policy.rejected.update(access.rejected)
+        req = RunRequest(
+            run_id=new_id("run"),
+            namespace=NAMESPACE,
+            project_key=self._project_key,
+            owner_scope=owner_scope,
+            work_key=work_key,
+            name_hint=name_hint,
+            executor_id=self._executor_id,
+            executor_session_id=bare,
+            readonly=False,
+            # Headless only for now; a terminal a person can take over comes later.
+            interactive=False,
+            prompt=prompt,
+            system_prompt_append=system,
+            output_schema=dict(schema),
+            timeout_seconds=self._timeout,
+            authorize_tools=True,
+            metadata={**({SESSION_RUNNER_KEY: owner} if owner else {}), "push_branch": True},
+        )
+        stop = asyncio.Event()
+        run_task = asyncio.create_task(submit_waiting(self._runner, req, policy.authorize, stop, self._node_wait))
+        interrupted = await follow_run((self._runner,), run_task, req.run_id, caps, stop, self._poll)
+        try:
+            result = run_task.result()
+        except (NoEligibleRunnerError, NodeAffinityOfflineError) as exc:
+            raise NodeUnavailable(str(exc)) from None
+        except RunnerConnectionLostError as exc:
+            raise NodeUnavailable(f"lost the connection to {exc.runner_id or 'the node'} during the turn") from None
+        owned = f"{result.executor_session_id}@{result.runner_id}" if result.executor_session_id else native
+        if policy.deferred is not None and result.status == "interrupted" and not interrupted:
+            call, reason = policy.deferred
+            raise ToolDeferred(tool_name=call.tool_name, args=call.args, reason=reason, grants=policy.grants,
+                               native=owned, runner_id=result.runner_id)
+        if result.status == "interrupted":
+            raise RunCancelled(result.error_summary or "interrupted", telemetry=run_telemetry(result))
+        if result.status == "refused" and result.error_kind == "rate_limit":
+            raise NodeUnavailable(result.error_summary or "no node had a free slot")
+        if result.status != "succeeded":
+            raise RemoteDevError(f"development turn on {result.runner_id or 'the runner'} {result.status} "
+                                 f"({result.error_kind or 'unknown'}): {result.error_summary or ''}".strip())
+        ref = result.worktree_ref
+        if ref is None or not ref.branch or not ref.head_sha:
+            raise RemoteDevError(f"{result.runner_id} reported no branch and HEAD for {work_key}")
+        return RemoteTurn(runner_id=result.runner_id, report=result.structured_output, native=owned,
+                          branch=ref.branch, head=ref.head_sha, dirty=bool(ref.dirty))
+
+    async def reclaim(self, *, owner_scope: str, work_key: str, merged_head: str | None) -> ReclaimResult:
+        return await self._runner.reclaim_workspace(ReclaimRequest(
+            namespace=NAMESPACE, project_key=self._project_key, owner_scope=owner_scope, work_key=work_key,
+            merged_head_sha=merged_head,
+        ))
+
+
+def _owned_session(native: str | None) -> tuple[str | None, str | None]:
+    # A local session (no "@<runner>") cannot be resumed on a node; nor can a node's be resumed here.
+    if not native:
+        return None, None
+    bare, sep, owner = native.rpartition("@")
+    return (owner, bare) if sep and bare and owner else (None, None)
+
+
+def is_remote_session(native: str | None) -> bool:
+    return _owned_session(native)[0] is not None
+
+
+def _git(workdir: Path, *args: str, env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", *args], cwd=workdir, capture_output=True, text=True, check=False,
+                          env=dict(env) if env is not None else None)
+
+
+def local_branch(workdir: Path) -> str:
+    head = _git(workdir, "symbolic-ref", "--quiet", "--short", "HEAD")
+    if head.returncode != 0 or not head.stdout.strip():
+        raise RemoteDevError(f"the task worktree {workdir} is not on a branch")
+    return head.stdout.strip()
+
+
+def name_hint(branch: str) -> str:
+    # The node names its branch <namespace>/<hint>: the same name as the local branch where the node has it free.
+    return branch.removeprefix(f"{NAMESPACE}/")
+
+
+def _ancestor(workdir: Path, older: str, newer: str) -> bool:
+    return _git(workdir, "merge-base", "--is-ancestor", older, newer).returncode == 0
+
+
+def mirror(workdir: Path, *, remote: str, branch: str, head: str, base: str, runner_id: str) -> str:
+    # Brings the node's pushed head into the local task worktree. Returns what was done, for the task's log.
+    local = _git(workdir, "rev-parse", "HEAD").stdout.strip()
+    if local == head:
+        return "up to date"
+    fetched = _git(workdir, "fetch", "--quiet", remote, f"refs/heads/{branch}", env=remote_env(os.environ))
+    if fetched.returncode != 0 or _git(workdir, "cat-file", "-e", f"{head}^{{commit}}").returncode != 0:
+        raise RemoteDevError(f"cannot fetch {branch} ({head[:12]}) pushed by {runner_id}: "
+                             f"{(fetched.stderr or fetched.stdout).strip()[:300]}")
+    if _ancestor(workdir, head, local):
+        return "nothing new"
+    if _git(workdir, "status", "--porcelain").stdout.strip():
+        raise RemoteDevError(f"the local worktree {workdir} has uncommitted changes; {runner_id}'s commits were "
+                             "not taken in")
+    if _ancestor(workdir, local, head):
+        done = _git(workdir, "merge", "--ff-only", "--quiet", head)
+        how = "fast-forwarded"
+    elif _git(workdir, "rev-list", "--count", f"{base}..HEAD").stdout.strip() == "0":
+        # Nothing of the task here yet: the branch moves to the node's work, whatever base the node started from.
+        done = _git(workdir, "reset", "--keep", "--quiet", head)
+        how = "moved"
+    else:
+        # The delivery step committed here (base merge, version) and the node has not seen it.
+        done = _git(workdir, "merge", "--no-edit", "--quiet", "-m", f"Merge {branch} from {runner_id}", head)
+        how = "merged"
+        if done.returncode != 0:
+            _git(workdir, "merge", "--abort")
+    if done.returncode != 0:
+        raise RemoteDevError(f"cannot take in {branch} ({head[:12]}) from {runner_id}: "
+                             f"{(done.stderr or done.stdout).strip()[:300]}")
+    return f"{how} to {head[:12]}"

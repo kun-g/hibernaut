@@ -39,6 +39,20 @@ def test_parse_worker_service_config_multislot_and_validation(tmp_path: Path) ->
     assert cfg.tool_guard is workspace_write_refusal
     assert isinstance(cfg.drivers["sde"], OrcaCLIDriver)
 
+    # Hibernaut sends headless Runs only: an executor is headless unless it says otherwise, even on an Orca node.
+    headless = parse_worker_service_config(
+        {
+            "runner": {"runner_id": "mac-mini", "max_concurrent": 2, "readonly_only": False,
+                       "interactive_surface": "orca"},
+            "namespaces": {"hb": {"prefix": "hb", "allowed_caller": "hibernaut"}},
+            "projects": {"hibernaut": {"checkout_path": str(repo)}},
+            "relay": {"url": "ws://127.0.0.1:8791/ws/runner", "token_file": str(tok)},
+            "executors": {"sde": {"cli": "claude", "command": "/usr/bin/true"}},
+        },
+        base_dir=tmp_path,
+    )
+    assert not isinstance(headless.drivers["sde"], OrcaCLIDriver)
+
     with pytest.raises(ValueError, match="readonly_only = false"):
         parse_worker_service_config(
             {

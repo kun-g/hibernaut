@@ -46,6 +46,7 @@ from runner.worktree import (
     WorkspaceIsolationError,
     WorktreeManager,
     push_task_branch,
+    sync_task_branch,
     worktree_fingerprint,
 )
 
@@ -87,6 +88,11 @@ class _InFlightRun:
     authorizer: ToolAuthorizer | None = None
     hook_missing: bool = False
     grace_seconds: float = 2.0
+
+
+def _pushes_branch(req: RunRequest) -> bool:
+    # docs/runner.md §11: a writable Run that asks for its branch to be pushed first takes in the remote branch.
+    return not req.readonly and bool(req.metadata.get("push_branch"))
 
 
 def _tool_authorization_refusal(req: RunRequest, driver: CLIDriver, authorizer: ToolAuthorizer | None) -> str | None:
@@ -448,6 +454,13 @@ class RunnerDaemon:
                 )
         except (WorkspaceIsolationError, ChildEnvError) as exc:
             return self._refused(req, started_at, start_mono, "permission_denied", str(exc))
+        if _pushes_branch(req):
+            try:
+                behind = await _to_thread_to_completion(sync_task_branch, resolved.workdir, resolved.branch)
+            except ChildEnvError as exc:
+                return self._refused(req, started_at, start_mono, "permission_denied", str(exc))
+            if behind is not None:
+                return self._refused(req, started_at, start_mono, "tool_error", f"sync_branch: {behind}")
 
         pre_fp = await asyncio.to_thread(worktree_fingerprint, resolved.workdir) if req.readonly else None
         gate: ToolGate | None = None
@@ -601,11 +614,12 @@ class RunnerDaemon:
         final_wt_ref = resolved.ref
         # Only a request that asks for its branch to be pushed (docs/runner.md §11) reports the end-of-run ref; every
         # other Run keeps the ref it started from.
-        if not req.readonly and bool(req.metadata.get("push_branch")) and resolved.workdir.exists():
+        if _pushes_branch(req) and resolved.workdir.exists():
             final_wt_ref = await _to_thread_to_completion(
                 self._worktrees.snapshot_ref, req.work_key, resolved.branch, resolved.workdir
             )
-            if status == "succeeded":
+            # Uncommitted work is not pushed; worktree_ref.dirty tells the caller, which sends the CLI back to commit.
+            if status == "succeeded" and not final_wt_ref.dirty:
                 try:
                     push_out = await _to_thread_to_completion(
                         push_task_branch,
