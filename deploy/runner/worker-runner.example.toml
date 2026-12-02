@@ -1,0 +1,31 @@
+# Standalone writable multi-slot SDE Runner node (MBP / Mac Mini)
+# Start with: python3 -m runner.worker_service --config worker-runner.toml
+
+[runner]
+runner_id = "mac-mini"              # On your MBP use e.g. "my-mbp"
+max_concurrent = 2                  # Multi-slot concurrent writable SDE runs
+readonly_only = false               # Writable hb-* worktrees enabled
+worktree_backend = "orca"           # "orca" (macOS with Orca) or "git"
+interactive_surface = "orca"        # "orca" enables visible Orca terminal takeover; "none" for headless
+state_dir = "./runner-worker-state"
+logs_dir = "./runner-worker-logs"
+
+[namespaces.hb]
+prefix = "hb"
+allowed_callers = ["hibernaut"]
+
+[projects.hibernaut]
+checkout_path = "/Users/you/workspace/hibernaut"
+default_base_ref = "origin/main"
+
+[relay]
+# Direct TLS over private network (recommended for MBP + Mac Mini):
+url = "wss://hb-host.local:8791/ws/runner"
+token_file = "/Users/you/.config/hibernaut/mac-mini.token"   # chmod 0600, >= 32 chars
+ca_file = "/Users/you/.config/hibernaut/runner-ca.pem"
+
+[executors.sde]
+cli = "claude"
+command = "/Users/you/.local/bin/claude"
+interactive = true                  # Runs the CLI in an Orca terminal on this node (output goes to files; no takeover)
+idle_timeout_seconds = 300
