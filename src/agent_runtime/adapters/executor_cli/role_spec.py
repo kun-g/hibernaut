@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from agent_runtime.adapters.delivery.pr_delivery import DRIVERS, Driver
 from agent_runtime.adapters.executor_cli.role_skills import BUILTIN_SKILLS_DIR
 
 ROLE_FILE = "role.toml"
@@ -16,7 +17,8 @@ BUILTIN_ROLES = ("code-reviewer", "sde", "steward")
 Checkout = Literal["readonly", "worktree"]
 CHECKOUTS: tuple[Checkout, ...] = ("readonly", "worktree")
 ROLE_KEYS = frozenset({"description", "instructions", "tools", "denied_tools", "launch_tool", "report", "checkout",
-                       "interactive"})
+                       "interactive", "delivery", "delivery_instructions"})
+
 # Tools that write files; a read-only role may neither list them nor leave them out of denied_tools by accident.
 WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 # The only tools a role declared in [roles] may name. No shell: even git diff and git log write a file given --output.
@@ -56,6 +58,10 @@ class RoleSpec:
     interactive: bool = False
     # Shipped with Hibernaut; its code-run steps (review, delivery, the Steward toolbox) live in its own executor.
     builtin: bool = False
+    # Who calls the delivery tools (open_pr, wait_ci, merge): Hibernaut's code in its fixed order, or the agent itself.
+    delivery: Driver = "code"
+    # Instructions added for a session that calls the delivery tools itself (driver "agent").
+    delivery_instructions: tuple[Path, ...] = ()
 
 
 def default_launch_tool(role: str) -> str:
@@ -156,6 +162,15 @@ def parse_role_spec(name: str, raw: Mapping[str, Any], *, base_dir: Path, where:
     if not isinstance(launch_tool, str) or not launch_tool.strip():
         raise ValueError(f"{where}.launch_tool must be a non-empty string")
     tools, denied = _strings(where, raw, "tools"), _strings(where, raw, "denied_tools")
+    delivery = raw.get("delivery", "code")
+    if delivery not in DRIVERS:
+        raise ValueError(f"{where}.delivery must be one of {', '.join(DRIVERS)}")
+    delivering = tuple(_path(where, entry, base_dir) for entry in _strings(where, raw, "delivery_instructions"))
+    if (delivery != "code" or delivering) and not builtin:
+        raise ValueError(f"{where}.delivery: only the built-in sde delivers; a role declared in [roles] hands back a report")
+    for path in delivering:
+        if not path.is_file():
+            raise ValueError(f"{where}.delivery_instructions: no file at {path}")
     if not builtin:
         if checkout != "readonly":
             # Writing needs a task worktree, its lease and a delivery: only the built-in sde has them.
@@ -171,6 +186,7 @@ def parse_role_spec(name: str, raw: Mapping[str, Any], *, base_dir: Path, where:
     return RoleSpec(
         name=name, description=description.strip(), instructions=instructions, tools=tools, denied_tools=denied,
         launch_tool=launch_tool.strip(), report=report, checkout=checkout, interactive=interactive, builtin=builtin,
+        delivery=delivery, delivery_instructions=delivering,
     )
 
 

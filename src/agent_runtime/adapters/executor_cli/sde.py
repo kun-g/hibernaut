@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import secrets
 import sqlite3
 import subprocess
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -46,6 +47,7 @@ from agent_runtime.adapters.executor_cli.base_merge import (
     with_upstream,
     without_base,
 )
+from agent_runtime.adapters.delivery.pr_delivery import DELIVERY_TOOLS
 from agent_runtime.adapters.executor_cli.claude_code import (
     ClaudeCodeError,
     ClaudeCodeProfile,
@@ -54,6 +56,7 @@ from agent_runtime.adapters.executor_cli.claude_code import (
     run_claude_code,
     with_mcp_server,
 )
+from agent_runtime.adapters.executor_cli.delivery_tools import DELIVERY_SERVER, DeliveryToolbox, mcp_server
 from agent_runtime.adapters.executor_cli.handoff_mcp import schema_errors
 from agent_runtime.adapters.executor_cli.memory_access import MEMORY_TOOLS, MemoryAccess
 from agent_runtime.adapters.executor_cli.memory_mcp import SERVER_NAME as MEMORY_SERVER
@@ -99,6 +102,7 @@ from agent_runtime.adapters.executor_cli.project_guidance import (
     resolve_commit,
 )
 from agent_runtime.adapters.executor_cli.review_scope import merge_notes
+from agent_runtime.adapters.executor_cli.role_skills import render_skills
 from agent_runtime.adapters.executor_cli.role_spec import BUILTIN_ROLE_SPECS
 from agent_runtime.adapters.executor_cli.reviewer import (
     CODE_REVIEWER_ROLE,
@@ -230,6 +234,7 @@ def _role_args(schema: Mapping[str, Any]) -> tuple[str, ...]:
 
 _STANDALONE_DELIVERY = "- Before finishing, bump the project's version when the repository tracks one, commit on the current branch, push the branch, and open a pull request (or push updates to the branch's existing open pull request). When merging a pull request, delete the source branch (pass `--delete-branch`; if a git worktree blocks local branch deletion, ensure the remote branch is deleted without touching other worktrees). Never force-push (no --force, --force-with-lease, -f, or +refspec)."
 _MANAGED_DELIVERY = "- Commit on this branch. Hibernaut controls versioning and publication; do not bump, push, open or merge a PR yourself."
+_AGENT_DELIVERY = "- Commit on this branch. Hibernaut sets the version. Publish only with the hibernaut_delivery tools (open_pr, wait_ci, merge), and only in a delivery turn after the review passed; never bump the version, push, open or merge a PR another way."
 
 # Program-owned contract; the development method itself comes from the role skill.
 _SDE_CONTRACT = """You are sde, Hibernaut's software development engineer. Implement the task in the task message in the current git worktree.
@@ -387,6 +392,8 @@ class _State:
     node_head: str = ""
     tool_defer: dict[str, Any] = field(default_factory=_no_project)
     tool_access: dict[str, Any] = field(default_factory=_no_project)
+    # The capability of this session's delivery tools (driver "agent"), fixed at its first launch.
+    delivery_token: str = ""
 
     def fields(self) -> dict[str, Any]:
         return {f: getattr(self, f) for f in self.__slots__}
@@ -609,6 +616,12 @@ class SDEExecutor:
         self._terminal = terminal
         # None: the task ends with local commits. Otherwise Hibernaut's delivery step publishes the change.
         self._delivery = delivery
+        # The developer session calls the delivery tools itself (driver "agent"); not for work on a runner node, whose
+        # session cannot reach this host's tools.
+        self._agent_delivery = (
+            delivery is not None and delivery.config.open_pr and remote is None
+            and (delivery.config.driver or _SPEC.delivery) == "agent"
+        )
         # Reports live exchanges with this task's developer (an independent reviewer); they keep its terminal open.
         self._live_peers = live_peers
         # None: development turns run here. Otherwise on a writable Runner node; review and delivery stay here.
@@ -1050,7 +1063,7 @@ class SDEExecutor:
         if self._terminal is not None and state.work_key:
             parts.append(_reviewer_channel(self._peer_reviewer, state.work_key))
         if self._delivery is not None:
-            parts.append(self._delivery.instructions())
+            parts.append(self._delivery.instructions(agent=self._agent_delivery))
         guidance, selection = await self._guidance(state)
         selected = guidance.select(selection)
         text = await asyncio.to_thread(guidance.render, selected, selection)
@@ -1102,8 +1115,11 @@ class SDEExecutor:
     ) -> tuple[dict[str, Any], str | None]:
         p = self._profile
         managed = self._delivery is not None
-        contract = _SDE_CONTRACT.format(delivery_rule=_MANAGED_DELIVERY if managed else _STANDALONE_DELIVERY)
+        rule = _AGENT_DELIVERY if self._agent_delivery else _MANAGED_DELIVERY if managed else _STANDALONE_DELIVERY
+        contract = _SDE_CONTRACT.format(delivery_rule=rule)
         system = role_system_prompt(p, role=SDE_ROLE, contract=contract)
+        if self._agent_delivery:
+            system = f"{system}\n\n{render_skills(_SPEC.delivery_instructions)}"
         schema = ATTEMPT_SCHEMA if state.attempt_goal else SDE_SCHEMA
         if self._remote is not None:
             return await self._develop_remote(self._remote, native, state, prompt, system, schema, caps)
@@ -1120,6 +1136,10 @@ class SDEExecutor:
             args = with_mcp_server(args, MEMORY_SERVER, server, MEMORY_TOOLS)
         elif state.memory_note:
             prompt = prompt.replace(f"{state.memory_note}\n\n", "", 1)
+        if self._agent_delivery:
+            # From the first turn on: a live interactive session keeps the servers it was started with.
+            state.delivery_token = state.delivery_token or secrets.token_urlsafe(32)
+            args = with_mcp_server(args, DELIVERY_SERVER, mcp_server(session_id, state.delivery_token), DELIVERY_TOOLS)
         if self._terminal is not None:
             # Fix rounds and later events continue the task's conversation: its live terminal, else --resume.
             resumable: dict[str, Any] = (
@@ -1670,6 +1690,23 @@ class SDEExecutor:
         state.review_status, state.review_note = review, note
         if self._delivery is None:
             return self._deliver(session_id, native, state)
+        if self._agent_delivery:
+            return await self._agent_deliver(session_id, native, state, caps, approved=approved, progress=progress)
+        return await self._code_deliver(session_id, native, state, caps, approved=approved, progress=progress)
+
+    async def _code_deliver(
+        self,
+        session_id: str,
+        native: str | None,
+        state: _State,
+        caps: RunCapabilities,
+        *,
+        approved: frozenset[str] = frozenset(),
+        progress: _Progress | None = None,
+    ) -> RunOutcome:
+        # Hibernaut's code calls the delivery tools in their fixed order (PRDelivery.deliver).
+        assert self._delivery is not None
+        review = state.review_status
         if progress is not None:
             progress.phase("deliver", state, native, approved=approved)
         request = DeliveryRequest(
@@ -1730,6 +1767,191 @@ class SDEExecutor:
             exit_note = "\n".join(n for n in (exit_note, await self._reclaim_remote(state, record)) if n)
         return self._deliver(session_id, native, state, record, exit_note=exit_note)
 
+    # --- driver "agent": the developer session calls the delivery tools; they hold the gates ---
+
+    async def _agent_deliver(
+        self,
+        session_id: str,
+        native: str | None,
+        state: _State,
+        caps: RunCapabilities,
+        *,
+        approved: frozenset[str] = frozenset(),
+        progress: _Progress | None = None,
+    ) -> RunOutcome:
+        delivery = self._delivery
+        assert delivery is not None
+        entry = state.stage
+        decision = caps.permissions.check(_SPEC.launch_tool, {**self._launch_args(), "workdir": state.workdir})
+        if decision.action == "block":
+            return self._stopped(session_id, native, state, f"launch blocked: {decision.reason}")
+        if decision.action != "allow" or isinstance(self._terminal, TerminalUnavailable):
+            # A delivery turn is no new task to ask about: where a launch would wait, the code order delivers.
+            why = decision.reason if decision.action != "allow" else "no terminal for the developer session"
+            return await self._code_instead(session_id, native, state, caps, approved, progress,
+                                            f"no delivery turn ({why}); delivered in code order")
+        if progress is not None:
+            progress.phase("deliver", state, native, approved=approved)
+        state.delivery_token = state.delivery_token or secrets.token_urlsafe(32)
+        toolbox = DeliveryToolbox(
+            delivery, self._delivery_request(state, session_id), token=state.delivery_token,
+            permissions=caps.permissions, approved=approved, is_interrupted=caps.is_interrupted,
+            should_detach=progress.run.should_detach if progress is not None else _stays,
+            unreviewed=lambda base: self._unreviewed(state, base),
+        )
+        prompt = self._delivery_prompt_turn(state, entry, approved)
+        try:
+            async with toolbox.serve(session_id):
+                report, native = await self._develop(session_id, native, state, prompt, caps, progress)
+        except ClaudeCodeError as exc:
+            if toolbox.stopped is not None:
+                raise toolbox.stopped from exc
+            # The tools record every step, so the code order continues from wherever the turn left the delivery.
+            return await self._code_instead(session_id, native, state, caps, approved, progress,
+                                            f"the delivery turn failed ({exc}); delivered in code order")
+        if toolbox.stopped is not None:
+            raise toolbox.stopped
+        work_key = self._work_key(state)
+        await asyncio.to_thread(delivery.add_history, work_key,
+                                "delivery turn: " + (", ".join(toolbox.calls) or "no delivery call"))
+        state.attempt_records = report.get("attempt_records", state.attempt_records)
+        if report["status"] == "needs_input":
+            state.stage, state.reason = "needs_input", report["question"]
+            state.decision = report["decision"]
+            state.question_escalated = False
+            return self._suspend(session_id, native, state)
+        record = await asyncio.to_thread(delivery.record, work_key)
+        unfinished, check = await asyncio.to_thread(self._unfinished, state)
+        dirty = bool(check is not None and check.changes)
+        changed = "" if dirty else await asyncio.to_thread(self._unreviewed, state, record.base_sha)
+        if dirty or changed:
+            return await self._delivery_fix(session_id, native, state, caps, report, record,
+                                            unfinished if dirty else "", changed, progress)
+        if toolbox.waiting is not None and record.state != "merged":
+            wait = toolbox.waiting
+            state.stage, state.reason = "delivery_wait", str(wait)
+            state.delivery_wait_seconds = math.ceil(wait.remaining)
+            state.delivery_approval = next(iter(approved), "")
+            state.delivery_granted = sorted(approved)
+            return self._suspend(session_id, native, state, request_id=wait.request_id)
+        if not toolbox.calls:
+            # A session started before the project switched on has no delivery tools; one that ignored them gets no
+            # other way to publish.
+            return await self._code_instead(session_id, native, state, caps, approved, progress,
+                                            "the developer made no delivery call; delivered in code order")
+        if self._attempts is not None:
+            await asyncio.to_thread(self._attempts.delivered, session_id, record.pr_url, record.pushed_sha)
+        if record.problem:
+            if record.transient and state.delivery_retries < len(_DELIVERY_RETRY_MINUTES):
+                state.delivery_retries += 1
+                state.stage, state.reason, state.delivery_approval = "delivery_retry", record.problem, ""
+                state.delivery_granted = []
+                return self._suspend(session_id, native, state)
+            reason = record.problem
+            if record.handback:
+                reason += f"\nThe developer ended the delivery turn without fixing it: {report['summary']}"
+            state.stage, state.reason, state.delivery_approval = "delivery_pending", reason, record.approval
+            state.ask, state.delivery_granted = record.approval_ask, sorted(approved)
+            return self._suspend(session_id, native, state)
+        state.delivery_retries = 0
+        state.delivery_approval, state.delivery_granted = "", []
+        exit_note = await self._exit_terminal(session_id, native, state, record)
+        return self._deliver(session_id, native, state, record, exit_note=exit_note)
+
+    async def _code_instead(
+        self, session_id: str, native: str | None, state: _State, caps: RunCapabilities, approved: frozenset[str],
+        progress: _Progress | None, why: str,
+    ) -> RunOutcome:
+        assert self._delivery is not None
+        await asyncio.to_thread(self._delivery.add_history, self._work_key(state), why)
+        return await self._code_deliver(session_id, native, state, caps, approved=approved, progress=progress)
+
+    async def _delivery_fix(
+        self, session_id: str, native: str | None, state: _State, caps: RunCapabilities, report: Mapping[str, Any],
+        record: DeliveryRecord, unfinished: str, changed: str, progress: _Progress | None,
+    ) -> RunOutcome:
+        # The developer changed the branch in its delivery turn (a CI failure or conflict it fixed): the change is
+        # its report's, and it is reviewed before any tool publishes it.
+        assert self._delivery is not None
+        state.summary, state.test_evidence = report["summary"], report["test_evidence"]
+        state.change_kind = report["change_kind"] or state.change_kind
+        state.change_rationale = report["change_rationale"] or state.change_rationale
+        state.pr_comment = report.get("pr_comment", "") or state.pr_comment
+        state.code_change = True
+        limit = self._delivery.config.max_handbacks
+        if state.handbacks >= limit:
+            state.stage, state.delivery_approval, state.delivery_granted = "delivery_pending", "", []
+            state.reason = (f"the developer changed the branch during delivery again ({unfinished or changed}); handed "
+                            f"back to the developer {state.handbacks} time(s) already (limit {limit}); a person "
+                            "decides now")
+            return self._suspend(session_id, native, state)
+        handback = record.handback or {"kind": "agent", "base_sha": record.base_sha,
+                                       "base": f"{self._delivery.config.remote}/{self._delivery.config.base_branch}"}
+        await self._note_handback(state, handback, limit, "fixed by the developer in its delivery turn")
+        state.delivery_retries = 0
+        state.delivery_approval, state.delivery_granted = "", []
+        state.stage = "develop"
+        state.nudged = bool(unfinished)
+        prompt = _unfinished_prompt(unfinished) if unfinished else None
+        return await self._run(session_id, native, state, caps, prompt, progress=progress)
+
+    def _delivery_request(self, state: _State, session_id: str) -> DeliveryRequest:
+        # resume_wait stays off: every open_pr the developer calls prepares and confirms the PR afresh.
+        return DeliveryRequest(
+            work_key=self._work_key(state), workdir=Path(state.workdir),
+            title=state.title or _first_line(state.requirements), summary=state.summary,
+            test_evidence=state.test_evidence, change_kind=state.change_kind, rationale=state.change_rationale,
+            review=state.review_status,
+            review_detail="\n\n".join(["; ".join([self._review_status(state), *state.history]),
+                                       *self._reviewers(session_id)]),
+            issue=state.issue, followups=tuple(state.review_notes), pr_comment=state.pr_comment,
+            inbox_id=state.inbox_id, session_id=session_id,
+        )
+
+    def _unreviewed(self, state: _State, base_sha: str) -> str:
+        # What the branch has that the passed review did not see; "" when nothing (the delivery step's own base merge
+        # and version do not count) or when no review passed to compare with.
+        if state.review_status != "pass" or not state.reviewed_snapshot:
+            return ""
+        workdir = Path(state.workdir)
+        try:
+            now = worktree_fingerprint(workdir)
+            reviewed_tree, tree = state.reviewed_snapshot.split(":", 1)[1], now.split(":", 1)[1]
+            if tree == reviewed_tree or (base_sha and self._delivered_snapshot(state, base_sha) == now):
+                return ""
+            paths = changed_paths(workdir, reviewed_tree, tree)
+        except (ReviewAborted, ValueError, OSError) as exc:
+            return f"the worktree cannot be compared with the reviewed one: {exc}"
+        shown = ", ".join(paths[:10]) + (f" and {len(paths) - 10} more" if len(paths) > 10 else "")
+        return f"{shown or 'the merge with the base'} differ from what the review passed"
+
+    def _delivery_prompt_turn(self, state: _State, entry: str, approved: frozenset[str]) -> str:
+        record = self._record(state) or DeliveryRecord()
+        if entry == "delivery_wait":
+            head = ("## Delivery: GitHub reported on the pull request, or the wait ran out\n"
+                    "Continue the delivery: call wait_ci, then merge once CI passed.")
+        elif entry == "delivery_pending":
+            granted = ", ".join(sorted(approved)) or "retrying the delivery"
+            head = (f"## Delivery: approved ({granted})\nIt stopped at: {state.reason}\n"
+                    "Continue the delivery from there; the tool that waited for the approval now passes its gate.")
+        elif entry == "delivery_retry":
+            head = (f"## Delivery: retry\nThe last delivery call failed on a remote error: {state.reason}\n"
+                    "Continue the delivery from where it stopped.")
+        else:
+            passed = {"pass": "The independent review passed", "off": "This task is delivered without review"}.get(
+                state.review_status, f"The review did not pass ({state.review_note}); merging stays closed")
+            head = f"## Delivery turn\n{passed}. Deliver it now: open_pr, then wait_ci, then merge."
+        lines = [head, "",
+                 "Use only the hibernaut_delivery tools (mcp__hibernaut_delivery__open_pr, wait_ci, merge); \"Delivering "
+                 "with the tools\" in your instructions says how to read their answers. When the delivery is merged, "
+                 "waits, or a gate holds it, end the turn and report done with a summary of what the tools answered "
+                 "(test_evidence: the checks you ran this turn, or the tools' answers)."]
+        if record.pr_url:
+            lines += ["", f"Delivery so far: {record.state}, {record.pr_url}, head {record.head_sha[:12]}"]
+            if record.ci:
+                lines.append(f"CI: {record.ci}")
+        return "\n".join(lines)
+
     async def _reclaim_remote(self, state: _State, record: DeliveryRecord) -> str:
         # The node's worktree goes once the PR is merged. The node never pushes, so its gate cannot see its HEAD on a
         # remote; this host vouches for it when the merged head holds the node HEAD it took in.
@@ -1752,10 +1974,14 @@ class SDEExecutor:
         limit: int, progress: _Progress | None = None,
     ) -> RunOutcome:
         # Same developer session, branch and worktree; the fix is reviewed (as a delta) and delivery runs again.
+        await self._note_handback(state, handback, limit, "handed back to the developer")
+        return await self._run(session_id, native, state, caps, _handback_prompt(handback), progress=progress)
+
+    async def _note_handback(self, state: _State, handback: Mapping[str, Any], limit: int, how: str) -> None:
+        # What a delivery problem the developer fixes leaves for the next review: it sees only the fix.
         state.handbacks += 1
         what = _handback_summary(handback)
-        state.handback_log.append(f"Delivery hand-back {state.handbacks} of {limit}: {what}; "
-                                  "handed back to the developer")
+        state.handback_log.append(f"Delivery hand-back {state.handbacks} of {limit}: {what}; {how}")
         state.rounds = 0
         if state.review_status == "pass":
             state.recheck = what
@@ -1765,7 +1991,6 @@ class SDEExecutor:
                 state.handback["files"] = list(_strs(handback.get("files")))
             else:
                 state.reviewed_snapshot = await asyncio.to_thread(self._delivered_snapshot, state, base_sha)
-        return await self._run(session_id, native, state, caps, _handback_prompt(handback), progress=progress)
 
     async def _exit_terminal(self, session_id: str, native: str | None, state: _State, record: DeliveryRecord) -> str:
         notes = [await self._exit_dev_terminal(session_id, native, state, record),
@@ -2014,6 +2239,8 @@ def _handback_summary(handback: Mapping[str, Any]) -> str:
         return f"merging {base} conflicts in {', '.join(_strs(handback.get('files'))) or '(unknown files)'}"
     if handback.get("kind") == "ci":
         return f"CI failed on {str(handback.get('head', ''))[:12]} ({', '.join(n for n, _ in _ci_links(handback)) or 'unknown'})"
+    if handback.get("kind") == "agent":
+        return "the developer changed the branch in its delivery turn"
     return f"repository checks failed on {str(handback.get('head', ''))[:12]} with {base} merged"
 
 
