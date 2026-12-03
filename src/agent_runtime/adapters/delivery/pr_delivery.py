@@ -754,14 +754,13 @@ class PRDelivery:
         self, tool: str, req: DeliveryRequest, rec: DeliveryRecord, permissions: PermissionPort,
         approved: frozenset[str],
     ) -> bool:
-        if tool in approved:
-            return True
         cfg = self._config
         decision = permissions.check(tool, {
             "repo": cfg.repo, "remote": cfg.remote, "base": cfg.base_branch, "work_key": req.work_key,
             "workdir": str(req.workdir), "branch": rec.branch, "pr": rec.pr_url, "review": req.review,
         })
-        if decision.action == "allow":
+        # An approval answers a wait, never a block: a gate tightened since then still holds.
+        if decision.action == "allow" or (decision.action == "defer" and tool in approved):
             return True
         if decision.action == "defer":
             rec.approval, rec.approval_ask = tool, decision.ask

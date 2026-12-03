@@ -1242,15 +1242,15 @@ class SDEExecutor:
                     # Interactive work never falls back to a background run.
                     state.stage, state.reason, state.pending_prompt = "terminal_pending", self._terminal.reason, prompt
                     return self._suspend(session_id, native, state)
-                # Every developer launch passes the gate, fix rounds included; an approved deferral runs once.
-                if not approved_launch:
-                    decision = caps.permissions.check("sde.launch", {**self._launch_args(), "workdir": state.workdir})
-                    if decision.action == "block":
-                        return self._stopped(session_id, native, state, f"launch blocked: {decision.reason}")
-                    if decision.action == "defer":
-                        state.stage, state.reason, state.pending_prompt = "launch_pending", decision.reason, prompt
-                        state.ask = decision.ask
-                        return self._suspend(session_id, native, state)
+                # Every developer launch passes the gate, fix rounds included; an approved deferral runs once, and an
+                # approval never lifts a block that came after it.
+                decision = caps.permissions.check("sde.launch", {**self._launch_args(), "workdir": state.workdir})
+                if decision.action == "block":
+                    return self._stopped(session_id, native, state, f"launch blocked: {decision.reason}")
+                if decision.action == "defer" and not approved_launch:
+                    state.stage, state.reason, state.pending_prompt = "launch_pending", decision.reason, prompt
+                    state.ask = decision.ask
+                    return self._suspend(session_id, native, state)
                 approved_launch = False
                 state.pending_prompt = ""
                 if progress is not None:
@@ -1702,6 +1702,7 @@ class SDEExecutor:
             if record.transient and state.delivery_retries < len(_DELIVERY_RETRY_MINUTES):
                 state.delivery_retries += 1
                 state.stage, state.reason, state.delivery_approval = "delivery_retry", record.problem, ""
+                state.delivery_granted = []
                 return self._suspend(session_id, native, state)
             if record.handback and state.handbacks < limit:
                 state.delivery_retries = 0

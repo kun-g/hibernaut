@@ -104,7 +104,8 @@ class AutoModePermissionAdapter:
     WAITLESS_TOOLS: frozenset[str] = frozenset(
         {
             "code_reviewer.launch",
-            "steward.launch",
+            # Asks again on every resume, so an answer never lets it through.
+            "orca.agent.launch",
             "runner.protocol_check.launch",
             "memory_search",
             "memory_read",

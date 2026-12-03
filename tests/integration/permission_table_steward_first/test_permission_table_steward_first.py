@@ -140,3 +140,30 @@ class TestStewardFirst(SDEDeliveryCase):
         assert isinstance(stopped, Emit), stopped
         self.assertIn("no launches", stopped.messages[0])
         self.assertEqual(self.calls(), [])
+
+    async def test_an_approval_never_lifts_a_block_that_came_after_it(self):
+        self.set_plan(sde=[dev({"calc.py": "x = 1\n"})])
+        self.caps.permissions = gate(LAUNCH, "steward")
+        executor = self.executor(review=False, delivery=self.delivery())
+        asked = await self.first(executor)
+        card = await executor.execute([advice(asked, "escalate", "不可撤回。", recommendation="批准")],
+                                      self.resume(asked), self.caps)
+        assert isinstance(card, Suspend), card
+        self.caps.permissions = InMemoryPermission({LAUNCH: PermissionDecision("block", "no launches")})
+        stopped = await executor.execute([event({"approval_request_id": card.request_id, "approved": True})],
+                                         self.resume(card), self.caps)
+        assert isinstance(stopped, Emit), stopped
+        self.assertIn("launch blocked: no launches", stopped.messages[0])
+        self.assertEqual(self.calls(), [])
+
+    async def test_an_approved_delivery_gate_blocked_meanwhile_is_not_used(self):
+        self.set_plan(sde=[dev({"calc.py": "x = 1\n"})])
+        self.caps.permissions = gate(OPEN_PR_TOOL, "person")
+        executor = self.executor(review=False, delivery=self.delivery())
+        asked = await self.first(executor)
+        self.caps.permissions = InMemoryPermission({OPEN_PR_TOOL: PermissionDecision("block", "no PRs")})
+        done = await executor.execute([event({"approval_request_id": asked.request_id, "approved": True})],
+                                      self.resume(asked), self.caps)
+        assert isinstance(done, Emit), done
+        self.assertIn("delivery.open_pr blocked: no PRs", done.messages[0])
+        self.assertNotIn("pr_open", done.messages[0])
