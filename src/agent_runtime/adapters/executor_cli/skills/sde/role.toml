@@ -6,6 +6,11 @@ checkout = "worktree"
 interactive = true
 launch_tool = "sde.launch"
 report = "report.schema.json"
+# Who calls the delivery tools once the review passed: "code" runs open_pr, wait_ci and merge in Hibernaut's fixed
+# order; "agent" gives the developer session a delivery turn with them, and delivery_instructions say how to judge
+# their answers. The tools hold the gates either way. [projects.<p>.delivery] driver overrides this for one project.
+delivery = "code"
+delivery_instructions = ["DELIVERING.md"]
 tools = ["Read", "Grep", "Glob", "Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"]
 # Force-pushing rewrites shared branch history; a reviewer is its own task, never a subagent the developer starts.
 denied_tools = [
