@@ -415,6 +415,9 @@ max_handbacks = 2               # 默认 2：合入主干出现版本号以外�
 close_terminal = true           # 默认 true：PR 交付已核实，或确认无需改动、无新提交且工作树干净时，退出可续接的 SDE 终端；有待处理工作或在线评审交流时保留。显式 false 可保留终端
 delete_branch = true            # 默认 true：PR 合并后删除远端源分支（不强推；已不存在算成功），worktree 回收时一并删除本地分支；false 则都保留
 issue_link = "refs"             # 任务来自 GitHub Issue 时 PR 正文开头的一行：closes = `Closes #<n>`（合并进默认分支后关闭 Issue）；refs = `Refs #<n>`（只关联，Issue 保持打开）；none = 不写。跨仓库写 <owner>/<repo>#<n>
+# driver = "agent"              # 不写 = sde 角色数据的默认（skills/sde/role.toml delivery = "code"）：评审通过后由代码按固定顺序调 open_pr → wait_ci → merge。
+#                                # "agent"：评审通过后给 SDE 会话一轮交付，由它自己调这三个工具（hibernaut_delivery MCP），CI 失败、冲突由它判断修复，修完照样过增量评审；
+#                                # 关卡不变（评审通过、当前 head 的 CI 绿、权限表档位都在工具里）。没开 open_pr、或开发轮在 runner 节点上时仍按代码顺序
 # PR 合并后任务自动结案：会话关闭并按回收门禁回收 worktree，被门禁拒绝时只发一条说明原因的通知
 # git / gh 由宿主机自己的凭据（gh auth login、git credential helper、SSH agent）或下面的可信包装命令认证；
 # Hibernaut 调用前剥离 GH_TOKEN / GITHUB_TOKEN 等变量，进程里不持有 token。
