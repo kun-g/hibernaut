@@ -18,6 +18,7 @@ def test_slots_exclude_previous_process_crash_and_finished_receipts(tmp_path, mo
             return birth
         return f"80 python -m agent_runtime.app.autonomous_node --config {path}"
     monkeypatch.setattr(fleet_probe.subprocess, "check_output", output)
+    monkeypatch.setattr(fleet_probe, "_node_pid", lambda path, state: 80)
     monkeypatch.setattr(fleet_probe, "_names", lambda *args: ["client:33->hub:8790"])
     with closing(sqlite3.connect(tmp_path / "autonomous_workspaces.db")) as db:
         db.execute("CREATE TABLE autonomous_receipts(result)")

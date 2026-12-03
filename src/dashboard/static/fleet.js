@@ -45,12 +45,15 @@ function reclaimText(hub) {
 function hubCard(fleet) {
   const h = fleet.hub, fresh = observed(h);
   const pid = n => !fresh || n == null ? "未知" : n === 0 ? "未运行" : "PID " + n;
+  const business = k => fresh && h.checks?.hb_db === "ok" ? esc(h.business?.[k] ?? "—") : "—";
   const ready = !fresh || h.reachable == null ? "未知" : h.reachable ? "TCP 可达" : "不可达";
   return `<div class="svc-card"><div class="svc-head"><div class="svc-title">Hibernaut <span class="svc-tag">${esc(h.name || "主控")}</span></div>${healthBadge(h)}</div>
     <div class="svc-kv">
       <div class="kv-item"><span class="kv-label">主控 HTTP</span><span class="kv-val">${ready} · ${pid(h.pid)}</span></div>
       <div class="kv-item"><span class="kv-label">监督进程 / ccpeer</span><span class="kv-val">${pid(h.supervisor)} / ${pid(h.ccpeer)}</span></div>
-    </div><div class="svc-foot"><span>${reclaimText(h)}</span><a href="/details#fleet" onclick="goDetails('fleet');return false">详情 →</a></div></div>`;
+      <div class="kv-item"><span class="kv-label">待处理事件 / 待审批</span><span class="kv-val">${business("pending_events")} / ${business("pending_approvals")}</span></div>
+      <div class="kv-item"><span class="kv-label">失败事件 / 发送失败</span><span class="kv-val">${business("failed_events")} / ${business("failed_outbox")}</span></div>
+    </div><div class="svc-foot"><small>主控观测 · ${esc(fmtTime(h.observed_at))}</small><a href="/details#fleet" onclick="goDetails('fleet');return false">详情 →</a></div></div>`;
 }
 
 function renderFleet(fleet) {
@@ -67,7 +70,7 @@ function renderFleet(fleet) {
       return `<div class="fleet-node"><div class="svc-head"><b>${esc(n.id || n.name)}</b>${pill(status, color)}</div>
         <div class="svc-foot"><span>${status === "在线" ? esc(n.used ?? "—") : "—"} / ${observed(n) ? esc(n.capacity ?? "—") : "—"} 槽</span><small>${esc(fmtTime(n.observed_at))}</small></div></div>`;
     }).join("") || '<div class="empty">未配置节点观测源</div>'}</div></div>`;
-  overview.innerHTML = panel + `<div class="fleet-note">${healthBadge(h)} <span>${reclaimText(h)}</span>
+  overview.innerHTML = panel + `<div class="fleet-note"><span>${reclaimText(h)}</span>
     <a href="/details#fleet" onclick="goDetails('fleet');return false">查看工作区 →</a></div>`;
   const r = observed(h) ? h.reclaim : null;
   const labels = {failed_events: "失败事件", pending_events: "待处理事件", pending_approvals: "待审批", failed_outbox: "发送失败", failed_runs_24h: "24 小时失败 Run"};
@@ -79,7 +82,7 @@ function renderFleet(fleet) {
       <div class="tbl-scroll"><table><thead><tr><th>工作区</th><th>原节点</th><th>回收状态</th><th>主控保全引用</th><th>更新时间</th></tr></thead>
       <tbody>${r?.rows.length ? r.rows.map(row => {
         const stage = row.lease_blocked ? "读写租约阻塞" : row.status === "reclaimed" ? "已回收" :
-          row.status === "active" ? "任务持有" : ({offline:"待节点上线", blocked:"回收受阻", retry:"等待重试"}[row.retry] || "待回收");
+          row.status === "active" ? "任务持有" : ({offline:"待节点上线", blocked:"回收受阻", retry:"等待重试", hub_save_failed:"主控保全待重试", node_save_failed:"节点保全受阻"}[row.retry] || "待回收");
         return `<tr><td class="cell-wrap">${esc(row.work_key)}</td><td>${esc(row.runner_id)}</td><td>${pill(stage, row.status === "pending" ? "amber" : "gray")}</td>
           <td class="cell-wrap mono">${esc(row.kept_ref || (row.already_pushed ? "提交已在远端" : "—"))}</td><td>${esc(fmtTime(row.updated_at))}</td></tr>`;
       }).join("") : `<tr><td colspan="5" class="empty">${r ? "暂无自治工作区记录" : "回收账本不可用"}</td></tr>`}</tbody></table></div>

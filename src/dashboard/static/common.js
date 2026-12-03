@@ -115,14 +115,16 @@ function startPolling(onSnapshot) {
   let busy = false, previous = null, freshness = "";
   function paint(data) {
     const hub = data.fleet?.hub;
+    const complete = observed(hub) && hub.reachable && hub.reclaim && data.fleet.nodes.length > 0
+      && data.fleet.nodes.every(n => fleetNodeState(n, hub) === "在线" && Number.isInteger(n.used) && Number.isInteger(n.capacity));
     const healthy = data.fleet
-      ? observed(hub) && hub.health === "ok" && hub.reachable && data.fleet.nodes.every(n => fleetNodeState(n, hub) === "在线")
+      ? complete && hub.health === "ok"
       : Boolean(data.hb.daemon);
     const allOk = data.sb.health?.ok && data.tb.health?.ok && healthy;
     const dot = document.getElementById("liveDot");
     dot.classList.toggle("err", !allOk);
-    dot.classList.toggle("warn", !allOk && hub?.health === "degraded" && observed(hub) && hub.reachable
-      && data.sb.health?.ok && data.tb.health?.ok && data.fleet.nodes.every(n => fleetNodeState(n, hub) === "在线"));
+    dot.classList.toggle("warn", !allOk && hub?.health === "degraded" && complete
+      && data.sb.health?.ok && data.tb.health?.ok);
     onSnapshot(data);
   }
   setInterval(() => {

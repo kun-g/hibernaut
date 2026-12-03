@@ -29,6 +29,8 @@ def _names(pid: int, *filters: str) -> list[str] | None:
 
 def _db(path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+    deadline = time.monotonic() + 1
+    conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -49,6 +51,8 @@ def reclaim_summary(path: Path) -> dict[str, Any]:
             f"({blocked}) AS lease_blocked, (status='reclaimed' AND result LIKE '%nothing missing from the remote%') "
             f"AS already_pushed, CASE WHEN status='pending' THEN "
             f"CASE WHEN result='' THEN 'waiting' WHEN result LIKE '%runner_offline%' THEN 'offline' "
+            "WHEN result LIKE 'not kept here (%' THEN 'hub_save_failed' "
+            "WHEN result LIKE 'blocked (%): leftovers not saved:%' THEN 'node_save_failed' "
             f"WHEN result LIKE 'blocked%' THEN 'blocked' ELSE 'retry' END END AS retry {where} "
             "ORDER BY (status='pending') DESC, updated_at DESC, owner_scope, work_key LIMIT 50"
         )
@@ -121,27 +125,49 @@ def controller(path: Path) -> dict[str, Any]:
             "registered": list(runner.get("nodes", {})), "links": links}
 
 
+def _node_pid(path: Path, state: Path) -> int | None:
+    # A host may have several node identities. Only the process holding this state lock
+    # with this config owns these receipts and this relay connection.
+    lock = state / "runner.lock"
+    if not lock.exists():
+        return None
+    found = subprocess.run(["lsof", "-t", str(lock)], capture_output=True, text=True, timeout=4, check=False)
+    if found.returncode == 1 and not found.stderr and not found.stdout:
+        return 0
+    if found.returncode or not found.stdout.strip().isdigit():
+        return None
+    pid = int(found.stdout.strip())
+    cmd = subprocess.check_output(["ps", "-p", str(pid), "-o", "args="], text=True, timeout=3).strip()
+    _, marker, arg = cmd.partition(" -m agent_runtime.app.autonomous_node --config")
+    if not marker or not arg.startswith((" ", "=")):
+        return None
+    actual = Path(arg[1:]).expanduser()
+    if not actual.is_absolute():
+        dirs = _names(pid, "-d", "cwd")
+        if not dirs or len(dirs) != 1:
+            return None
+        actual = Path(dirs[0]) / actual
+    return pid if actual.resolve() == path else None
+
+
 def node(path: Path) -> dict[str, Any]:
     config = tomllib.loads(path.read_text())
     runner = config["runner"]
     state = (path.parent / Path(runner["state_dir"]).expanduser()).resolve()
     result: dict[str, Any] = {"id": runner["runner_id"], "capacity": runner.get("max_concurrent"),
                               "used": None, "links": None}
-    # Match the exact config used by this process, even when other runners share the host and relay port.
-    ps = subprocess.check_output(["ps", "-eo", "pid=,args="], text=True, timeout=3)
-    suffix = f" -m agent_runtime.app.autonomous_node --config {path}"
-    pids = [int(line.split()[0]) for line in ps.splitlines() if line.endswith(suffix)]
-    if not pids:
+    pid = _node_pid(path, state)
+    if pid == 0:
         return {**result, "links": []}
-    if len(pids) != 1:
+    if pid is None:
         return result
     relay = urlsplit(str(config["relay"]["url"]))
-    links = _names(pids[0], f"-iTCP:{relay.port or (443 if relay.scheme == 'wss' else 80)}", "-sTCP:ESTABLISHED")
+    links = _names(pid, f"-iTCP:{relay.port or (443 if relay.scheme == 'wss' else 80)}", "-sTCP:ESTABLISHED")
     result["links"] = links
     # Only unfinished receipts from this process lifetime represent current work. A crash
     # leaves the same marker on disk. ps reports start time to the second, so ties are unknown.
     try:
-        birth = subprocess.check_output(["ps", "-p", str(pids[0]), "-o", "lstart="],
+        birth = subprocess.check_output(["ps", "-p", str(pid), "-o", "lstart="],
                                        env={**os.environ, "LC_ALL": "C"}, text=True, timeout=3).strip()
         started = time.mktime(time.strptime(birth, "%a %b %d %H:%M:%S %Y"))
         with closing(_db(state / "autonomous_workspaces.db")) as db:

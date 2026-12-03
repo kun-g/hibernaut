@@ -39,7 +39,9 @@ def correlate(hub: dict[str, Any], nodes: list[dict[str, Any]]) -> None:
                 online = False
             elif hub_links is not None:
                 # Check both ends of the same TCP connection. Several identities can share an address.
-                online = any("->".join(reversed(link.split("->"))) in hub_links for link in links)
+                if any("->".join(reversed(link.split("->"))) in hub_links for link in links):
+                    online = True
+                # An unmatched live socket can be a reconnect between samples or a NAT translation.
         node["online"] = online
 
 
