@@ -1,5 +1,7 @@
 # Runner 执行面架构设计文档（v1.0 定稿）
 
+> **v2 演进入口**：本文档记录 `src/runner/` 底座协议、安全不变量及早期三种形态（§9 只读试点、§10 远端只读节点、§11 `[runner.sde]` 受限开发节点）。每台机器单进程统一承接开发、评审与通用 CLI 的 **v2 自治执行节点（`[runner.autonomous]`）** 见 [`docs/requirements/autonomous-runner-v2.md`](requirements/autonomous-runner-v2.md)。
+
 本文档记录 Always-on Agent 生态中 **Runner（执行面 / 执行节点）** 模块的定稿设计（Q0–Q4 共 15 项架构决策），配套交互式双向透视蓝图见 [`docs/runner_blueprint.html`](runner_blueprint.html)，跨节点 JSON Schema 契约见 [`schemas/runner/v1/`](../schemas/runner/v1/)。
 
 ## 1. 核心定位与四条边界（Q0）
@@ -65,7 +67,7 @@
 
 ## 7. 组装根接入（`[runner]`）
 
-`hibernaut.toml` 的 `[runner]` 默认 `enabled = false`，此时不创建任何 Runner 对象，执行器、权限策略与环境变量处理都和没有这一段时相同。`enabled = true` 时，`build_daemon_from_config` 为每个项目把 `executors` 列出的 CLI agent 从 `LocalCLIExecutor` 换成 `RunnerExecutorBridge`（`authorize_tools=True`）；角色执行器（`SDEExecutor` 等）、未列出的 CLI agent、不属于任何项目的 Inbox 不变，`[runner.sde]` 列出的 SDE 除外（见下面 `[runner.sde]` 一条与 §11）。
+`hibernaut.toml` 的 `[runner]` 默认 `enabled = false`，此时不创建任何 Runner 对象，执行器、权限策略与环境变量处理都和没有这一段时相同。`enabled = true` 时，`build_daemon_from_config` 为每个项目把 `executors` 列出的 CLI agent 从 `LocalCLIExecutor` 换成 `RunnerExecutorBridge`（`authorize_tools=True`）；角色执行器（`SDEExecutor` 等）、未列出的 CLI agent、不属于任何项目的 Inbox 不变，`[runner.sde]`（§11）与 `[runner.autonomous]`（见 [`autonomous-runner-v2.md`](requirements/autonomous-runner-v2.md)）列出的执行器除外。
 
 - **`executors`**：不填时是所有命令名或执行器名为 `claude` / `grok` / `cursor-agent` 的 CLI agent。`in_process` 模式按 `[executors.<id>]` 的 `command` / `args` / `resume_args` / `env` 构造驱动，参数与钩子冲突、没有钩子的执行器在解析配置时报错；`relay` 模式的命令由各节点自己的驱动决定。
 - **权限策略**：`allow_tools` / `block_tools` 并入该进程 Worker 的 `AutoModePermissionAdapter`（优先级不变：block、危险参数、defer、allow）。两者和内置名单都没有的工具一律 `defer`，所以只读工具（如 `Read`、`Grep`、`Glob`）要显式列出，否则第一次调用就会挂起问人。

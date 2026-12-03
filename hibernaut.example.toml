@@ -19,7 +19,7 @@ worktree_sweep_interval_seconds = 300.0
 # approval_digest_at = "08:30+08:00"
 
 # 本机作为一个 Runner 的槽位：本机执行的 Run（本机 CLI、SDE 等角色、Steward、Orca 终端、in_process 的 Runner、Relay 节点都不在时的回落）
-# 各占一个；派给 Relay 节点的 Run 不占（节点在自己的 agent-runner.toml 里写 max_concurrent）。回落与本机工作共用这些槽，先到先得。
+# 各占一个；派给 Relay 节点的 Run 不占（节点在自己的配置文件如 autonomous-node.toml / agent-runner.toml 里写 max_concurrent）。回落与本机工作共用这些槽，先到先得。
 # [agents.<id>]（只限这个 agent）、[executors.<id>]（合计引用它的各 agent）与 [projects.<name>] 各可再写可选的 max_concurrency：
 # 策略上限，跨所有 Runner 合计（整数，>= 1；不写 = 不另限；本机执行器的上限大于本机槽位时以本机槽位为准并记一条 WARNING）。
 # 某一级满额只让受它限制的 Inbox 排队（先到先跑），后面配额有余的 Inbox 照常派发。热加载生效。
@@ -477,7 +477,7 @@ gh_command = "gh"
 
 # 可选：让 CLI agent 经 Runner 运行（默认关闭，不写这一段时一切照旧）。每次工具调用先经权限策略：放行、拒绝，或挂起
 # 整个 Run 等人批准（批准只放行一次参数相同的调用）。只换下 executors 列出的 CLI agent，角色执行器（sde、code-reviewer、
-# steward）不变，[runner.sde] 列出的 SDE 除外（见下）。改这一段要重启（executors 除外）。设计与限制见 docs/runner.md §6、§7。
+# steward）不变，[runner.sde] 或 [runner.autonomous] 列出的执行器除外（见下）。改这一段要重启（executors 除外）。设计与限制见 docs/runner.md §6、§7。
 # [runner]
 # enabled = true
 # mode = "in_process"                    # in_process：本进程执行 | relay：本进程只调度，由远端节点反向连入执行

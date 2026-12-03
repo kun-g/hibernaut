@@ -23,6 +23,8 @@ ca_file = "./secrets/relay-ca.pem"
 [hibernaut]
 # Local hibernaut.toml defining [projects.*], [executors.*], reviewers, and [projects.*.delivery].
 config_path = "./hibernaut.toml"
-# Optional subsets; executors defaults to the configured autonomous selection.
+# Optional subsets; leave executors empty to expose all configured autonomous executors.
+# Only narrow executors when this machine has a real security, credential, environment, or quota isolation reason
+# — avoid statically pinning machines to fixed "job roles" when they share the same capabilities.
 projects = []
 executors = []

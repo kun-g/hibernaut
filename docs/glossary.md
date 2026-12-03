@@ -67,7 +67,7 @@
 - **PR 评论（`pr_comment`）**：SDE 回执的可选字段，任务要求在 PR 上回报时写的评论正文，可用 `{head_sha}`、`{pr_url}`、`{pr_number}`、`{version}` 占位。交付推送并建好或复用 PR 后替换占位、以 hb 的 gh 身份发到 PR，每个推送的 head 至多一条；发不出去只记进交付记录和通知，不改交付结果。与 PR 正文（交付每次写回）和跟进（评审意见）不是一回事。
 - **Taskboard（多源任务与 DAG 排期）**：负责归集来自多源的任务（`TaskItem`），维护任务状态与 DAG 先后依赖关系（`TaskDependency`，含环检测）；上游结案后自动解锁下游并经 Switchboard 发送 `work.ready` 事件唤醒 Hibernaut。不直接触碰 Session、Worktree 或执行器。
 - **Runner → Executor → Agent 三层边界**：Runner 是执行工位，Executor 是工位上的驱动，Agent 是用驱动干活的业务主体；**Inbox 绑定的是 Agent**，不是 Executor 或 Runner。
-  - **Runner（执行面 / 执行节点）**：独立部署在本机（如 Mac）或远端 VPS 上的执行宿主服务，负责管理所在机器的磁盘工作区（Orca / `git worktree` 与三关安全回收）、子进程生命周期、日志流落盘及 `yetone/magpie` 环境对接，并在其内部托管多个具体 Executor。与 Hibernaut 控制面通过 `ExecutorPort` / `RunnerPort` 解耦，可跨项目复用；面向分布式部署，对应未来 `runner_id`。
+  - **Runner（执行面 / 执行节点）**：独立部署在本机（如 Mac）或远端 VPS 上的执行宿主服务，负责管理所在机器的磁盘工作区（Orca / `git worktree` 与三关安全回收）、子进程生命周期、与日志流落盘，并在其内部托管多个具体 Executor。与 Hibernaut 控制面通过 `ExecutorPort` / `RunnerPort` 解耦，可跨项目复用；面向分布式部署，对应未来 `runner_id`。
   - **Executor（驱动）**：没有业务含义的底层 CLI / LLM 驱动（如 `claude`、`grok`、`cursor-agent`、`dsh`，或一个 Claude Code 启动器加计费方式），在 `[executors.<id>]` 声明。一台 Runner 可托管多个 Executor。
   - **Agent（业务主体）**：绑定 Role 与 Skills、权限边界、记忆视角和底层 Executor，在 `[agents.<id>]` 声明，标识为 `agent_id`。同一 Executor 可供多个 Agent 使用。
   - **`agent_id` vs. `executor_id`**：代码与存储沿用的 `executor_id`（`ExecutorPort.executor_id`、`sessions.executor_id`、事件 payload 的旧键）取值就是 `agent_id`；`[executors.<id>]` 写了 `role` 或 `command` 时同时是同名 Agent（旧写法）。
@@ -91,6 +91,7 @@
 - **Runner 试点路由**：`[runner_pilot]` 配置的一条默认关闭的路由：只把一个任务级 Inbox 交给一台单槽位的独立 Runner，执行器固定为 `runner-protocol-check`（无工具的协议文件校验）。关闭时该 Inbox 按原路由执行。
 - **远端 Agent 节点**：经 `[runner]` 的 `relay` 模式连入的单槽位、单项目、只读 Runner（`python -m runner.agent_service`），只带一个 CLI 执行器，只执行显式指名该 agent 的事件。与只带协议校验程序的试点节点是两种服务，配置互不通用。
 - **可写 SDE 节点**：`python -m runner.worker_service` 启动的 Runner，可多槽、在 `hb-*` worktree 里改代码，把新提交打成 git bundle 经 Relay 交回主控，由主控推 `hb/*`；节点不持有 GitHub 凭据。`[runner.sde]` 列出的 SDE 角色把开发轮派给它，评审与交付仍在主控。与只读的远端 Agent 节点是两种服务，配置互不通用。
+- **自治执行节点**：`python -m agent_runtime.app.autonomous_node` 启动的统一 Runner 节点，通过 `[runner.autonomous].executors` 承接开发（SDE）、独立评审、只读/通用 CLI 与自定义工厂执行器。节点声明自身环境与安全上限，主控按任务需求派发；开发、评审与 `PRDelivery` 在节点原地跑完，权限与挂起断点由主控托管，`include_host_node = true` 时主控本机亦以平权节点加入调度。需求见 [`requirements/autonomous-runner-v2.md`](requirements/autonomous-runner-v2.md)。
 - **开发后端**：SDE 的开发轮在哪里跑：本机（缺省），或经 `[runner.sde]` 在可写 SDE 节点上（`RemoteDevelopment`）。换后端不改评审、交付与审批。
 - **候选提交（`candidate_commit`）**：试点任务载荷里要核验的 40 位完整提交号。与 SDE 交付中的候选分支无关。
 - **汇总摘要（manifest digest）**：试点核验的五份 Runner 协议文件按路径排序的 `<sha256>  <路径>` 清单（`shasum -a 256` 格式）的 SHA-256，用 git 与 `shasum` 即可独立复算。

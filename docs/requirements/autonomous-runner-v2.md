@@ -1,6 +1,14 @@
 # Runner 自治执行节点
 
-每台机器启动一个节点进程。节点注册项目、执行器 ID、终端能力和槽位数，主控按声明派发。主控本机启用 `include_host_node = true` 后注册到同一个 Relay，与 Mac Mini、MBP 共用调度、权限和回执机制。省略 `[runner.autonomous]` 即关闭自治派发。
+每台机器启动一个节点进程。**节点只管声明「我有什么环境和安全上限」，主控只管按任务需求派活；除非有真实的安全、凭据、环境或资源隔离理由，否则不要给机器贴固定的“工种名牌”。**
+
+节点向主控注册项目、执行器 ID、终端能力与并发槽位，主控按任务需求派发。主控本机启用 `include_host_node = true` 后注册到同一个 Relay，与 Mac Mini、MBP 共用调度、权限和回执机制。省略 `[runner.autonomous]` 即关闭自治派发。
+
+## 与旧版 Runner 形态的边界
+
+- **推荐默认形态（本文档，`[runner.autonomous]` / `python -m agent_runtime.app.autonomous_node`）**：每台机器只起一个统一进程，按配置同时承接开发（SDE）、独立评审、只读/通用 CLI 与自定义工厂执行器；完整开发、评审与 `PRDelivery` 在节点原地完成，异常中断或放弃时以 git bundle 交回主控保全。
+- **受限开发节点（[`writable-sde.md`](writable-sde.md)，`[runner.sde]` / `python -m runner.worker_service`）**：过渡/受限形态，仅适用于**节点严禁持有 GitHub 推送/PR 凭据**的场景；节点只跑开发轮并以 git bundle 交回，评审与推分支开 PR 留在主控。同一执行器不能同时出现在 `[runner.sde]` 与 `[runner.autonomous]`。
+- **旧只读查询节点与试点（[`docs/runner.md`](../runner.md) §9–§10，`runner.agent_service` / `runner.service`）**：单槽只读形态，保留向后兼容；新部署优先直接用单进程自治节点配合 `workspace = "snapshot"` / `"none"` 承接查询任务。
 
 ## 两端最小配置
 
