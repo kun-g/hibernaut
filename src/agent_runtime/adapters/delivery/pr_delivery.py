@@ -49,34 +49,36 @@ _GO_VERSION = re.compile(r"""^[ \t]*(?P<const>const[ \t]+)?Version(?:[ \t]+strin
                          r'"(?P<quoted>v?(?P<version>[0-9]+\.[0-9]+\.[0-9]+))"[ \t]*$', re.MULTILINE)
 _GO_NAME = re.compile(r"(?<![\w.])Version(?!\w)")
 _GO_CONST_GROUP = re.compile(r"(?<!\w)const[ \t\n]*\(")
-VERSION_FILE_SUFFIXES = (".py", ".pyw", ".go")
+# What can write a module's namespace without naming the variable; a version module using any of it is not read.
+_PY_DYNAMIC = frozenset({"globals", "vars", "locals", "setattr", "delattr", "getattr", "exec", "eval", "compile",
+                         "__import__", "__dict__", "__builtins__", "builtins", "modules", "importlib"})
 
 
 def check_version_file(where: str, value: str) -> str:
-    # A version file is a Python module or a Go source file inside the repository; any other kind cannot be read.
+    # A path inside the repository. Its kind is not checked here, so a config naming another kind still loads; such a
+    # file has no version declarations (see below), and the delivery or release that needs one stops there.
     posix = PurePosixPath(value)
     if posix.is_absolute() or ".." in posix.parts or "\\" in value:
         raise ValueError(f"{where}: version_file must be a path inside the repository, got {value!r}")
-    if not value.endswith(VERSION_FILE_SUFFIXES):
-        raise ValueError(f"{where}: version_file must be a {' / '.join(VERSION_FILE_SUFFIXES)} file, got {value!r}")
     return str(posix)
 
 
 def version_declarations(text: str, path: str) -> list[re.Match[str]]:
     # The version declarations of a version file, read the way its language reads it; callers take anything but
-    # exactly one as unreadable, and none is what an ambiguous file gives. Python: the module-level `__version__ = "X.Y.Z"`, and only when nothing else in the
-    # module binds that name. Go: a package-level `const Version = "X.Y.Z"` (a const cannot be changed by init() or
-    # -ldflags), and only when `Version` appears nowhere else outside function bodies. Any other file: none.
+    # exactly one as unreadable, and none is what an ambiguous file gives. Python (.py, .pyw): the module-level
+    # `__version__ = "X.Y.Z"`, and only when nothing else in the module binds that name or writes the namespace
+    # dynamically. Go: a package-level `const Version = "X.Y.Z"` (a const cannot be changed by init() or -ldflags),
+    # and only when the identifier `Version` appears nowhere else outside function bodies. Any other file: none.
     # A match's positions index `text` itself.
     if path.endswith((".py", ".pyw")):
         line = _python_version_line(text)
         return [m for m in _PY_VERSION.finditer(text) if text.count("\n", 0, m.start()) + 1 == line]
     if path.endswith(".go"):
-        code = _go_package_level(text)
-        groups = [(m.end(), _closing_paren(code, m.end())) for m in _GO_CONST_GROUP.finditer(code)]
+        code, tokens = _go_package_level(text)
+        groups = [(m.end(), _closing_paren(tokens, m.end())) for m in _GO_CONST_GROUP.finditer(tokens)]
         found = [m for m in _GO_VERSION.finditer(code)
                  if m.group("const") or any(a <= m.start() < b for a, b in groups)]
-        return found if len(_GO_NAME.findall(code)) == len(found) else []
+        return found if len(_GO_NAME.findall(tokens)) == len(found) else []
     return []
 
 
@@ -93,9 +95,11 @@ def _python_version_line(text: str) -> int:
     binds = 0
     for node in ast.walk(module):
         if isinstance(node, ast.Name):
-            binds += node.id == name and not isinstance(node.ctx, ast.Load)
+            binds += (node.id == name and not isinstance(node.ctx, ast.Load)) or node.id in _PY_DYNAMIC
         elif isinstance(node, ast.Attribute):
-            binds += node.attr == name and not isinstance(node.ctx, ast.Load)
+            binds += (node.attr == name and not isinstance(node.ctx, ast.Load)) or node.attr in _PY_DYNAMIC
+        elif isinstance(node, ast.ExceptHandler):
+            binds += node.name == name
         elif isinstance(node, ast.alias):
             binds += node.name == "*" or name in (node.name.rsplit(".", 1)[-1], node.asname)
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
@@ -131,16 +135,20 @@ def _closing_paren(code: str, i: int) -> int:
     return i
 
 
-def _go_package_level(text: str) -> str:
-    # `text` with comments, raw-string contents and everything inside braces blanked (newlines kept, so offsets
-    # hold). Interpreted strings and runes are stepped over whole, so a comment marker inside one is not one.
+def _go_package_level(text: str) -> tuple[str, str]:
+    # Two views of `text`, newlines kept so offsets hold: `code` with comments, raw-string contents and everything
+    # inside braces blanked; `tokens` with the contents of every string and rune blanked as well, so a parenthesis or
+    # a name inside one is not taken for code. Strings and runes are stepped over whole, so a comment marker inside
+    # one is not one.
     out = list(text)
     n, i, depth = len(text), 0, 0
+    literals: list[tuple[int, int]] = []
 
-    def blank(a: int, b: int) -> None:
+    def blank(a: int, b: int, view: list[str] | None = None) -> None:
+        into = out if view is None else view
         for k in range(a, min(b, n)):
-            if out[k] != "\n":
-                out[k] = " "
+            if into[k] != "\n":
+                into[k] = " "
 
     while i < n:
         start, c = i, text[i]
@@ -163,6 +171,7 @@ def _go_package_level(text: str) -> str:
             while i < n and text[i] not in (c, "\n"):
                 i += 2 if text[i] == "\\" else 1
             i += 1
+            literals.append((start + 1, i - 1))
             if depth:
                 blank(start, i)
         else:
@@ -170,7 +179,10 @@ def _go_package_level(text: str) -> str:
             if depth or c == "}":
                 blank(i, i + 1)
             i += 1
-    return "".join(out)
+    tokens = out.copy()
+    for a, b in literals:
+        blank(a, b, tokens)
+    return "".join(out), "".join(tokens)
 # Tokens in the daemon environment never reach git, gh or the checks: remote calls authenticate through the host's
 # own credential store (gh auth login, a git credential helper, an SSH agent) or a trusted wrapper in
 # gh_command / git_command, outside this process.

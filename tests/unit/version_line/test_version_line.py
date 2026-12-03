@@ -33,6 +33,8 @@ PY, GO = "pkg/__init__.py", "backend/internal/version/version.go"
     (PY, '"""pkg\n__version__ = "0.0.1"\n"""\n__version__ = "6.0.0"\n', "6.0.0", "6.0.0"),
     (PY, '# """\n__version__ = "6.0.0"\n# """\n', "6.0.0", "6.0.0"),
     (PY, '__all__ = ["__version__"]\n__version__ = "6.0.0"\nprint(__version__)\n', "6.0.0", "6.0.0"),
+    (GO, 'package v\nconst Version = "1.2.3"\nconst FieldName = "Version"\n', "1.2.3", "1.2.3"),
+    (GO, 'package v\nconst (\n\tA = "(x"\n\tVersion = "1.0.0"\n)\n', "1.0.0", "1.0.0"),
 ])
 def test_python_and_go_version_lines_give_x_y_z(path: str, text: str, quoted: str, version: str) -> None:
     # Read the way the file's language reads it: comments, strings and function bodies are not declarations.
@@ -64,7 +66,11 @@ def test_python_and_go_version_lines_give_x_y_z(path: str, text: str, quoted: st
     (PY, '__version__ = "6.0.0"\nglobals()["__version__"] = "7.0.0"\n'),
     (PY, '__version__ = "6.0.0"\nfrom ._v import __version__\n'),
     (PY, '__version__ = "6.0.0"\nfrom ._v import *\n'),
+    (GO, 'package v\nconst (\n\tLeftParen = "("\n)\nvar (\n\tVersion = "1.2.2"\n)\nfunc init() {\n\tVersion = "1.2.3"\n}\n'),
+    (PY, '__version__ = "1.2.2"\nglobals().update({"__version__": "1.2.3"})\n'),
+    (PY, '__version__ = "1.2.2"\ntry:\n    pass\nexcept ValueError as __version__:\n    pass\n'),
     ("VERSION.txt", '__version__ = "1.2.3"\n'),
+    ("VERSION", '__version__ = "1.2.3"\n'),
 ])
 def test_anything_not_certainly_the_one_version_is_none(path: str, text: str) -> None:
     assert version_declarations(text, path) == []
@@ -75,20 +81,14 @@ def test_two_go_constants_are_two() -> None:
     assert [m.group("quoted") for m in found] == ["0.9.54", "0.9.55"]
 
 
-@pytest.mark.parametrize("path", ["version.txt", "VERSION", "package.json"])
-def test_a_version_file_of_another_kind_is_refused_at_load(path: str) -> None:
-    for parse in (lambda: parse_delivery("projects.p.delivery", {"version_file": path}, repo="o/r"),
-                  lambda: parse_release("projects.p.release", {"version_file": path})):
-        with pytest.raises(ValueError, match=r"version_file must be a \.py / \.pyw / \.go file"):
-            parse()
-
-
 def test_the_version_file_and_the_merge_method_are_deployment_wiring() -> None:
     d = parse_delivery("projects.p.delivery", {"version_file": "backend/version.go", "merge_method": "merge"}, repo="o/r")
     assert (d.version_file, d.merge_method) == ("backend/version.go", "merge")
     assert parse_delivery("projects.p.delivery", {}, repo="o/r").merge_method == "squash"
     assert parse_release("projects.p.release", {"version_file": "backend/version.go"}).version_file == "backend/version.go"
     assert parse_release("projects.p.release", {}).version_file == ""
+    # A kind that cannot be read still loads (so one project's file cannot stop the daemon); it has no version.
+    assert parse_delivery("projects.p.delivery", {"version_file": "VERSION"}, repo="o/r").version_file == "VERSION"
 
 
 @pytest.mark.parametrize("where", ["delivery", "release"])

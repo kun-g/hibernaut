@@ -48,7 +48,10 @@ class VersionDeclarationTests(ReleaseRepoCase):
         # A Go var can be reassigned (init(), -ldflags -X); a second Python binding can win at import time.
         for path, text in ((GO, 'package version\nvar Version = "0.9.54"\nfunc init() {\n\tVersion = "0.9.55"\n}\n'),
                            (GO, 'package version\nconst Version = "0.9.54"\nvar Version = "0.9.55"\n'),
-                           ("pkg/__init__.py", '__version__ = "0.9.54"\nif True:\n    __version__ = "0.9.55"\n')):
+                           (GO, 'package version\nconst (\n\tP = "("\n)\nvar (\n\tVersion = "0.9.54"\n)\n'
+                                'func init() {\n\tVersion = "0.9.55"\n}\n'),
+                           ("pkg/__init__.py", '__version__ = "0.9.54"\nif True:\n    __version__ = "0.9.55"\n'),
+                           ("pkg/__init__.py", '__version__ = "0.9.54"\nglobals().update({"__version__": "0.9.55"})\n')):
             with self.subTest(text=text):
                 self.commit(path, text)
                 tools = self.tools_for(path)
