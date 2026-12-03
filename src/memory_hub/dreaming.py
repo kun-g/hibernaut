@@ -8,7 +8,7 @@ from collections.abc import Callable
 from memory_hub.fs_store import MarkdownFileStore, atomic_write_text, index_additions
 from memory_hub.governance import WriteGovernanceGate
 from memory_hub.index_fts5 import DualFTSIndex
-from memory_hub.models import GCReport, MemoryHubConfig, WriteProposal, WriteResult, utc_now_iso
+from memory_hub.models import GCReport, MemoryHubConfig, utc_now_iso
 from memory_hub.partition import sanitize_segment
 
 _INDEX_PATH_RE = re.compile(r"`([^`]+\.md)`")
@@ -121,27 +121,4 @@ class CompactionAndDreaming:
             added_index_links=added,
             expired_proposals=tuple(expired_ids),
             git_committed=committed,
-        )
-
-    def submit_dreaming_proposal(
-        self,
-        project_key: str,
-        *,
-        distilled_rule: str,
-        rationale: str,
-        supersedes: tuple[str, ...] = (),
-        evidence_ref: str | None = None,
-    ) -> WriteResult:
-        pk = sanitize_segment(project_key, field_name="project_key")
-        return self._gate.propose_write(
-            WriteProposal(
-                target_uri=f"proj://{pk}/instructions.md",
-                op="append",
-                content=distilled_rule.strip(),
-                rationale=f"[Dreaming] {rationale}",
-                supersedes=supersedes,
-                evidence_ref=evidence_ref,
-                author="dreaming",
-                force_new=bool(supersedes),
-            )
         )

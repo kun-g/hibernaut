@@ -22,7 +22,6 @@
     "proposed_rule": { "type": "string", "minLength": 1 },
     "recurrence_count": { "type": "integer", "minimum": 1 },
     "correlation_key": { "type": ["string", "null"] },
-    "slug": { "type": ["string", "null"] },
-    "force_propose": { "type": "boolean" }
+    "slug": { "type": ["string", "null"] }
   }
 }

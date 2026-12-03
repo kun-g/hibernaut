@@ -149,21 +149,6 @@ class GovernedMemoryHub(MemoryHub):
         with self.exclusive():
             return super().run_mechanical_gc(project_key, closed_work_keys=closed_work_keys, now=now)
 
-    def submit_dreaming_proposal(
-        self,
-        project_key: str,
-        *,
-        distilled_rule: str,
-        rationale: str,
-        supersedes: tuple[str, ...] = (),
-        evidence_ref: str | None = None,
-    ) -> WriteResult:
-        with self.exclusive():
-            return super().submit_dreaming_proposal(
-                project_key, distilled_rule=distilled_rule, rationale=rationale, supersedes=supersedes,
-                evidence_ref=evidence_ref,
-            )
-
 
 def _not_found(proposal_id: str) -> WriteResult:
     return WriteResult(status="not_found", target_uri="", proposal_id=proposal_id, message="Proposal not found")

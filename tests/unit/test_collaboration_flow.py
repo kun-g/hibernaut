@@ -201,7 +201,7 @@ def test_the_digest_reads_taskboard_ledger_and_memory(daemon: AlwaysOnDaemon, bo
     daemon.ledger.store.append_run(ledger_run(3, ended=now, outcome_kind="suspend", emit_status=None))
     daemon.ledger.store.append_run(ledger_run(4, ended=now - timedelta(hours=30)))
     call(daemon, "propose_role_skill", role_id="architect", content="x\n", reason="role change")
-    call(daemon, "memory_propose_write", target_uri="proj://hibernaut/instructions.md", op="append", content="rule",
+    call(daemon, "memory_propose_write", target_uri="proj://hibernaut/pinned.md", op="append", content="rule",
          rationale="project change")
     status, digest = hub_call(daemon, "digest")
     assert status == 200
@@ -215,13 +215,13 @@ def test_the_digest_reads_taskboard_ledger_and_memory(daemon: AlwaysOnDaemon, bo
 def test_the_owner_reviews_both_kinds_of_proposals_on_the_hub(daemon: AlwaysOnDaemon) -> None:
     assert daemon.memory_hub is not None and daemon.collaboration is not None
     role = call(daemon, "propose_role_skill", role_id="architect", content="x\n", reason="r")["proposal_id"]
-    project = call(daemon, "memory_propose_write", target_uri="proj://hibernaut/instructions.md", op="append",
+    project = call(daemon, "memory_propose_write", target_uri="proj://hibernaut/pinned.md", op="append",
                    content="rule", rationale="r")["proposal_id"]
     shown = {p["proposal_id"]: p for p in hub_call(daemon, "proposals")[1]["proposals"]}
     assert shown[project]["content"] == "rule" and shown[project]["reviewable"]
     assert hub_call(daemon, f"proposals/{role}/approve", post=True)[1]["reviewed_by"] == "owner"
     assert hub_call(daemon, f"proposals/{project}/approve", post=True)[0] == 200
-    assert "rule" in (daemon.memory_hub.project_dir("hibernaut") / "instructions.md").read_text()
+    assert "rule" in (daemon.memory_hub.project_dir("hibernaut") / "pinned.md").read_text()
     decided = daemon.memory_hub.list_proposals(status=None)[0]
     assert (decided["status"], decided["decided_by"]) == ("approved", "owner")
     assert hub_call(daemon, f"proposals/{project}/reject", post=True)[0] == 409

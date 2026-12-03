@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import tomllib
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -23,8 +24,8 @@ ChangeKind = Literal["breaking", "feature", "fix", "test_docs"]
 CHANGE_KINDS: tuple[ChangeKind, ...] = ("breaking", "feature", "fix", "test_docs")
 Bump = Literal["major", "minor", "patch", "skip"]
 BUMP_FOR_KIND: dict[str, Bump] = {"breaking": "major", "feature": "minor", "fix": "patch", "test_docs": "skip"}
-MergeMethod = Literal["squash", "merge", "rebase"]
-MERGE_METHODS: tuple[MergeMethod, ...] = ("squash", "merge", "rebase")
+# How a pull request is merged comes from the project's own GitHub settings: the first of these it allows.
+MERGE_METHODS = (("squash", "squashMergeAllowed"), ("merge", "mergeCommitAllowed"), ("rebase", "rebaseMergeAllowed"))
 IssueLink = Literal["closes", "refs", "none"]
 ISSUE_LINKS: tuple[IssueLink, ...] = ("closes", "refs", "none")
 _ISSUE_SOURCES = frozenset({"github:issue_poll", "github:issues", "github:issue_comment"})
@@ -33,7 +34,7 @@ _ISSUE_KEY = re.compile(rf"github:(?P<repo>{_REPO})#(?P<number>[1-9][0-9]*)")
 _ISSUE_REF = re.compile(rf"(?P<repo>{_REPO})#(?P<number>[1-9][0-9]*)")
 OPEN_PR_TOOL = "delivery.open_pr"
 MERGE_TOOL = "delivery.merge"
-DEFAULT_VERSION_PATTERN = r"""__version__\s*=\s*["'](?P<version>[0-9]+\.[0-9]+\.[0-9]+)["']"""
+_VERSION_LINE = re.compile(r"""__version__\s*=\s*["'](?P<version>[0-9]+\.[0-9]+\.[0-9]+)["']""")
 # Tokens in the daemon environment never reach git, gh or the checks: remote calls authenticate through the host's
 # own credential store (gh auth login, a git credential helper, an SSH agent) or a trusted wrapper in
 # gh_command / git_command, outside this process.
@@ -86,16 +87,14 @@ class DeliveryConfig:
     auto_merge: bool = False
     base_branch: str = "main"
     remote: str = "origin"
+    # Not a deployment key: version_file_of() reads it from the project's own pyproject.toml.
     version_file: str = ""
-    version_pattern: str = DEFAULT_VERSION_PATTERN
-    title_template: str = "{title}"
     checks: tuple[tuple[str, ...], ...] = ()
     check_timeout_seconds: float = 1800.0
     require_review: bool = True
     require_ci: bool = True
     ci_timeout_seconds: float = 1800.0
     ci_poll_seconds: float = 30.0
-    merge_method: MergeMethod = "squash"
     git_command: str = "git"
     gh_command: str = "gh"
     # Release the resumable SDE terminal after verified PR delivery or a verified no-change result.
@@ -108,7 +107,14 @@ class DeliveryConfig:
     issue_link: IssueLink = "refs"
 
 
-_DELIVERY_KEYS = frozenset(f.name for f in dataclasses.fields(DeliveryConfig)) - {"repo"}
+_DELIVERY_KEYS = frozenset(f.name for f in dataclasses.fields(DeliveryConfig)) - {"repo", "version_file"}
+# Project rules that used to be deployment keys, and where they are read from now.
+_MOVED_TO_REPO = {
+    "version_file": "version_file comes from the project's pyproject.toml",
+    "version_pattern": "version_pattern: the version line is __version__ = \"X.Y.Z\"",
+    "merge_method": "merge_method comes from the repository's GitHub merge settings",
+    "title_template": "title_template: the PR title is the task title",
+}
 
 
 def _flag(where: str, raw: Mapping[str, Any], key: str, default: bool) -> bool:
@@ -145,30 +151,13 @@ def parse_delivery(where: str, raw: object, *, repo: str) -> DeliveryConfig:
     item = cast(dict[str, Any], raw)
     unknown = sorted(set(item) - _DELIVERY_KEYS)
     if unknown:
-        raise ValueError(f"{where}: unknown key(s) {', '.join(unknown)}")
+        moved = "; ".join(_MOVED_TO_REPO[k] for k in unknown if k in _MOVED_TO_REPO)
+        raise ValueError(f"{where}: unknown key(s) {', '.join(unknown)}" + (f" ({moved})" if moved else ""))
     d = DeliveryConfig()
     open_pr = _flag(where, item, "open_pr", d.open_pr)
     auto_merge = _flag(where, item, "auto_merge", d.auto_merge)
     if auto_merge and not open_pr:
         raise ValueError(f"{where}: auto_merge needs open_pr = true")
-    version_file = str(item.get("version_file", "")).strip()
-    if version_file:
-        posix = PurePosixPath(version_file)
-        if posix.is_absolute() or ".." in posix.parts or "\\" in version_file:
-            raise ValueError(f"{where}: version_file must be a path inside the repository, got {version_file!r}")
-        version_file = str(posix)
-    pattern = _text(where, item, "version_pattern", d.version_pattern)
-    try:
-        compiled = re.compile(pattern)
-    except re.error as exc:
-        raise ValueError(f"{where}: version_pattern is not a valid regular expression ({exc})") from None
-    if "version" not in compiled.groupindex:
-        raise ValueError(f"{where}: version_pattern needs a named group (?P<version>...)")
-    title_template = _text(where, item, "title_template", d.title_template)
-    try:
-        title_template.format(title="t", version="0.0.0")
-    except (KeyError, IndexError, ValueError) as exc:
-        raise ValueError(f"{where}: title_template may use only {{title}} and {{version}} ({exc})") from None
     checks_raw = item.get("checks", [])
     if not isinstance(checks_raw, list):
         raise ValueError(f"{where}: checks must be a list of commands, each a list of strings")
@@ -178,9 +167,6 @@ def parse_delivery(where: str, raw: object, *, repo: str) -> DeliveryConfig:
         if not argv or not all(isinstance(a, str) and a for a in argv):
             raise ValueError(f"{where}: checks must be a list of commands, each a non-empty list of strings")
         checks.append(tuple(str(a) for a in argv))
-    method = item.get("merge_method", d.merge_method)
-    if method not in MERGE_METHODS:
-        raise ValueError(f"{where}: merge_method must be one of {', '.join(MERGE_METHODS)}")
     issue_link = item.get("issue_link", d.issue_link)
     if not isinstance(issue_link, str) or issue_link not in ISSUE_LINKS:
         raise ValueError(f"{where}: issue_link must be one of {', '.join(ISSUE_LINKS)}, got {issue_link!r}")
@@ -190,16 +176,12 @@ def parse_delivery(where: str, raw: object, *, repo: str) -> DeliveryConfig:
         auto_merge=auto_merge,
         base_branch=_text(where, item, "base_branch", d.base_branch),
         remote=_text(where, item, "remote", d.remote),
-        version_file=version_file,
-        version_pattern=pattern,
-        title_template=title_template,
         checks=tuple(checks),
         check_timeout_seconds=_seconds(where, item, "check_timeout_seconds", d.check_timeout_seconds),
         require_review=_flag(where, item, "require_review", d.require_review),
         require_ci=_flag(where, item, "require_ci", d.require_ci),
         ci_timeout_seconds=_seconds(where, item, "ci_timeout_seconds", d.ci_timeout_seconds),
         ci_poll_seconds=_seconds(where, item, "ci_poll_seconds", d.ci_poll_seconds),
-        merge_method=method,
         git_command=_text(where, item, "git_command", d.git_command),
         gh_command=_text(where, item, "gh_command", d.gh_command),
         close_terminal=_flag(where, item, "close_terminal", d.close_terminal),
@@ -207,6 +189,33 @@ def parse_delivery(where: str, raw: object, *, repo: str) -> DeliveryConfig:
         delete_branch=_flag(where, item, "delete_branch", d.delete_branch),
         issue_link=issue_link,
     )
+
+
+def version_file_of(checkout: Path) -> str:
+    # Where the project keeps its version, as its own pyproject.toml declares it to setuptools
+    # ([tool.setuptools.dynamic] version = {attr = "pkg.__version__"}); "" when it declares none, and nothing is bumped.
+    try:
+        with (checkout / "pyproject.toml").open("rb") as f:
+            meta = tomllib.load(f)
+    except (OSError, tomllib.TOMLDecodeError):
+        return ""
+    setuptools: object = meta.get("tool", {}).get("setuptools", {})
+    if not isinstance(setuptools, dict):
+        return ""
+    st = cast(dict[str, Any], setuptools)
+    version: object = st.get("dynamic", {}).get("version") if isinstance(st.get("dynamic"), dict) else None
+    attr = cast(dict[str, Any], version).get("attr") if isinstance(version, dict) else None
+    if not isinstance(attr, str) or "." not in attr:
+        return ""
+    module = PurePosixPath(*attr.rsplit(".", 1)[0].split("."))
+    find: object = st.get("packages", {}).get("find", {}) if isinstance(st.get("packages"), dict) else {}
+    where: object = cast(dict[str, Any], find).get("where", ["."]) if isinstance(find, dict) else ["."]
+    roots = [str(w) for w in cast(list[object], where)] if isinstance(where, list) else ["."]
+    for root in roots:
+        for rel in (PurePosixPath(root) / module / "__init__.py", PurePosixPath(root) / f"{module}.py"):
+            if ".." not in rel.parts and not rel.is_absolute() and (checkout / rel).is_file():
+                return str(rel)
+    return ""
 
 
 def _issue_number(raw: object) -> int | None:
@@ -473,6 +482,8 @@ _REMOTE_TRANSIENT = re.compile(
 def _operation(argv: Sequence[str]) -> str:
     if argv[1] == "run":
         return "重跑失败的 CI 检查"
+    if argv[1] == "repo":
+        return "查询仓库的合并方式"
     if argv[1] == "pr":
         return {"checks": "查询合并前的检查状态", "create": "创建 PR", "edit": "更新 PR", "list": "查询 PR",
                 "view": "核对 PR 状态", "merge": "合并 PR", "comment": "在 PR 上发评论"}.get(argv[2], "访问 GitHub")
@@ -593,7 +604,6 @@ class PRDelivery:
         self._sleep = sleep
         # Wall clock: a CI deadline outlives the process that started the wait.
         self._clock = clock
-        self._pattern = re.compile(config.version_pattern)
 
     @property
     def config(self) -> DeliveryConfig:
@@ -801,7 +811,7 @@ class PRDelivery:
             base_sha = self._fetch_base(cwd)
             if base_sha != rec.base_sha and bool(cfg.version_file) and self._version_at(cwd, base_sha) != rec.base_version:
                 return "moved"
-            method = f"--{cfg.merge_method}"
+            method = f"--{self._merge_method(cwd)}"
             merged = self._gh(cwd, "pr", "merge", str(rec.pr_number), method, "--match-head-commit",
                               rec.head_sha, check=False)
             refusal = merged.stderr or merged.stdout
@@ -930,7 +940,7 @@ class PRDelivery:
     def same_but_version(self, before: str, after: str) -> bool:
         # Whether a version file's two texts differ in the version alone, as the delivery step leaves it.
         def rest(text: str) -> tuple[str, str] | None:
-            m = self._pattern.search(text)
+            m = _VERSION_LINE.search(text)
             return (text[:m.start("version")], text[m.end("version"):]) if m is not None else None
 
         return rest(before) is not None and rest(before) == rest(after)
@@ -1014,9 +1024,9 @@ class PRDelivery:
         return True
 
     def _read_version(self, text: str, where: str) -> tuple[str, re.Match[str]]:
-        m = self._pattern.search(text)
+        m = _VERSION_LINE.search(text)
         if m is None:
-            raise _Problem(f"no version matching version_pattern in {where}",
+            raise _Problem(f"no __version__ = \"X.Y.Z\" line in {where}",
                            "设置交付版本时找不到匹配的版本号")
         version = m.group("version")
         if _SEMVER.fullmatch(version) is None:
@@ -1097,11 +1107,24 @@ class PRDelivery:
         rec.pushed_sha = rec.head_sha
         self._store.save(req.work_key, rec.to_dict())
 
-    def _title(self, req: DeliveryRequest, rec: DeliveryRecord) -> str:
-        title = " ".join(req.title.split())[:120] or f"Task {req.work_key}"
-        if rec.version and rec.version != rec.base_version:
-            return self._config.title_template.format(title=title, version=rec.version)
-        return title
+    def _title(self, req: DeliveryRequest) -> str:
+        return " ".join(req.title.split())[:120] or f"Task {req.work_key}"
+
+    def _merge_method(self, cwd: Path) -> str:
+        cfg = self._config
+        view = self._run([cfg.gh_command, "repo", "view", *([cfg.repo] if cfg.repo else []), "--json",
+                          ",".join(key for _, key in MERGE_METHODS)], cwd)
+        if view.returncode != 0:
+            raise _remote_problem("gh repo view failed", view)
+        try:
+            allowed = cast(dict[str, Any], json.loads(view.stdout))
+        except (json.JSONDecodeError, TypeError):
+            raise _Problem(f"gh repo view returned no JSON: {_tail(view.stdout, 300)}",
+                           "查询仓库的合并方式时无法读取 GitHub 返回的设置") from None
+        method = next((m for m, key in MERGE_METHODS if allowed.get(key) is True), None)
+        if method is None:
+            raise _Problem(f"{cfg.repo or 'the repository'} allows no merge method", "仓库设置不允许任何合并方式")
+        return method
 
     def _issue_line(self, issue: str) -> str:
         # GitHub closes the issue on merge for "Closes", and only links it for "Refs".
@@ -1199,7 +1222,7 @@ class PRDelivery:
         prs = self._list_prs(cwd, rec.branch)
         if self._adopt_merged(rec, prs, rec.head_sha):
             return
-        title, body = self._title(req, rec), self._body(req, rec)
+        title, body = self._title(req), self._body(req, rec)
         existing = next((p for p in prs if p.get("state") == "OPEN"), None)
         if existing is not None:
             rec.pr_number, rec.pr_url = int(existing["number"]), str(existing["url"])

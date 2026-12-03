@@ -116,23 +116,6 @@ class MemoryHub:
     ) -> GCReport:
         return self._dreaming.run_mechanical_gc(project_key, closed_work_keys=closed_work_keys, now=now)
 
-    def submit_dreaming_proposal(
-        self,
-        project_key: str,
-        *,
-        distilled_rule: str,
-        rationale: str,
-        supersedes: tuple[str, ...] = (),
-        evidence_ref: str | None = None,
-    ) -> WriteResult:
-        return self._dreaming.submit_dreaming_proposal(
-            project_key,
-            distilled_rule=distilled_rule,
-            rationale=rationale,
-            supersedes=supersedes,
-            evidence_ref=evidence_ref,
-        )
-
     def _git_commit_if_enabled(self, message: str) -> bool:
         if not self._config.auto_git_commit:
             return False

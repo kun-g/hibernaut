@@ -51,9 +51,6 @@ class Fixture(unittest.TestCase):
         seed = self.dir / "seed"
         git(self.dir, "clone", "-q", str(self.origin), str(seed))
         (seed / "a.txt").write_text("one\n")
-        self.version_file = seed / "backend/internal/version/version.go"
-        self.version_file.parent.mkdir(parents=True)
-        self.version_file.write_text('package version\nvar Version = "v0.9.47"\n')
         git(seed, "add", ".")
         git(seed, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-m", "one")
         git(seed, "push", "-q", "origin", "HEAD:main")
@@ -91,11 +88,12 @@ class Fixture(unittest.TestCase):
 
 
 class PlanTests(Fixture):
-    def test_other_repositories_keep_the_numbered_format(self) -> None:
-        tools = self.make(repo="other/auradesk")
-        with self.assertRaises(ToolError):
-            tools.plan("c0.9.54")
-        self.assertIn("pushed", tools.run(tools.plan("c1.2.3-4")))
+    def test_every_repository_takes_both_version_shapes(self) -> None:
+        for repo in ("owner/one", "owner/two"):
+            tools = self.make(repo=repo)
+            for tag in ("c1.2.3", "c1.2.4-4"):
+                with self.subTest(repo=repo, tag=tag):
+                    self.assertEqual(tools.plan(tag).tool, STAGING)
 
     def test_staging_tag_goes_on_the_remote_main_and_passes_as_staging(self) -> None:
         planned = self.tools.plan("c0.9.47-1")
@@ -276,23 +274,14 @@ class StewardTests(Fixture):
         self.assertTrue(made.startswith("approved and made"), made)
         self.assertIn("refs/tags/v0.9.47-1", self.remote_tags())
 
-    def test_rollout_uses_the_version_of_the_target_commit(self) -> None:
+    def test_the_version_check_is_left_to_the_project(self) -> None:
+        # Whether a tag matches the product version is the project's own deploy workflow's rule: Hibernaut checks the
+        # shape only, whatever any file in the repository says.
         tools = self.steward()
         async def request(tag: str) -> tuple[str, bool]:
             return await tools.call("release_tag", {"tag": tag})
 
-        self.assertTrue(asyncio.run(request("c0.9.47"))[1])
-        self.assertFalse(asyncio.run(request("c0.9.47-1"))[1])
-        self.assertFalse(asyncio.run(request("v0.9.47-1"))[1])
-        [old_approval] = tools.deferred
-        seed = self.dir / "seed"
-        self.version_file.write_text('package version\nconst Version = "0.9.54"\n')
-        git(seed, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qam", "switch version scheme")
-        git(seed, "push", "-q", "origin", "HEAD:main")
-        current = git(seed, "rev-parse", "HEAD")
-        self.assertTrue(tools.run_held(old_approval, approved=True, decided_by=KUN).startswith("approved and made"))
-        self.assertEqual(self.remote_tags()["refs/tags/v0.9.47-1^{}"], self.main)
-        for tag in ("c0.9.54-1", "c0.9.55", "v0.9.54", "c0.09.54", "c０.9.54", "c0.9.54\n"):
+        for tag in ("c0.09.54", "c０.9.54", "c0.9.54\n", "c0.9"):
             with self.subTest(tag=tag):
                 self.assertTrue(asyncio.run(request(tag))[1])
                 self.assertNotIn(f"refs/tags/{tag}", self.remote_tags())
@@ -303,7 +292,8 @@ class StewardTests(Fixture):
         self.assertNotIn("refs/tags/v0.9.54", self.remote_tags())
         self.assertTrue(tools.run_held(pending, approved=True, decided_by=KUN).startswith("approved and made"))
         for prefix in ("c", "v"):
-            self.assertEqual(self.remote_tags()[f"refs/tags/{prefix}0.9.54^{{}}"], current)
+            self.assertEqual(self.remote_tags()[f"refs/tags/{prefix}0.9.54^{{}}"], self.main)
+        self.assertFalse(asyncio.run(request("c0.9.55-1"))[1])
 
     def test_without_release_tools_the_tool_is_not_offered(self) -> None:
         tools = StewardTools(caps=_Caps(), checkout=self.checkout, inbox_id="proj:x", sessions=None,  # type: ignore[arg-type]

@@ -401,16 +401,15 @@ open_pr = true                  # 合并最新 origin/main、按 change_kind 定
 auto_merge = false              # true：仅在独立评审 pass 且 CI 全部通过后合并，回执记录版本与实际合并 SHA；需 open_pr = true
 base_branch = "main"            # 默认 "main"
 remote = "origin"               # 默认 "origin"
-version_file = "src/agent_runtime/__init__.py"   # 版本唯一来源；breaking→major，feature→minor，fix→patch，test_docs→不变
-version_pattern = '__version__\s*=\s*"(?P<version>[0-9]+\.[0-9]+\.[0-9]+)"'   # 默认同时接受单引号和双引号
-title_template = "Hibernaut {version}: {title}"  # 默认 "{title}"；版本未变时只用 title
+# 项目自己的约定不写在这里，以项目仓库为准：版本文件读仓库 pyproject.toml 的 [tool.setuptools.dynamic] version attr
+# （读不到就不改版本号；breaking→major，feature→minor，fix→patch，test_docs→不变）；合并方式取 GitHub 仓库设置里
+# 允许的第一种（squash、merge、rebase）；其余规矩写在仓库 AGENTS.md。
 checks = [["lint-imports"], ["ruff", "check"], ["pytest", "-n", "auto", "--dist", "worksteal", "-v"], ["pyright"]]   # 仓库门禁，按序在任务 worktree 运行，任一失败则不推送
 check_timeout_seconds = 1800.0  # 默认 1800
 require_review = true           # 默认 true：合并前要求独立评审 pass
 require_ci = true               # 默认 true：合并前要求 PR 的 CI 全部通过（gh pr checks）
 ci_timeout_seconds = 1800.0     # 默认 1800：等 CI 的上限；超时则挂起，批准后再查
 ci_poll_seconds = 30.0          # 默认 30：兼容同步交付调用；SDE 用 webhook 唤醒，截止时重查
-merge_method = "squash"         # squash | merge | rebase
 max_handbacks = 2               # 默认 2：合入主干出现版本号以外的冲突、或合入后检查失败时，交回同一 SDE 会话解决（手工解冲突后一律复审两次快照间的变更，检查失败后的修复按增量复审，之后自动续交付）的次数；超过后挂起等人，人批准后重新计数；0 = 直接挂起
 close_terminal = true           # 默认 true：PR 交付已核实，或确认无需改动、无新提交且工作树干净时，退出可续接的 SDE 终端；有待处理工作或在线评审交流时保留。显式 false 可保留终端
 delete_branch = true            # 默认 true：PR 合并后删除远端源分支（不强推；已不存在算成功），worktree 回收时一并删除本地分支；false 则都保留
@@ -563,7 +562,6 @@ gh_command = "gh"
 # index_dir = "./memory_index"           # 检索索引目录；不填 = memory_root 下的 .index
 # [memory_hub.budget]                    # 每轮必载基线的预算，单位为估算 token
 # global_instructions = 1500
-# project_instructions = 2500
 # project_index = 1500
 # project_reported = 1000
 # total_max_tokens = 6500

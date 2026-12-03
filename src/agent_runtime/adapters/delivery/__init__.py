@@ -15,6 +15,7 @@ from agent_runtime.adapters.delivery.pr_delivery import (
     merged_head,
     parse_delivery,
     source_issue,
+    version_file_of,
 )
 
 __all__ = [
@@ -34,4 +35,5 @@ __all__ = [
     "merged_head",
     "parse_delivery",
     "source_issue",
+    "version_file_of",
 ]

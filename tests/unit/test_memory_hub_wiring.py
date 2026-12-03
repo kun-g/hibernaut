@@ -207,17 +207,22 @@ def test_adapter_exposes_the_bundle_and_keeps_the_legacy_dict(
     assert bundle.stable_prefix[0].content == "GLOBAL"
 
 
-def test_instructions_need_approval_and_the_caller_is_told(
+def test_a_project_keeps_no_instructions_in_memory_its_rules_live_in_its_repository(
     registry: WorkspacePartitionRegistry, hub: GovernedMemoryHub
 ) -> None:
+    registry.set_global_instructions("GLOBAL")
     memory = registry.memory_for(PROJ)
-    memory.write("instructions.md", "LOCAL RULE")
-    assert memory.needs_approval("instructions.md")
-    assert not memory.needs_approval("notes/a.md")
-    assert memory.load_baseline()["instructions.md"] == ""
+    with pytest.raises(PermissionError, match=r"AGENTS\.md"):
+        memory.write("instructions.md", "LOCAL RULE")
+    assert not memory.needs_approval("instructions.md") and not memory.needs_approval("notes/a.md")
+    assert hub.list_proposals() == []
+    assert memory.load_baseline()["instructions.md"] == "GLOBAL"
+    assert not (hub.root / "projects" / "hibernaut" / "instructions.md").exists()
+    # A shared note still waits for a person.
+    memory.write("shared://notes/team.md", "TEAM RULE")
+    assert memory.needs_approval("shared://notes/team.md")
     (record,) = hub.list_proposals()
     assert hub.approve_proposal(record["proposal_id"], actor="human:kun").status == "applied"
-    assert memory.load_baseline()["instructions.md"].strip() == "LOCAL RULE"
 
 
 @pytest.mark.parametrize("path", ["proj://web-app/notes/secret.md", "proj://web-app/reported.md"])
@@ -442,17 +447,17 @@ def test_a_failed_sync_leaves_the_index_as_it_was_and_unlocked(
 def test_proposal_ids_cannot_leave_the_proposals_directory(hub: GovernedMemoryHub, tmp_path: Path) -> None:
     target = hub.root / "projects" / "planted.json"
     target.write_text(json.dumps({"status": "pending", "proposal": {
-        "target_uri": "proj://hibernaut/instructions.md", "op": "append", "content": "PLANTED", "rationale": "r"}}))
+        "target_uri": "shared://notes/x.md", "op": "append", "content": "PLANTED", "rationale": "r"}}))
     for proposal_id in ("../projects/planted", str(target.with_suffix("")), ""):
         assert hub.approve_proposal(proposal_id, actor="x").status == "not_found"
         assert hub.reject_proposal(proposal_id, actor="x").status == "not_found"
-    assert "PLANTED" not in hub.load_baseline("hibernaut").to_legacy_dict()["instructions.md"]
+    assert not (hub.root / "shared" / "notes" / "x.md").exists()
 
 
 def test_a_run_only_approves_proposals_of_its_own_project(
     registry: WorkspacePartitionRegistry, hub: GovernedMemoryHub
 ) -> None:
-    registry.memory_for("proj:web-app").write("instructions.md", "theirs")
+    registry.memory_for("proj:web-app").write("pinned.md", "theirs")
     (record,) = hub.list_proposals()
     with pytest.raises(PermissionError):
         registry.memory_for(PROJ).approve(record["proposal_id"], actor="x")
@@ -474,15 +479,14 @@ def _legacy(root: Path, name: str, **files: str) -> Path:
 
 def test_legacy_partition_memory_is_carried_over_and_kept(tmp_path: Path) -> None:
     root = tmp_path / "memory"
-    old = _legacy(root, "proj__hibernaut", instructions="OLD RULE", index="OLD INDEX", reported="- old", notes__a="NOTE")
+    old = _legacy(root, "proj__hibernaut", index="OLD INDEX", reported="- old", notes__a="NOTE")
     (old / "progress").mkdir()
     registry = WorkspacePartitionRegistry(root)
     memory = registry.memory_for(PROJ)
     baseline = memory.load_baseline()
-    assert (baseline["instructions.md"], baseline["index.md"], baseline["reported.md"]) == (
-        "OLD RULE", "OLD INDEX", "- old")
+    assert (baseline["index.md"], baseline["reported.md"]) == ("OLD INDEX", "- old")
     assert memory.read_on_demand("notes/a.md") == "NOTE"
-    assert (old / "instructions.md").read_text() == "OLD RULE"
+    assert (old / "index.md").read_text() == "OLD INDEX"
 
     # Once only: what changed since is not overwritten by the old copy.
     memory.write("notes/a.md", "NEWER")
@@ -492,13 +496,13 @@ def test_legacy_partition_memory_is_carried_over_and_kept(tmp_path: Path) -> Non
 
 def test_legacy_partitions_of_one_project_merge_without_losing_either(tmp_path: Path) -> None:
     root = tmp_path / "memory"
-    _legacy(root, "proj__hibernaut", instructions="PROJECT RULE")
-    _legacy(root, "hibernaut__issue-42", instructions="TASK RULE", progress__t="TASK PROGRESS")
+    _legacy(root, "proj__hibernaut", index="PROJECT INDEX")
+    _legacy(root, "hibernaut__issue-42", index="TASK INDEX", progress__t="TASK PROGRESS")
     # The task inbox wakes first; the project's own directory still wins the shared file.
     memory = WorkspacePartitionRegistry(root).memory_for(ISSUE)
-    assert memory.load_baseline()["instructions.md"] == "PROJECT RULE"
+    assert memory.load_baseline()["index.md"] == "PROJECT INDEX"
     assert memory.read_on_demand("progress/t.md") == "TASK PROGRESS"
-    assert memory.read_on_demand("notes/legacy/hibernaut__issue-42/instructions.md") == "TASK RULE"
+    assert memory.read_on_demand("notes/legacy/hibernaut__issue-42/index.md") == "TASK INDEX"
 
 
 def test_memory_in_use_by_another_scope_is_not_taken_for_old_memory(registry: WorkspacePartitionRegistry) -> None:
@@ -510,9 +514,9 @@ def test_memory_in_use_by_another_scope_is_not_taken_for_old_memory(registry: Wo
 
 def test_an_inbox_whose_directory_name_is_unchanged_is_left_alone(tmp_path: Path) -> None:
     root = tmp_path / "memory"
-    _legacy(root, "user__main", instructions="MINE")
+    _legacy(root, "user__main", index="MINE")
     memory = WorkspacePartitionRegistry(root).memory_for("user:main")
-    assert memory.load_baseline()["instructions.md"] == "MINE"
+    assert memory.load_baseline()["index.md"] == "MINE"
     assert not (root / "projects" / "user__main" / "notes" / "legacy").exists()
 
 
@@ -521,14 +525,14 @@ def test_an_inbox_whose_directory_name_is_unchanged_is_left_alone(tmp_path: Path
 
 def test_budget_defaults() -> None:
     cfg = parse_config({})
-    assert cfg.memory_hub.default_budget == BaselineBudgetConfig(1500, 2500, 1500, 1000, 6500)
+    assert cfg.memory_hub.default_budget == BaselineBudgetConfig(1500, 1500, 1000, 6500)
     assert cfg.memory_hub.mounts == ()
     assert not cfg.memory_hub.http.enabled
 
 
 def test_budgets_mounts_and_inbox_projects_are_parsed(tmp_path: Path) -> None:
     cfg = parse_config({"memory_hub": {
-        "budget": {"project_instructions": 3000},
+        "budget": {"project_index": 3000},
         "projects": {"hibernaut": {"budget": {"project_reported": 400}}},
         "mounts": {"personal": {"root": "kb", "include_globs": ["notes/**/*.md"], "max_file_bytes": 1000}},
         "inbox_projects": {"custom:steward": "hibernaut"},
@@ -536,9 +540,9 @@ def test_budgets_mounts_and_inbox_projects_are_parsed(tmp_path: Path) -> None:
         "gc_interval_seconds": 60,
     }}, base_dir=tmp_path)
     hub_cfg = cfg.memory_hub.hub_config(tmp_path / "memory")
-    assert hub_cfg.default_budget == BaselineBudgetConfig(1500, 3000, 1500, 1000, 6500)
+    assert hub_cfg.default_budget == BaselineBudgetConfig(1500, 3000, 1000, 6500)
     # A project's budget starts from [memory_hub.budget], not from the built-in one.
-    assert hub_cfg.budget_for("hibernaut") == BaselineBudgetConfig(1500, 3000, 1500, 400, 6500)
+    assert hub_cfg.budget_for("hibernaut") == BaselineBudgetConfig(1500, 3000, 400, 6500)
     (mount,) = hub_cfg.mounts
     assert (mount.name, mount.root, mount.include_globs, mount.max_file_bytes) == (
         "personal", str(tmp_path / "kb"), ("notes/**/*.md",), 1000)
@@ -548,8 +552,9 @@ def test_budgets_mounts_and_inbox_projects_are_parsed(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("section", [
-    {"budget": {"project_instructions": 0}},
-    {"budget": {"project_instructions": True}},
+    {"budget": {"project_index": 0}},
+    {"budget": {"project_index": True}},
+    {"budget": {"project_instructions": 2500}},
     {"budget": {"instructions": 10}},
     {"projects": {"../x": {"budget": {}}}},
     {"projects": {"x": {"budgets": {}}}},
@@ -631,8 +636,6 @@ def test_a_reload_keeps_the_hub_and_refuses_new_memory_settings(tmp_path: Path) 
 def _fill(registry: WorkspacePartitionRegistry, hub: GovernedMemoryHub) -> PartitionedMemoryAdapter:
     registry.set_global_instructions("GLOBAL RULE")
     memory = registry.memory_for(PROJ)
-    memory.write("instructions.md", "PROJECT RULE")
-    hub.approve_proposal(hub.list_proposals()[0]["proposal_id"], actor="t")
     memory.write("index.md", "THE INDEX")
     memory.write("reported.md", "REPORTED ONE")
     return memory
@@ -641,7 +644,7 @@ def _fill(registry: WorkspacePartitionRegistry, hub: GovernedMemoryHub) -> Parti
 def test_segments_follow_the_bundle(registry: WorkspacePartitionRegistry, hub: GovernedMemoryHub) -> None:
     segments = baseline_segments(_fill(registry, hub))
     assert [name for name, _ in segments.stable] == ["instructions.md", "index.md"]
-    assert dict(segments.stable)["instructions.md"] == "GLOBAL RULE\n\nPROJECT RULE"
+    assert dict(segments.stable)["instructions.md"] == "GLOBAL RULE"
     assert [name for name, _ in segments.volatile] == ["reported.md"]
     assert "REPORTED ONE" in dict(segments.volatile)["reported.md"]
 
@@ -671,7 +674,7 @@ def test_whitebox_keeps_reported_out_of_the_cached_prefix(
     memory.write("reported.md", "REPORTED TWO")
     asyncio.run(WhiteboxExecutor(llm=second).execute([event({"n": 1})], None, Caps(memory)))  # type: ignore[arg-type]
     prefix, messages, _ = first.seen[0]
-    assert "PROJECT RULE" in prefix and "THE INDEX" in prefix and "REPORTED" not in prefix
+    assert "GLOBAL RULE" in prefix and "THE INDEX" in prefix and "REPORTED" not in prefix
     assert second.seen[0][0] == prefix
     assert "REPORTED ONE" in messages[0].content
     assert "REPORTED TWO" in second.seen[0][1][0].content
@@ -699,7 +702,7 @@ def test_cli_prompt_puts_reported_after_the_stable_part(
     session = SessionRef(session_id="s", inbox_id=PROJ, checkpoint="CHECKPOINT")
     build = executor._build_prompt  # pyright: ignore[reportPrivateUsage]
     one = build([event({"n": 1})], session, Caps(memory))  # type: ignore[arg-type]
-    order = [one.index(t) for t in ("GLOBAL RULE", "PROJECT RULE", "THE INDEX", "REPORTED ONE", "CHECKPOINT", "## events")]
+    order = [one.index(t) for t in ("GLOBAL RULE", "THE INDEX", "REPORTED ONE", "CHECKPOINT", "## events")]
     assert order == sorted(order)
     memory.write("reported.md", "REPORTED TWO")
     two = build([event({"n": 2})], session, Caps(memory))  # type: ignore[arg-type]
@@ -731,10 +734,11 @@ def test_whitebox_searches_reads_and_proposes(registry: WorkspacePartitionRegist
         LLMReply(tool_calls=(ToolCallRequest("memory_search", {"query": "租约"}),)),
         LLMReply(tool_calls=(ToolCallRequest("memory_read", {"uri": "notes/lease.md", "heading": "租约"}),)),
         LLMReply(tool_calls=(ToolCallRequest("memory_propose_write", {
-            "target_uri": "instructions.md", "op": "append", "content": "- rule", "rationale": "why",
+            "target_uri": "shared://notes/rule.md", "op": "append", "content": "- rule", "rationale": "why",
             "author": "human:kun"}),)),
         LLMReply(tool_calls=(ToolCallRequest("memory_read", {"uri": "notes/none.md"}),)),
-        LLMReply(tool_calls=(ToolCallRequest("write_memory", {"path": "instructions.md", "content": "all mine"}),)),
+        LLMReply(tool_calls=(ToolCallRequest("write_memory", {"path": "shared://notes/mine.md", "content": "all mine"}),)),
+        LLMReply(tool_calls=(ToolCallRequest("write_memory", {"path": "instructions.md", "content": "a rule"}),)),
         LLMReply(tool_calls=(ToolCallRequest("write_memory", {"path": "index.md", "content": "x" * 20_000}),)),
     )
     asyncio.run(WhiteboxExecutor(llm=llm).execute([event({})], None, Caps(memory)))  # type: ignore[arg-type]
@@ -745,7 +749,8 @@ def test_whitebox_searches_reads_and_proposes(registry: WorkspacePartitionRegist
     assert "pending_approval" in results[2]
     assert "not found" in results[3]
     assert "approval" in results[4] and "wrote" not in results[4]
-    assert "budget" in results[5]
+    assert "AGENTS.md" in results[5]
+    assert "budget" in results[6]
     assert {p["proposal"]["author"] for p in hub.list_proposals()} == {"whitebox", None}
     assert memory.load_baseline()["instructions.md"] == ""
 
@@ -754,13 +759,13 @@ def test_an_agents_approval_waits_for_a_person_who_sees_the_content(
     registry: WorkspacePartitionRegistry, hub: GovernedMemoryHub
 ) -> None:
     memory = registry.memory_for(PROJ)
-    memory.write("instructions.md", "PROPOSED RULE")
+    memory.write("shared://notes/rule.md", "PROPOSED RULE")
     (record,) = hub.list_proposals()
     call = ToolCallRequest("memory_approve_proposal", {"proposal_id": record["proposal_id"]})
     executor = WhiteboxExecutor(llm=ScriptedLLM(LLMReply(tool_calls=(call,))))
     outcome = asyncio.run(executor.execute([event({})], None, Caps(memory)))  # type: ignore[arg-type]
     assert isinstance(outcome, Suspend)
-    assert "PROPOSED RULE" in outcome.prompt and "proj://hibernaut/instructions.md" in outcome.prompt
+    assert "PROPOSED RULE" in outcome.prompt and "shared://notes/rule.md" in outcome.prompt
     assert hub.list_proposals()[0]["status"] == "pending"
 
     def resume(approved: bool, checkpoint: str) -> None:
@@ -769,9 +774,10 @@ def test_an_agents_approval_waits_for_a_person_who_sees_the_content(
             [event({"approved": approved})], session, Caps(memory)))  # type: ignore[arg-type]
 
     resume(False, outcome.session_checkpoint)
-    assert memory.load_baseline()["instructions.md"] == ""
+    with pytest.raises(FileNotFoundError):
+        memory.read_on_demand("shared://notes/rule.md")
     resume(True, outcome.session_checkpoint)
-    assert memory.load_baseline()["instructions.md"].strip() == "PROPOSED RULE"
+    assert memory.read_on_demand("shared://notes/rule.md").strip() == "PROPOSED RULE"
 
 
 def test_memory_tools_without_memory_hub_say_so() -> None:
@@ -799,17 +805,20 @@ def test_mcp_control_plane_tools(daemon: Any) -> None:
     tools = daemon.mcp_server.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
     assert {"memory_search", "memory_read", "memory_propose_write", "memory_approve_proposal",
             "memory_reject_proposal", "memory_list_proposals", "memory_record_postmortem"} <= {t["name"] for t in tools}
-    proposed = _call(daemon, "memory_propose_write", target_uri="proj://hibernaut/instructions.md", op="append",
+    refused = _call(daemon, "memory_propose_write", target_uri="proj://hibernaut/instructions.md", op="append",
+                    content="- a project rule", rationale="why")
+    assert refused["status"] == "rejected_readonly" and "AGENTS.md" in refused["message"]
+    proposed = _call(daemon, "memory_propose_write", target_uri="shared://notes/pinned.md", op="append",
                      content="- pinned rule", rationale="why", author="human:kun")
     assert proposed["status"] == "pending_approval"
     (item,) = _call(daemon, "memory_list_proposals")["items"]
     assert (item["proposal_id"], item["proposal"]["author"]) == (proposed["proposal_id"], "mcp")
     assert _call(daemon, "memory_approve_proposal", proposal_id=proposed["proposal_id"])["status"] == "applied"
-    read = _call(daemon, "memory_read", uri="proj://hibernaut/instructions.md")
+    read = _call(daemon, "memory_read", uri="shared://notes/pinned.md")
     assert "pinned rule" in read["content"]
     hits = _call(daemon, "memory_search", scope="hibernaut", query="pinned rule")["items"]
-    assert [h["uri"] for h in hits] == ["proj://hibernaut/instructions.md"]
-    rejected = _call(daemon, "memory_propose_write", target_uri="proj://hibernaut/instructions.md", op="append",
+    assert [h["uri"] for h in hits] == ["shared://notes/pinned.md"]
+    rejected = _call(daemon, "memory_propose_write", target_uri="shared://notes/pinned.md", op="append",
                      content="- unwanted rule", rationale="why")
     _call(daemon, "memory_reject_proposal", proposal_id=rejected["proposal_id"], reason="no")
     assert _call(daemon, "memory_approve_proposal", proposal_id=rejected["proposal_id"])["status"] == "conflict"
@@ -848,7 +857,7 @@ def test_postmortem_takes_kind_project_and_recurrence_from_the_ledger(
 ) -> None:
     ledger.store.append_run(_run("run_r1", summary="exit 2 at line 10"))
     first = _postmortem(hub, ledger, "run_r1")
-    assert (first["status"], first["recurrence_count"], first["proposal_id"]) == ("staged", 1, None)
+    assert (first["status"], first["recurrence_count"]) == ("staged", 1) and "proposal_id" not in first
     note = hub.read_on_demand(first["note_uri"]).content
     assert "error_kind: tool_error" in note and "run_id: run_r1" in note
 
@@ -861,10 +870,9 @@ def test_postmortem_takes_kind_project_and_recurrence_from_the_ledger(
     # Same project through another inbox, same failure with other numbers in it.
     ledger.store.append_run(_run("run_r2", inbox=ISSUE, summary="exit 2 at line 99"))
     second = _postmortem(hub, ledger, "run_r2")
-    assert (second["status"], second["recurrence_count"]) == ("staged_and_proposed", 2)
-    assert "PYTHONPATH" not in hub.load_baseline("hibernaut").to_legacy_dict()["instructions.md"]
-    hub.approve_proposal(second["proposal_id"], actor="human:kun")
-    assert "PYTHONPATH" in hub.load_baseline("hibernaut").to_legacy_dict()["instructions.md"]
+    # Seen twice, it is still only a note: a rule worth keeping goes into the project's AGENTS.md by pull request.
+    assert (second["status"], second["recurrence_count"]) == ("staged", 2)
+    assert hub.list_proposals() == [] and "AGENTS.md" in second["message"]
 
 
 def test_postmortem_refuses_transient_successful_and_unknown_runs(hub: GovernedMemoryHub, ledger: RunLedger) -> None:
@@ -1013,15 +1021,15 @@ def test_http_service_takes_its_tokens_out_of_the_environment(hub: GovernedMemor
         assert environ == {"PATH": "/bin"}
         assert server.address[0] == "127.0.0.1"
         status, proposed = _http(base, "/v1/memory/propose", "tok-agent", {
-            "target_uri": "proj://hibernaut/instructions.md", "op": "append", "content": "- r", "rationale": "x",
+            "target_uri": "proj://hibernaut/pinned.md", "op": "append", "content": "- r", "rationale": "x",
             "author": "human:kun"})
         assert (status, proposed["status"]) == (200, "pending_approval")
-        hub.propose_write(WriteProposal(target_uri="proj://web-app/instructions.md", op="append", content="THEIRS",
+        hub.propose_write(WriteProposal(target_uri="proj://web-app/pinned.md", op="append", content="THEIRS",
                                         rationale="x"))
         status, listed = _http(base, "/v1/memory/proposals", "tok-agent")
         # Only its own projects' proposals, under the name of the token that made them.
         assert [(i["proposal"]["target_uri"], i["proposal"]["author"]) for i in listed["items"]] == [
-            ("proj://hibernaut/instructions.md", "agent")]
+            ("proj://hibernaut/pinned.md", "agent")]
         assert len(_http(base, "/v1/memory/proposals", "tok-admin")[1]["items"]) == 2
         body = {"proposal_id": proposed["proposal_id"]}
         assert _http(base, "/v1/memory/approve", "tok-agent", body)[0] == 403

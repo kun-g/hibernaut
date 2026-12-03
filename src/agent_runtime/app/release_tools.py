@@ -25,8 +25,7 @@ _log = logging.getLogger(__name__)
 # What the gate is asked: a staging tag deploys to pre-release and goes ahead; a production tag waits for a person.
 STAGING, PRODUCTION = "release.staging", "release.production"
 
-_BODY = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+-[0-9]+")
-_PRODUCT_VERSION = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
+_VERSION = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-[0-9]+)?")
 _PREFIX = re.compile(r"[a-z]{1,10}")
 _SHA = re.compile(r"[0-9a-f]{40}")
 _WORKFLOW = re.compile(r"[A-Za-z0-9._-]{1,100}\.ya?ml")
@@ -229,14 +228,11 @@ class ReleaseTagTools:
         environment = self._environment_of(tag)
         prefix = c.production_prefix if environment == "production" else c.staging_prefix
         body = tag[len(prefix):] if environment is not None and tag.startswith(prefix) else ""
-        if self._repo.lower() == "lambdatheory/auradesk":
-            if not (_PRODUCT_VERSION.fullmatch(body) or _BODY.fullmatch(body)):
-                raise ToolError(f"release_tag: expected {c.staging_prefix}X.Y.Z or {c.production_prefix}X.Y.Z "
-                                "(old releases use X.Y.Z-n)")
-        elif not _BODY.fullmatch(body):
-            raise ToolError(f"release_tag: {tag!r} is neither {c.staging_prefix}<version>-<n> nor "
-                            f"{c.production_prefix}<version>-<n>, e.g. {c.staging_prefix}0.9.47-1 (lower case, no "
-                            "refs/tags/)")
+        # Only the shape is checked here; whether the version matches the commit is the project's own deploy workflow's
+        # rule, which runs on the pushed tag.
+        if not _VERSION.fullmatch(body):
+            raise ToolError(f"release_tag: {tag!r} is neither {c.staging_prefix}X.Y.Z nor {c.production_prefix}X.Y.Z "
+                            f"(X.Y.Z-n also accepted), e.g. {c.staging_prefix}0.9.54 (lower case, no refs/tags/)")
         assert environment is not None
         return environment, body
 
@@ -265,7 +261,7 @@ class ReleaseTagTools:
     def run(self, call: PlannedCall, approval: ReleaseApproval | None = None) -> str:
         tag, commit, environment = str(call.args["tag"]), str(call.args["commit"]), str(call.args["environment"])
         # Judged from the tag itself, not from what the call says: a production tag never goes out as staging.
-        tag_environment, tag_body = self._checked(tag)
+        tag_environment, _ = self._checked(tag)
         if tag_environment != environment:
             raise ToolError(f"release_tag: {tag} is not a {environment} tag")
         if not _SHA.fullmatch(commit):
@@ -274,12 +270,6 @@ class ReleaseTagTools:
             self._approved(tag, commit, approval)
         if self._run([self._git, "cat-file", "-e", f"{commit}^{{commit}}"], self._checkout).returncode != 0:
             self._git_out("fetch", "-q", self._remote, commit)
-        if self._repo.lower() == "lambdatheory/auradesk":
-            version, suffix, _ = tag_body.partition("-")
-            expected = f'var Version = "v{version}"' if suffix else f'const Version = "{version}"'
-            source = self._git_out("show", f"{commit}:backend/internal/version/version.go")
-            if expected not in source.splitlines():
-                raise ToolError(f"release_tag: {tag} does not match the product version at {commit[:12]}")
         tagger = self._git_out("var", "GIT_COMMITTER_IDENT")
         body = f"object {commit}\ntype commit\ntag {tag}\ntagger {tagger}\n\n{environment} {tag} (Hibernaut)\n"
         tag_object = self._write_tag(body)

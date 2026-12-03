@@ -18,7 +18,7 @@ from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
 from agent_runtime.adapters.channels.ingress import FeishuGroup
-from agent_runtime.adapters.delivery import DeliveryConfig, parse_delivery
+from agent_runtime.adapters.delivery import DeliveryConfig, parse_delivery, version_file_of
 from agent_runtime.adapters.executor_cli.claude_code import (
     AGENT_PROFILE_KEYS,
     EXECUTOR_KEYS,
@@ -2060,6 +2060,9 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
         delivery = (
             parse_delivery(f"projects.{name}.delivery", item["delivery"], repo=repo) if "delivery" in item else None
         )
+        checkout = _project_checkout(str(name), item, repo)
+        if delivery is not None:
+            delivery = dataclasses.replace(delivery, version_file=version_file_of(Path(checkout)))
         release = parse_release(f"projects.{name}.release", item["release"]) if "release" in item else None
         if release is not None and delivery is None:
             raise ValueError(f"projects.{name}.release needs [projects.{name}.delivery]: its git_command and "
@@ -2071,7 +2074,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
             inbox_id=primary,
             rules=rules,
             repo=repo,
-            checkout=_project_checkout(str(name), item, repo),
+            checkout=checkout,
             worktree_backend=backend,
             terminal_backend=terminal,
             orca_create_terminal=table_entry.flag("orca_create_terminal", False),

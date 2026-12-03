@@ -40,7 +40,7 @@ class TestSDEDelivery(SDEDeliveryCase):
         self.assertIn("## Delivery", dev_call["prompt"])
         self.assertIn(f"sets the version in {VERSION_FILE}", dev_call["prompt"])
         self.assertIn("do not push, open a pull request or merge", dev_call["prompt"])
-        self.assertEqual(self.gh_state()["prs"][0]["title"], "Pkg 0.5.0: Reject zero divisors")
+        self.assertEqual(self.gh_state()["prs"][0]["title"], "Reject zero divisors")
 
     async def test_a_task_from_a_github_issue_links_its_pr_to_the_issue(self):
         self.set_plan(sde=[dev({"calc.py": "x = 1\n"})])

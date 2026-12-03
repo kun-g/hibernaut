@@ -34,8 +34,8 @@ def test_approved_role_memory_is_committed_with_the_rest(tmp_path: Path, with_ro
             opened.lay_out("hibernaut")
             from memory_hub import WriteProposal
             queued = opened.propose_write(WriteProposal(
-                target_uri="proj://hibernaut/instructions.md", op="append", content="rule", rationale="r"))
+                target_uri="proj://hibernaut/pinned.md", op="append", content="rule", rationale="r"))
             opened.approve_proposal(queued.proposal_id or "", actor="owner")
-            assert "projects/hibernaut/instructions.md" in git("ls-files")
+            assert "projects/hibernaut/pinned.md" in git("ls-files")
     finally:
         opened.close()

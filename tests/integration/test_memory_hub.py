@@ -68,7 +68,7 @@ def test_phase3_primary_writer_mcp_http_auth_and_git_commit(tmp_path: Path, fast
             method="POST",
             token="tok_ro",
             body={
-                "target_uri": "proj://hibernaut/instructions.md",
+                "target_uri": "proj://hibernaut/pinned.md",
                 "op": "append",
                 "content": "- rule",
                 "rationale": "r",
@@ -96,7 +96,7 @@ def test_phase3_primary_writer_mcp_http_auth_and_git_commit(tmp_path: Path, fast
                 "params": {
                     "name": "memory_propose_write",
                     "arguments": {
-                        "target_uri": "proj://hibernaut/instructions.md",
+                        "target_uri": "proj://hibernaut/pinned.md",
                         "op": "append",
                         "content": "- Primary writer rule via MCP.",
                         "rationale": "remote propose",
