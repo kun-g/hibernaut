@@ -1470,10 +1470,10 @@ def build_daemon_from_config(
         def _consult(session: SessionRef, brief: str, question: str) -> tuple[str, str] | None:
             # The consultation a new stuck approval gets (AgentWorker._dispatcher_question), for one that never had it.
             spec = session.forward
-            # A forward stored before question_parents were kept still names the session that sent it.
             parents = list(spec.question_parents) if spec else []
-            if spec is not None and not parents and spec.parent_session_id and spec.forwarded_from:
-                parents = [spec.parent_session_id]
+            if spec is not None and spec.forwarded_from and not parents:
+                # Forwarded before question_parents were kept: which session dispatched it is not known for sure.
+                return None
             asked = dispatcher_question(
                 session.inbox_id, session.executor_id or "",
                 {"request": session.pending_request_id, "asker": session.session_id, "brief": brief,
@@ -1483,12 +1483,13 @@ def build_daemon_from_config(
             )
             if asked is None:
                 return None
-            stored, duplicate = daemon.inbox.append(asked)
+            before = daemon.inbox.consultation(asked.payload["request"])
+            if before:
+                return asked.inbox_id, "queued" if before == "open" else "answered"
+            _, duplicate = daemon.inbox.append(asked)
             if not duplicate:
                 daemon.pool.wake(asked.inbox_id)
-                return asked.inbox_id, "sent"
-            # Asked before: still queued, or the dispatcher already answered and the approval stayed stuck.
-            return asked.inbox_id, "queued" if stored.status in ("pending", "processing") else "answered"
+            return asked.inbox_id, "sent"
 
         look_around_triage = LookAroundTriage(
             workspaces=daemon.workspaces, deliveries=deliveries, sessions=daemon.sessions,

@@ -1,3 +1,5 @@
+from datetime import UTC, datetime, timedelta
+
 from agent_runtime.adapters.autonomous_protocol import AutonomousCheckpoint
 from agent_runtime.adapters.executor_cli.look_around_triage import LookAroundTriage
 from agent_runtime.adapters.executor_cli.sde import _State  # pyright: ignore[reportPrivateUsage]
@@ -11,9 +13,10 @@ def waiting(stage, **fields):
 
 
 class TestUnattendedEdges(TriageCase):
-    def suspend(self, checkpoint, request="req-1"):
+    def suspend(self, checkpoint, request="req-1", since=timedelta(days=2)):
         self.sessions.save(SessionRef(session_id="sde-1", inbox_id=f"{INBOX}:sde", work_key="github:o/r#7",
-                                      status="suspended", pending_request_id=request, checkpoint=checkpoint))
+                                      status="suspended", pending_request_id=request, checkpoint=checkpoint,
+                                      updated_at=(datetime.now(UTC) - since).isoformat()))
 
     def run_with(self, consult):
         self.asked = []
@@ -37,7 +40,16 @@ class TestUnattendedEdges(TriageCase):
         self.suspend(waiting("delivery_pending", reason="gh pr merge failed"))
         result = self.run_with(lambda: ("proj:hibernaut", "answered"))
         [decision] = result.decisions
-        self.assertIn("proj:hibernaut 已经答过，审批仍挂着", decision.question)
+        # It was consulted when it suspended, so no card ever reached the person: say how to decide it.
+        self.assertIn("proj:hibernaut 已经处理过，审批仍挂着", decision.question)
+        self.assertIn("hibernaut_resolve_approval 对 req-1 批准或拒绝", decision.question)
+        self.assertNotIn("审批卡上", decision.question)
+
+    def test_a_fresh_approval_is_left_to_its_card(self):
+        # Switchboard may still be pacing its card to the person: handing it over now could ask twice.
+        self.suspend(waiting("delivery_pending", reason="gh pr merge failed"), since=timedelta(minutes=20))
+        result = self.run_with(lambda: ("proj:hibernaut", "sent"))
+        self.assertEqual((self.asked, result.decisions, result.notes), ([], (), ()))
 
     def test_one_that_could_not_be_handed_over_is_for_the_person(self):
         self.suspend(waiting("delivery_pending", reason="gh pr merge failed"))

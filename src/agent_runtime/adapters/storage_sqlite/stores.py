@@ -11,12 +11,14 @@ from typing import Any, cast
 from agent_runtime.adapters.session_json import forward_from_json, forward_to_json, task_link_from_json, task_link_to_json
 from agent_runtime.adapters.storage_sqlite.db import SQLiteDatabase
 from agent_runtime.core.models import (
+    ADVICE_SOURCE,
     CONFIG_TIMER_PREFIX,
     ConfiguredTimer,
     Event,
     EventStatus,
     OutboxMessage,
     OutboxStatus,
+    QUESTION_SOURCE,
     SessionRef,
     SessionStatus,
     TimerKind,
@@ -92,6 +94,19 @@ class SQLiteInboxAdapter:
                 ),
             )
         return replace(stored, seq=cursor.lastrowid), is_duplicate
+
+    def consultation(self, request_id: str) -> str:
+        # Where a dispatcher consultation on this approval stands: "open" while a question to any dispatcher up the
+        # chain, or the advice it sent back, is queued or running; "asked" once one was asked and is settled; "" if
+        # none was ever asked.
+        rows = self._db.fetchall(
+            "SELECT status FROM event_inbox WHERE status != 'dropped' AND ((source = ? AND substr(external_id, 1, ?) = ?) "
+            "OR (source = ? AND external_id = ?))",
+            (QUESTION_SOURCE, len(request_id) + 1, f"{request_id}:", ADVICE_SOURCE, request_id),
+        )
+        if any(row["status"] in ("pending", "processing") for row in rows):
+            return "open"
+        return "asked" if rows else ""
 
     def has_open_event(self, inbox_id: str, source: str, external_id: str) -> bool:
         row = self._db.fetchone(

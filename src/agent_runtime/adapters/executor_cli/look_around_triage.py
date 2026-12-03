@@ -22,6 +22,8 @@ LOOK_AROUND_ACTOR = "look-around"
 _DRIVE = re.compile(r"gdrive:([A-Za-z0-9_-]+)")
 _ISSUE = re.compile(r"(?<![\w-])github:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)")
 _PR_URL = re.compile(r"^https?://[^/\s]+/([^/\s]+/[^/\s]+)/pull/\d+")
+# A card younger than this may still be on its way to the person (Switchboard paces each target): not handed over.
+_HANDOVER_AFTER_SECONDS = 3600
 # Shown per worktree when it is left to a person: enough to recognise the work, not a full log.
 _SHOWN_COMMITS = 5
 
@@ -176,7 +178,10 @@ class LookAroundTriage:
             waiting = unattended(session.checkpoint) if request else None
             if request is None or waiting is None:
                 continue
-            task = f"{waiting['title'] or session.work_key}（审批 {request}，等了 {self._age(session.updated_at)}）"
+            waited = self._waited(session.updated_at)
+            if waited is not None and waited < _HANDOVER_AFTER_SECONDS:
+                continue
+            task = f"{waiting['title'] or session.work_key}（审批 {request}，等了 {_age(waited)}）"
             try:
                 sent = self._consult(session, waiting["brief"], self._card(request) or waiting["why"])
             except Exception as exc:  # noqa: BLE001
@@ -184,21 +189,24 @@ class LookAroundTriage:
                 sent, failed = None, f"交给派活方时出错（{exc}）"
             else:
                 failed = "没有派活方接得住"
-            if sent is None or sent[1] == "answered":
-                why = f"{sent[0]} 已经答过，审批仍挂着" if sent is not None else failed
-                found.decisions.append(ForDecision(task, f"{why}：{waiting['why'][:300]}（在审批卡上批准或拒绝）",
+            if sent is not None and sent[1] == "answered":
+                # One consulted when it suspended never had a card: the person decides it by its request id.
+                found.decisions.append(ForDecision(
+                    task, f"{sent[0]} 已经处理过，审批仍挂着：{waiting['why'][:300]}（用 MCP 工具 hibernaut_resolve_approval "
+                          f"对 {request} 批准或拒绝）", waiting["recommendation"] or "看会话记录再定"))
+            elif sent is None:
+                found.decisions.append(ForDecision(task, f"{failed}：{waiting['why'][:300]}（在审批卡上批准或拒绝）",
                                                    waiting["recommendation"] or "见审批卡"))
             elif sent[1] == "queued":
                 found.notes.append(f"{task}：已在 {sent[0]} 排队，等派活方处理")
             else:
                 found.notes.append(f"{task}：没经过派活方，已交给 {sent[0]} 处理")
 
-    def _age(self, updated_at: str) -> str:
+    def _waited(self, updated_at: str) -> float | None:
         try:
-            seconds = (self._clock() - datetime.fromisoformat(updated_at)).total_seconds()
-        except ValueError:
-            return "不知多久"
-        return f"{seconds / 86400:.0f} 天" if seconds >= 86400 else f"{max(seconds, 0) / 3600:.0f} 小时"
+            return (self._clock() - datetime.fromisoformat(updated_at)).total_seconds()
+        except (TypeError, ValueError):
+            return None
 
     def _triage(self, record: WorkspaceRecord, found: _Round) -> None:
         target = self._target_for(record)
@@ -337,3 +345,9 @@ def _ask(label: str, changes: list[str], evidence: tuple[str, ...]) -> ForDecisi
     else:
         advice = "保留并继续交付：这些改动还没进 main，也没有找到同一任务已合并的 PR。"
     return ForDecision(label, question, advice)
+
+
+def _age(seconds: float | None) -> str:
+    if seconds is None:
+        return "不知多久"
+    return f"{seconds / 86400:.0f} 天" if seconds >= 86400 else f"{seconds / 3600:.0f} 小时"

@@ -73,14 +73,21 @@ def test_the_look_around_hands_approvals_nobody_took_up_to_a_dispatcher_and_repo
         forward=ForwardSpec(target_inbox="proj:x:rw-misc", target_agent="sde", return_to="proj:x",
                             hop_count=1, forwarded_from="proj:x", parent_session_id="s-chat",
                             question_parents=("s-chat",))))
-    # Forwarded before question_parents were kept: the forward still names the session that sent it.
+    # Forwarded before question_parents were kept: its parent may only have passed it on, so nobody is guessed.
     daemon.sessions.save(SessionRef(session_id="s-group", inbox_id="proj:x:chat", executor_id="front"))
     daemon.sessions.save(SessionRef(
         session_id="s-old", inbox_id="proj:x:old", executor_id="sde", status="suspended", work_key="gdrive:old",
-        pending_request_id="req-old", parent_session_id="s-group",
+        pending_request_id="req-old", parent_session_id="s-group", updated_at="2026-11-20T08:00:00+00:00",
         checkpoint=waiting("delivery_pending", title="旧的一单", requirements="旧需求", reason="gh pr merge failed"),
         forward=ForwardSpec(target_inbox="proj:x:old", target_agent="sde", hop_count=1, forwarded_from="proj:x:chat",
                             parent_session_id="s-group")))
+    # Suspended a minute ago: its card may still be on the way, so it is left alone this round.
+    daemon.sessions.save(SessionRef(
+        session_id="s-fresh", inbox_id="proj:x:fresh", executor_id="sde", status="suspended", work_key="gdrive:fresh",
+        pending_request_id="req-fresh",
+        checkpoint=waiting("delivery_pending", title="刚挂起的一单", requirements="新需求", reason="gh pr merge failed"),
+        forward=ForwardSpec(target_inbox="proj:x:fresh", target_agent="sde", hop_count=1, forwarded_from="proj:x",
+                            parent_session_id="s-chat", question_parents=("s-chat",))))
     daemon.outbox.enqueue("proj:x:rw-misc", CARD, {"kind": "approval_request", "request_id": "req-fruit",
                                                     "approval_request_id": "req-fruit", "session_id": "s-fruit"})
     inner = waiting("needs_input", title="add test_counter.py", requirements="add test_counter.py",
@@ -110,7 +117,7 @@ def test_the_look_around_hands_approvals_nobody_took_up_to_a_dispatcher_and_repo
         asyncio.run(run())
         # The fruit approval went to the Steward that dispatched it, with the card the person was shown.
         asked = {e.payload["asker"]: e for e in daemon.inbox.list_events(limit=100) if e.source == QUESTION_SOURCE}
-        assert set(asked) == {"s-fruit", "s-old"} and asked["s-old"].inbox_id == "proj:x:chat"
+        assert set(asked) == {"s-fruit"}
         question = asked["s-fruit"]
         assert (question.inbox_id, question.payload["asker"], question.payload["request"]) == (
             "proj:x", "s-fruit", "req-fruit")
@@ -125,6 +132,8 @@ def test_the_look_around_hands_approvals_nobody_took_up_to_a_dispatcher_and_repo
         # The node task has nobody between it and the person: the report asks for it, with the developer's advice.
         assert "add test_counter.py（审批 req-mbp" in decide[0]
         assert "没有派活方" in decide[0] and f"推荐：{DECISION['recommendation']}" in decide[0]
+        assert "旧的一单（审批 req-old" in decide[0]
+        assert "req-fresh" not in report.content
         assert "按原 #303 分支收敛字体交付（审批 req-fruit" in decide[1] and "已交给 proj:x" in decide[1]
     finally:
         daemon.close()
