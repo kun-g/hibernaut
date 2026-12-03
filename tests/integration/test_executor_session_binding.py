@@ -102,7 +102,7 @@ class TestExecutorSessionBindingAndIngestOnly(unittest.IsolatedAsyncioTestCase):
                         "repo": "kun-g/hibernaut",
                         "checkout": str(repo_checkout),
                         "worktree_backend": "git",
-                        "executor": "claude",
+                        "default_agent": "claude",
                     }
                 },
             }

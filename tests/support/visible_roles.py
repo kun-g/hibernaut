@@ -184,7 +184,7 @@ class VisibleCase(unittest.IsolatedAsyncioTestCase):
 
     def reviewer(self, terminal=_RUNNER):
         return CoderReviewerExecutor(
-            profile=ClaudeCodeProfile(name="coder-reviewer", launcher=self.launcher(), model="claude-sonnet-5-5",
+            profile=ClaudeCodeProfile(name="code-reviewer", launcher=self.launcher(), model="claude-sonnet-5-5",
                                       effort="medium"),
             workspaces=self.workspaces, tasks=self.tasks, terminal=self.runner if terminal is _RUNNER else terminal,
         )
@@ -193,7 +193,7 @@ class VisibleCase(unittest.IsolatedAsyncioTestCase):
         overrides.setdefault("launcher", self.launcher())
         return SDEExecutor(
             profile=ClaudeCodeProfile(name="sde", timeout_seconds=timeout, **overrides),
-            options=SDEOptions(review=review, reviewer="coder-reviewer"),
+            options=SDEOptions(review=review, reviewer="code-reviewer"),
             reviewer=self.reviewer(reviewer_terminal) if review else None,
             worktree_manager=OrcaWorktreeManager(workspace_store=self.workspaces,
                                                  session_store=SQLiteSessionStoreAdapter(self.db), backend="git"),

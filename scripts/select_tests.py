@@ -59,13 +59,8 @@ STATIC_DEPS: dict[str, tuple[str, ...]] = {
     # Both start `python -m taskboard.app`; the dual-process test also `python -m switchboard.app`.
     "tests/integration/taskboard/test_m7_service.py": ("src/taskboard/app/__main__.py",),
     "tests/integration/test_taskboard_dual_process_e2e.py": ("src/taskboard/app/__main__.py", "src/switchboard/app.py"),
-    # Both start `python -m runner.service`; the pilot test also Hibernaut main(). The check program runs as a script.
-    "tests/integration/test_runner_service.py": ("src/runner/service.py", "src/runner/protocol_check.py"),
-    "tests/integration/test_runner_pilot.py": (
-        "src/runner/service.py",
-        "src/runner/protocol_check.py",
-        "src/agent_runtime/app/main.py",
-    ),
+    # Starts `python -m runner.agent_service`, which runs through runner/service.py.
+    "tests/integration/test_runner_service.py": ("src/runner/service.py", "src/runner/agent_service.py"),
     # Starts all three: switchboard.app, taskboard.app and Hibernaut main() through dual_process_hibernaut.py.
     "tests/integration/test_taskboard_triple_process_e2e.py": (
         "src/taskboard/app/__main__.py",
@@ -85,11 +80,9 @@ RESOURCE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             "tests/integration/test_bootstrap_loop.py",
             "tests/integration/test_onboarding.py",
-            "tests/integration/test_runner_pilot.py",
             "tests/integration/test_sde_delivery.py",
             "tests/unit/test_bootstrap_loop.py",
             "tests/unit/test_onboarding.py",
-            "tests/unit/test_runner_pilot.py",
             "tests/unit/test_sde_delivery.py",
         ),
     ),
@@ -170,17 +163,22 @@ RESOURCE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "schemas/runner/**",
         (
-            "tests/integration/test_runner_pilot.py",
             "tests/integration/test_runner_service.py",
             "tests/integration/test_runner_stage1.py",
             "tests/integration/test_runner_tool_gate.py",
-            "tests/unit/test_runner_pilot.py",
             "tests/unit/test_runner_service.py",
             "tests/unit/test_runner_stage1.py",
             "tests/unit/test_runner_tool_gate.py",
         ),
     ),
-    ("deploy/runner/**", ("tests/integration/test_runner_service.py", "tests/unit/test_runner_service.py")),
+    (
+        "deploy/runner/**",
+        (
+            "tests/integration/test_runner_remote.py",
+            "tests/unit/test_runner_remote.py",
+            "tests/unit/writable_sde_examples/test_writable_sde_examples.py",
+        ),
+    ),
     (
         "schemas/v1/**",
         (

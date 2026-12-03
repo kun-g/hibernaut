@@ -73,6 +73,8 @@ from agent_runtime.core.ports import (
     TimerPort,
 )
 from agent_runtime.engine.closing import close_session
+from agent_runtime.engine.handler import REMOTE_KEY, IngestResult
+from agent_runtime.engine.intake import FOR_TASK_KEY, adds_to_task, task_inbox, task_of, to_entrance
 from agent_runtime.engine.forwarding import (
     EventOrigin,
     ForwardStage,
@@ -426,6 +428,8 @@ class AgentWorker:
         max_interrupt_restarts: int = 10,
         # When the next morning digest goes out (a to_utc_iso() time); None asks for every approval at once.
         next_digest: Callable[[], str] | None = None,
+        # Places work again as if it came in now (EventHandler.readmit); None: it goes to the main inbox as it is.
+        readmit: Callable[[Event], IngestResult | None] | None = None,
     ) -> None:
         registry: dict[str, ExecutorPort] = dict(executors) if executors is not None else {}
         if executor is not None:
@@ -469,6 +473,7 @@ class AgentWorker:
         self._interrupt_poll_interval_seconds = interrupt_poll_interval_seconds
         self._max_interrupt_restarts = max_interrupt_restarts
         self._next_digest = next_digest
+        self._readmit = readmit
         self._wake_signals: dict[str, asyncio.Event] = {}
         self._retired = False
         self._interruptible = True
@@ -636,6 +641,11 @@ class AgentWorker:
                                     trace_id=_run_trace_id(batch, session_ref),
                                 )
                             )
+                            continue
+
+                        if (session_ref is None or not is_open(session_ref)) and self._outlived(
+                                inbox_id, batch, session_ref):
+                            completed_or_failed_ids.update(batch_ids)
                             continue
 
                         try:
@@ -944,6 +954,38 @@ class AgentWorker:
     def _named_session(self, event: Event) -> SessionRef | None:
         sid = event.payload.get("session_id") or event.session_id
         return self._sessions.get(sid) if isinstance(sid, str) and sid else None
+
+    def _outlived(self, inbox_id: str, batch: Sequence[Event], session: SessionRef | None) -> bool:
+        # More of a task that ended before it ran: it is new work, placed again as if it came in now, for the Steward.
+        route = self._route(inbox_id)
+        if not task_inbox(route) or not all(adds_to_task(evt) for evt in batch):
+            return False
+        if session is None:
+            open_keys = {key for status in ("active", "suspended")
+                         for s in self._sessions.list_sessions(inbox_id=inbox_id, status=status)
+                         for key in (s.correlation_key, s.work_key) if key}
+            if any(task_of(evt) in open_keys for evt in batch):
+                # A reviewer's first event of a task still open, under a key of its own.
+                return False
+        assert route is not None
+        # Settled first: still queued, it would name the task's inbox to intake again.
+        self._inbox.mark_done([evt.event_id for evt in batch])
+        refused: list[str] = []
+        for evt in batch:
+            again = replace(evt, payload={k: v for k, v in evt.payload.items() if k != FOR_TASK_KEY},
+                            event_id=new_id("evt"), external_id=f"outlived:{evt.event_id}", session_id=None,
+                            status="pending", seq=None)
+            if self._readmit is None:
+                if evt.payload.get(REMOTE_KEY):
+                    refused.append(evt.event_id)
+                else:
+                    self._queue_event(to_entrance(again, route.main_inbox))
+            elif self._readmit(again) is None:
+                refused.append(evt.event_id)
+        if refused:
+            self._inbox.mark_failed(refused, "The task it was sent for ended before it started, and no entrance of "
+                                             "its project takes it from where it came; send it again as new work")
+        return True
 
     def _belongs_elsewhere(self, inbox_id: str, event: Event) -> bool:
         # An event naming a session of another inbox, whose lease this worker does not hold. Settled here: only

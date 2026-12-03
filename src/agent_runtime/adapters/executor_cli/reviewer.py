@@ -52,7 +52,7 @@ from agent_runtime.core.ports import RunCapabilities
 
 CODE_REVIEWER_ROLE = "code-reviewer"
 _SPEC = BUILTIN_ROLE_SPECS[CODE_REVIEWER_ROLE]
-# The permission tool every reviewer launch passes; coder_reviewer.launch is its old name.
+# The permission tool every reviewer launch passes.
 REVIEW_LAUNCH_TOOL = _SPEC.launch_tool
 _READ_ONLY_TOOLS = _SPEC.tools
 _WRITE_TOOLS = _SPEC.denied_tools

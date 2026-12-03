@@ -1,91 +1,20 @@
+# The Relay token file and the hub's admission of node connections, shared by every node service.
 from __future__ import annotations
 
 import asyncio
 import logging
-import plistlib
-import sys
-import tomllib
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from runner.check_driver import CHECK_PROGRAM, ProtocolCheckDriver
 from runner.protocol import RunnerCapabilities
-from runner.protocol_check import PROTOCOL_CHECK_EXECUTOR_ID
 from runner.registry import WorkspaceAffinityStore
-from runner.service import load_service_config, service_drivers
 from runner.transport.auth import read_relay_token
 from runner.transport.relay_hub import RunnerRelayHub
 from runner.transport.ws_protocol import WSConnectionClosed, client_handshake, recv_json, send_json
-from tests.support.runner_pilot_support import ROOT, runner_toml, write_token
 from tests.support.runner_safety import _req
-from tests.support.runner_service import _run_request
-
-
-def test_driver_command_line_is_fixed_and_ignores_everything_but_the_prompt() -> None:
-    req = _run_request("0" * 40, system_prompt_append="x", output_schema={"a": 1}, executor_session_id="claude:1")
-    spec = ProtocolCheckDriver().build_command(req, Path("/anywhere"))
-    assert spec.argv == (sys.executable, "-I", "-S", "-B", str(CHECK_PROGRAM))
-    assert spec.stdin_text == req.prompt and spec.env == {}
-    assert list(service_drivers()) == [PROTOCOL_CHECK_EXECUTOR_ID]
-
-
-@pytest.fixture
-def config_file(tmp_path: Path) -> Path:
-    return runner_toml(tmp_path / "runner.toml", repo=tmp_path / "repo", port=8800, token_file=tmp_path / "relay.token")
-
-
-def test_service_config_accepts_the_pilot_shape(config_file: Path) -> None:
-    cfg = load_service_config(config_file)
-    assert (cfg.runner.max_concurrent, cfg.runner.readonly_only) == (1, True)
-    assert cfg.relay_url == "ws://127.0.0.1:8800/ws/runner"
-    assert cfg.runner.state_dir == config_file.parent.resolve() / "state"
-
-
-@pytest.mark.parametrize(
-    ("old", "new"),
-    [
-        ("max_concurrent = 1", "max_concurrent = 2"),
-        ("readonly_only = true", "readonly_only = false"),
-        ("readonly_only = true", 'readonly_only = "yes"'),
-        ('worktree_backend = "git"', 'worktree_backend = "orca"'),
-        ('interactive_surface = "none"', 'interactive_surface = "orca"'),
-        ('["hibernaut"]', '["hibernaut", "other"]'),
-        ("[namespaces.hb]", '[namespaces.ws]\nprefix = "ws"\nallowed_callers = ["x"]\n[namespaces.hb]'),
-        ("ws://127.0.0.1", "ws://0.0.0.0"),
-        ("ws://127.0.0.1", "ws://localhost"),
-        ("ws://127.0.0.1", "wss://relay.example.com"),
-        ("ws://127.0.0.1", "ws://user:pw@127.0.0.1"),
-        ("/ws/runner", "/ws/other"),
-        ("[relay]", '[executors.claude]\ncommand = "claude"\n[relay]'),
-        ("[relay]", "[relay]\nextra = 1"),
-    ],
-)
-def test_service_config_refuses_anything_wider_than_the_pilot(config_file: Path, old: str, new: str) -> None:
-    text = config_file.read_text(encoding="utf-8")
-    assert old in text
-    config_file.write_text(text.replace(old, new, 1), encoding="utf-8")
-    with pytest.raises(ValueError):
-        load_service_config(config_file)
-
-
-def test_deploy_examples_match_the_service() -> None:
-    cfg = load_service_config(ROOT / "deploy/runner/runner.example.toml")
-    pilot = tomllib.loads(
-        "\n".join(
-            line.removeprefix("# ")
-            for line in (ROOT / "hibernaut.example.toml").read_text(encoding="utf-8").split("# [runner_pilot]")[1].splitlines()
-            if " = " in line
-        )
-    )
-    assert pilot["enabled"] is False
-    assert pilot["runner_id"] == cfg.runner.runner_id and [pilot["project_key"]] == list(cfg.runner.projects)
-    assert cfg.relay_url == f"ws://127.0.0.1:{pilot['port']}/ws/runner"
-    plist = plistlib.loads((ROOT / "deploy/runner/com.hibernaut.runner.plist.example").read_bytes())
-    assert plist["ProgramArguments"][1:4] == ["-m", "runner.service", "--config"]
-    assert plist["KeepAlive"] is True and plist["RunAtLoad"] is True
-    assert set(plist["EnvironmentVariables"]) == {"PYTHONPATH", "PATH"}
+from tests.support.runner_support import write_token
 
 
 def test_relay_token_must_be_a_private_long_token(tmp_path: Path) -> None:

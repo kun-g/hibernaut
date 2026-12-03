@@ -1,6 +1,5 @@
 ---
-scope: proj:hibernaut:sde
-executor_id: sde
+scope: proj:hibernaut
 title: Short title used for the pull request
 activities: development
 base_ref: origin/main

@@ -61,7 +61,7 @@ Hibernaut 的 SDE 角色列进 `[runner.sde] roles` 后，它的开发轮派到�
 ### Hibernaut 主机
 
 6. **备份**：`cp hibernaut.toml hibernaut.toml.before-writable-sde`。
-7. **令牌**：`umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > ~/.config/hibernaut/runner-mm5.token`，每个节点一枚，不与试点、只读节点共用。
+7. **令牌**：`umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > ~/.config/hibernaut/runner-mm5.token`，每个节点一枚，不与只读节点共用。
 8. **配置**（`[runner]` 已是 relay 时只加后两段；没有 CLI agent 要派远端时写 `executors = []`，否则 `[runner]` 会接管那些 agent）：
 
    <!-- hibernaut.toml -->

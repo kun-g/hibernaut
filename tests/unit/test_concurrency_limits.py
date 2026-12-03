@@ -29,6 +29,7 @@ from agent_runtime.core.models import (
     Silent,
 )
 from agent_runtime.engine import AgentWorker
+from tests.support.direct_queue import queue_into
 from tests.support.http_listener import serve_with_short_poll
 
 MAIN_LOGGER = "agent_runtime.app.main"
@@ -282,8 +283,9 @@ class PoolCase(unittest.IsolatedAsyncioTestCase):
         self._seq += 1
         if executor is not None:
             payload["executor_id"] = executor
-        return daemon.handler.ingest(inbox_id=inbox_id, source="test", external_id=f"{text}-{self._seq}",
-                                     payload={"text": text, **payload}, correlation_key=key)
+        # Straight into the inbox: what is measured here is how runs share limits, not where triage sends an event.
+        return queue_into(daemon.handler, inbox_id=inbox_id, source="test", external_id=f"{text}-{self._seq}",
+                          payload={"text": text, **payload}, correlation_key=key)
 
     async def until(self, check, timeout=45.0):
         deadline = time.monotonic() + timeout
@@ -369,7 +371,7 @@ class TestProjectLimit(PoolCase):
 class TestExecutorLimit(PoolCase):
     async def test_one_executor_runs_at_most_its_limit_across_projects(self):
         async with self.daemon(executors={"sde": {"max_concurrency": 1}},
-                               projects={"a": TASKS, "b": {"inbox_id": "proj:b", "executor": "sde"}}) as daemon:
+                               projects={"a": TASKS, "b": {"inbox_id": "proj:b", "default_agent": "sde"}}) as daemon:
             self.post(daemon, "proj:a:issue-1", "block-1", executor="sde")
             # The project default and the deployment default count as well as an explicit executor_id.
             self.post(daemon, "proj:b", "block-2")

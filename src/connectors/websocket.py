@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from typing import Any, cast
 
 # Client half of RFC 6455, enough for one local control socket: masked text frames out, unmasked frames in.
+# Not shared with runner/transport/ws_protocol.py: connectors may not import runner (.importlinter).
 _GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _TEXT, _CLOSE, _PING, _PONG = 0x1, 0x8, 0x9, 0xA
 MAX_MESSAGE_BYTES = 1_048_576

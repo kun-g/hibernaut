@@ -6,7 +6,7 @@ import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar, Literal, TypeAlias
+from typing import Any, Literal, TypeAlias
 
 from agent_runtime.core.models import PermissionDecision
 
@@ -43,7 +43,6 @@ class AutoModePermissionAdapter:
             "orca.agent.launch",
             "code_reviewer.launch",
             "sde.launch",
-            "runner.protocol_check.launch",
             "steward.launch",
             # The worker limits forwards by project, whitelist and hop count whatever this says; move it to the defer
             # list to also ask a person every time.
@@ -106,7 +105,6 @@ class AutoModePermissionAdapter:
             "code_reviewer.launch",
             # Asks again on every resume, so an answer never lets it through.
             "orca.agent.launch",
-            "runner.protocol_check.launch",
             "memory_search",
             "memory_read",
             "memory_propose_write",
@@ -130,8 +128,6 @@ class AutoModePermissionAdapter:
             "release_tag",
         }
     )
-    # Old tool name -> current name: a rule written for the old name applies to the new one.
-    TOOL_ALIASES: ClassVar[dict[str, str]] = {"coder_reviewer.launch": "code_reviewer.launch"}
     DANGEROUS_SUBSTRINGS: tuple[str, ...] = (
         "rm -rf",
         "DROP TABLE",
@@ -146,20 +142,10 @@ class AutoModePermissionAdapter:
         block_tools: frozenset[str] | None = None,
         steward_tools: frozenset[str] | None = None,
     ) -> None:
-        self._allow_tools = self._canonical(allow_tools if allow_tools is not None else self.DEFAULT_ALLOW_TOOLS)
-        self._defer_tools = self._canonical(defer_tools if defer_tools is not None else self.DEFAULT_DEFER_TOOLS)
-        self._block_tools = self._canonical(block_tools if block_tools is not None else self.DEFAULT_BLOCK_TOOLS)
-        self._steward_tools = self._canonical(
-            steward_tools if steward_tools is not None else self.DEFAULT_STEWARD_TOOLS
-        )
-
-    @classmethod
-    def _canonical(cls, tools: frozenset[str]) -> frozenset[str]:
-        return frozenset(cls.TOOL_ALIASES.get(t, t) for t in tools)
-
-    @classmethod
-    def canonical_tool(cls, tool: str) -> str:
-        return cls.TOOL_ALIASES.get(tool, tool)
+        self._allow_tools = allow_tools if allow_tools is not None else self.DEFAULT_ALLOW_TOOLS
+        self._defer_tools = defer_tools if defer_tools is not None else self.DEFAULT_DEFER_TOOLS
+        self._block_tools = block_tools if block_tools is not None else self.DEFAULT_BLOCK_TOOLS
+        self._steward_tools = steward_tools if steward_tools is not None else self.DEFAULT_STEWARD_TOOLS
 
     def with_tables(self, *tables: PermissionTable) -> AutoModePermissionAdapter:
         # Each table over the one before: a tool it names takes that tier and leaves the others. What this gate blocks
@@ -169,8 +155,7 @@ class AutoModePermissionAdapter:
             "person": set(self._defer_tools), "block": set(self._block_tools),
         }
         for table in tables:
-            for raw, tier in table.tiers.items():
-                tool = self.canonical_tool(raw)
+            for tool, tier in table.tiers.items():
                 if tool in self._block_tools:
                     continue
                 for tools in sets.values():
@@ -182,7 +167,6 @@ class AutoModePermissionAdapter:
         )
 
     def check(self, tool_name: str, args: dict[str, Any]) -> PermissionDecision:
-        tool_name = self.TOOL_ALIASES.get(tool_name, tool_name)
         if tool_name in self._block_tools:
             return PermissionDecision(
                 action="block",
