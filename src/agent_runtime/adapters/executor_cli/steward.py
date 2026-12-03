@@ -57,6 +57,7 @@ from agent_runtime.core.models import (
 from agent_runtime.core.ports import RunCapabilities, SessionStorePort
 from agent_runtime.engine.forwarding import returned_pieces
 from agent_runtime.engine.handler import DECIDED_BY_KEY
+from agent_runtime.engine.intake import OpenTask
 
 STEWARD_ROLE = "steward"
 GLOBAL_STEWARD_SKILL = "steward-global"
@@ -80,6 +81,7 @@ STEWARD_SCHEMA: dict[str, Any] = {
 }
 
 _MAX_SUGGESTIONS = 5
+_MAX_OPEN_TASKS = 40
 _SUGGESTION_SCHEMA = {"type": "object", "required": ["suggestions"], "properties": {
     "suggestions": {"type": "array", "maxItems": _MAX_SUGGESTIONS, "items": {
         "type": "object", "required": ["title", "detail"], "properties": {
@@ -338,6 +340,8 @@ class StewardExecutor:
         group: Callable[[str], GroupRoster | None] = lambda _inbox_id: None,
         # The project's release_tag, where the project is released by Hibernaut.
         release: ReleaseTools | None = None,
+        # The project's tasks that have not ended, read anew for every run.
+        open_tasks: Callable[[], Sequence[OpenTask]] = lambda: (),
     ) -> None:
         self._profile = profile
         self._checkouts = checkouts
@@ -351,6 +355,7 @@ class StewardExecutor:
         self._scope = scope
         self._group = group
         self._release = release
+        self._open_tasks = open_tasks
         # event_id -> the morning report its look-around returned, until the Outbox has it.
         self._reports: dict[str, MorningReport] = {}
 
@@ -636,6 +641,8 @@ class StewardExecutor:
         # After everything that stays the same between turns, so the prompt cache keeps that part.
         if baseline:
             parts.extend(f"## {name}\n{text}" for name, text in baseline.volatile if text)
+        if scope is None and not tools.advisory and not tools.look_around:
+            parts.append(open_tasks_prompt(self._open_tasks()))
         async with tools.serve() as socket_path:
             server = {"command": sys.executable, "args": [*_launcher_args(), socket_path]}
             role_args = (
@@ -693,6 +700,24 @@ class StewardExecutor:
     def _emit(self, session_id: str, native: str | None, detail: str, status: EmitStatus) -> Emit:
         return Emit(messages=(f"[{self._profile.name}] {status}: {detail}",), session_id=session_id,
                     executor_session_id=native, status=status)
+
+
+def open_tasks_prompt(tasks: Sequence[OpenTask]) -> str:
+    head = (
+        "## Open tasks\nThe project's tasks that have not ended, one per inbox, newest first. An event whose key names "
+        "one of them went straight to its inbox; what reaches you is new, or did not say which task it adds to. What "
+        "adds to one of these goes to its inbox with continues set to its key."
+    )
+    if not tasks:
+        return f"{head}\n(none)"
+    rows = [
+        f"- `{t.inbox_id}`, key `{t.key}`, {t.agent_id or 'default agent'}, {t.status}, updated {t.updated_at}: "
+        f"{t.title or '(no title)'}{f' — {t.summary}' if t.summary else ''}"
+        for t in tasks[:_MAX_OPEN_TASKS]
+    ]
+    more = [f"({len(tasks) - _MAX_OPEN_TASKS} older ones are left out; list_sessions shows them)"] if (
+        len(tasks) > _MAX_OPEN_TASKS) else []
+    return "\n".join([head, *rows, *more])
 
 
 def _returns_note(events: Sequence[Event], session: SessionRef | None) -> str:

@@ -178,7 +178,8 @@ class ProjectConfig:
 
     def route(self, inbox_id: str) -> InboxRoute:
         bound = next((b.binding for b in (*self.expert_bindings, *self.inbox_bindings) if b.rule.matches(inbox_id)), None)
-        return InboxRoute(project=self.name, binding=bound, has_bindings=bool(self.inbox_bindings))
+        return InboxRoute(project=self.name, binding=bound, has_bindings=bool(self.inbox_bindings),
+                          main_inbox=self.inbox_id, entrance=inbox_id == self.inbox_id)
 
     @property
     def executor(self) -> str | None:

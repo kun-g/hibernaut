@@ -109,33 +109,33 @@ class TestProjectAdoption(unittest.TestCase):
         self.assertEqual(auto.check(MERGE_TOOL, {}).action, "allow")
         self.assertNotEqual(OPEN_PR_TOOL, MERGE_TOOL)
 
-    def test_development_dispatch_templates_route_to_sde_and_reviews_keep_their_route(self):
+    def test_development_dispatch_templates_go_to_the_steward_and_reviews_name_their_reviewer(self):
         drive_meta, body = parse_task_markdown((REPO / "docs/dispatch/sde-task.drive.md").read_text(encoding="utf-8"))
-        self.assertEqual(drive_meta["executor_id"], "sde")
+        # The Steward at the main inbox chooses the agent of a new task; a sender only names one as a hint.
+        self.assertNotIn("executor_id", drive_meta)
+        self.assertNotIn("agent_id", drive_meta)
         self.assertTrue(body)
         sde_event = json.loads((REPO / "docs/dispatch/sde-task.json").read_text(encoding="utf-8"))
-        self.assertEqual(sde_event["payload"]["executor_id"], "sde")
+        self.assertFalse({"executor_id", "agent_id"} & set(sde_event["payload"]))
         review_event = json.loads((REPO / "docs/dispatch/review-task.json").read_text(encoding="utf-8"))
         self.assertEqual(review_event["payload"]["executor_id"], "code-reviewer")
-        readme = (REPO / "README.md").read_text(encoding="utf-8")
-        self.assertIn("executor_id: sde", readme)
+        self.assertTrue(review_event["payload"]["review_of"])
 
-    def test_dispatch_templates_name_an_agent_their_inbox_allows_in_the_example_config(self):
+    def test_dispatch_templates_go_to_the_main_inbox_of_the_example_config(self):
         cfg = parse_config(tomllib.loads((REPO / "hibernaut.example.toml").read_text(encoding="utf-8")), base_dir=REPO)
+        project = cfg.projects["hibernaut"]
         drive_meta, _ = parse_task_markdown((REPO / "docs/dispatch/sde-task.drive.md").read_text(encoding="utf-8"))
-        targets = [(drive_meta["scope"], drive_meta["executor_id"])]
+        inboxes = [drive_meta["scope"]]
         for name in ("sde-task.json", "review-task.json"):
-            event = json.loads((REPO / "docs/dispatch" / name).read_text(encoding="utf-8"))
-            targets.append((event["inbox_id"], event["payload"]["executor_id"]))
-        for inbox_id, agent in targets:
-            with self.subTest(inbox_id=inbox_id, agent=agent):
-                binding = cfg.projects["hibernaut"].route(inbox_id).binding
-                assert binding is not None
-                self.assertTrue(binding.allows(agent))
-        # A review finds the developer's worktree by key inside its own inbox.
-        self.assertEqual(len({inbox_id for inbox_id, _ in targets}), 1)
+            inboxes.append(json.loads((REPO / "docs/dispatch" / name).read_text(encoding="utf-8"))["inbox_id"])
+        self.assertEqual(set(inboxes), {project.inbox_id})
+        # A review of a task still open goes straight to the task's inbox; one that finds none stays in the main
+        # inbox, whose binding must take the reviewer it names.
+        binding = project.route(project.inbox_id).binding
+        assert binding is not None
+        self.assertTrue(binding.allows("code-reviewer"))
 
-    def test_drive_template_routes_to_sde_with_its_activities(self):
+    def test_drive_template_reaches_the_main_inbox_with_its_activities(self):
         drive = _FakeDriveClient()
         drive.add_file("f1", "sde-task.md", (REPO / "docs/dispatch/sde-task.drive.md").read_text(encoding="utf-8"))
         handler = Mock()
@@ -143,7 +143,7 @@ class TestProjectAdoption(unittest.TestCase):
         handler.ingest.return_value = Mock(duplicate=False)
         DriveTaskPoller(handler, client=drive, default_inbox_id="proj:hibernaut", root_folder_id="root-1").poll_once()
         payload = handler.ingest.call_args.kwargs["payload"]
-        self.assertEqual(payload["executor_id"], "sde")
+        self.assertNotIn("executor_id", payload)
         self.assertEqual(payload["activities"], "development")
         self.assertIn("## Acceptance", payload["body"])
 

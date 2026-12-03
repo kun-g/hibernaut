@@ -473,6 +473,7 @@ class SQLiteDatabase:
                 ON sessions (work_key, status)
             """
         )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox_session ON event_inbox (session_id, seq)")
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_sessions_parent

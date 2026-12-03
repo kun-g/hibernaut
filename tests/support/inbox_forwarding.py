@@ -106,13 +106,14 @@ class ForwardCase(unittest.IsolatedAsyncioTestCase):
         self.woken: list[str] = []
         self.policy: Any = "defer"
         self.ledger: Ledger | None = None
+        self.route_of: Callable[[str], InboxRoute | None] = routes
 
     def worker(self, name: str = "w1", hold: Any = None) -> AgentWorker:
         return AgentWorker(
             worker_id=name, inbox=self.inbox, timers=InMemoryTimerStore(), memory=InMemoryMemoryStore(),
             permissions=self.permissions, outbox=self.outbox, lock=self.lock, sessions=self.sessions,
             executors=self.agents, project_default_executor="steward", global_default_executor="steward",
-            routes=routes, on_forward=self.woken.append, new_event_policy=self.policy, max_retries=1,
+            routes=self.route_of, on_forward=self.woken.append, new_event_policy=self.policy, max_retries=1,
             run_ledger=self.ledger, hold=hold,
         )
 

@@ -134,6 +134,41 @@ class SQLiteInboxAdapter:
         )
         return [self._row_to_event(row) for row in rows]
 
+    def list_queued(self, correlation_key: str | None = None) -> list[Event]:
+        rows = self._db.fetchall(
+            f"""
+            SELECT {_EVENT_COLUMNS}
+            FROM event_inbox
+            WHERE status IN ('pending', 'processing') AND (? IS NULL OR correlation_key = ?)
+            ORDER BY seq ASC
+            """,
+            (correlation_key, correlation_key),
+        )
+        return [self._row_to_event(row) for row in rows]
+
+    def first_events(self, session_ids: Collection[str]) -> dict[str, Event]:
+        found: dict[str, Event] = {}
+        ids = list(dict.fromkeys(session_ids))
+        # 500 stays under SQLite's smallest default bound-parameter limit (999).
+        for start in range(0, len(ids), 500):
+            part = ids[start : start + 500]
+            placeholders = ",".join("?" for _ in part)
+            rows = self._db.fetchall(
+                f"""
+                SELECT {_EVENT_COLUMNS}
+                FROM event_inbox
+                WHERE seq IN (
+                    SELECT MIN(seq) FROM event_inbox WHERE session_id IN ({placeholders}) GROUP BY session_id
+                )
+                """,
+                tuple(part),
+            )
+            for row in rows:
+                event = self._row_to_event(row)
+                if event.session_id is not None:
+                    found[event.session_id] = event
+        return found
+
     def claim_pending(self, inbox_id: str, event_ids: Collection[str] | None = None) -> list[Event]:
         wanted = set(event_ids) if event_ids is not None else None
         with self._db.transaction() as conn:
@@ -752,18 +787,15 @@ class SQLiteSessionStoreAdapter:
         inbox_id: str | None = None,
         status: str | None = None,
         parent_session_id: str | None = None,
+        correlation_key: str | None = None,
     ) -> list[SessionRef]:
         clauses: list[str] = []
         params: list[Any] = []
-        if inbox_id:
-            clauses.append("inbox_id = ?")
-            params.append(inbox_id)
-        if status:
-            clauses.append("status = ?")
-            params.append(status)
-        if parent_session_id:
-            clauses.append("parent_session_id = ?")
-            params.append(parent_session_id)
+        for column, value in (("inbox_id", inbox_id), ("status", status), ("parent_session_id", parent_session_id),
+                              ("correlation_key", correlation_key)):
+            if value:
+                clauses.append(f"{column} = ?")
+                params.append(value)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = self._db.fetchall(
             f"""

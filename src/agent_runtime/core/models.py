@@ -258,6 +258,11 @@ class InboxRoute:
     forward_to: tuple[str, ...] = ()
     # A system inbox: it takes work from a person only (see AgentWorker and ForwardStage), and passes none on.
     system: bool = False
+    # The main inbox of the inbox's project, where its events from outside arrive; empty outside a project.
+    main_inbox: str = ""
+    # A Steward triages what arrives here: the main inbox, or the inbox of a project group. Every other project inbox
+    # holds one task.
+    entrance: bool = False
 
 
 class AgentNotAllowed(ValueError):

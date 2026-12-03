@@ -65,6 +65,21 @@ class InMemoryInbox:
             if evt.inbox_id == inbox_id and evt.status == "processing"
         ]
 
+    def list_queued(self, correlation_key: str | None = None) -> list[Event]:
+        return [
+            evt
+            for evt in self._events
+            if evt.status in ("pending", "processing")
+            and (correlation_key is None or evt.correlation_key == correlation_key)
+        ]
+
+    def first_events(self, session_ids: Collection[str]) -> dict[str, Event]:
+        found: dict[str, Event] = {}
+        for evt in self._events:
+            if evt.session_id in session_ids and evt.session_id not in found:
+                found[evt.session_id] = evt
+        return found
+
     def claim_pending(self, inbox_id: str, event_ids: Collection[str] | None = None) -> list[Event]:
         claimed: list[Event] = []
         updated: list[Event] = []
@@ -344,6 +359,7 @@ class InMemorySessionStore:
         inbox_id: str | None = None,
         status: SessionStatus | None = None,
         parent_session_id: str | None = None,
+        correlation_key: str | None = None,
     ) -> list[SessionRef]:
         rows = [
             s
@@ -351,6 +367,7 @@ class InMemorySessionStore:
             if (not inbox_id or s.inbox_id == inbox_id)
             and (not status or s.status == status)
             and (not parent_session_id or s.parent_session_id == parent_session_id)
+            and (not correlation_key or s.correlation_key == correlation_key)
         ]
         rows.sort(key=lambda s: s.updated_at, reverse=True)
         return rows

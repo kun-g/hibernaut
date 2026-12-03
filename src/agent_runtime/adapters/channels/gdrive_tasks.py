@@ -486,6 +486,8 @@ class DriveTaskPoller:
                 correlation_key=correlation_key,
                 payload=payload,
             )
+            # Hibernaut may queue it elsewhere: at the project's main inbox, or with the open task its key names.
+            listed[external_id] = ingest_res.inbox_id or inbox_id
             if ingest_res.duplicate:
                 self._dropped_revisions.add(external_id)
                 logging.getLogger(__name__).warning(

@@ -6,25 +6,40 @@ Inbox 是串行队列：同一个 `inbox_id` 一次只跑一件，不同 `inbox_
 
 | 写法 | 用途 | 例 |
 |---|---|---|
-| `proj:<p>` | 项目主入口，外部来的事件默认到这里，由 `steward` 分诊 | `proj:hibernaut` |
-| `proj:<p>:<role>` | 固定角色队列（三段），同一角色的活串行做 | `proj:hibernaut:sde`、`proj:hibernaut:review` |
-| `proj:<p>:<role>:<slug>` | 动态队列（四段），为要并发的一件独立的活另开 | `proj:hibernaut:sde:issue-42` |
+| `proj:<p>` | 项目主 Inbox：外部来的事件都先到这里（认得的直接投给任务，见「入口与分诊」），由 `steward` 分诊 | `proj:hibernaut` |
+| `proj:<p>:<role>:<slug>` | 任务 Inbox（四段）：一件任务一个，由 Steward 新开 | `proj:hibernaut:sde:issue-42` |
+| `proj:<p>:<role>` | 旧的固定角色队列（三段）：不再接新任务；还开着的任务在这里做完，补充照样投回这里 | `proj:hibernaut:sde` |
 | `sys:*`、`user:*` | 不属于任何项目的顶层 Inbox：系统运维、个人事务 | `sys:ops`、`user:main` |
 
 - 项目 Inbox 须被该项目的 `inbox_id` 规则匹配；项目写了绑定的，还须被某条绑定覆盖，否则转投被拒。
 - `<slug>` 取任务的稳定短名（Issue 号、主题），同一件活的后续事件沿用同一个，不用随机值。
 - Memory 分区名由 `inbox_id` 得出，所以它不能含 `/`、`\`、`..`。同一项目的 Inbox 共用项目记忆；`sys:*`、`user:*` 与其他绑定了 `workdir` 的 Inbox 各有各的记忆（[`architecture.md`](architecture.md) §14）。
 
-## 串行复用还是并发分桶
+## 入口与分诊
 
-- **复用 `proj:<p>:<role>`（默认）**：几件活改同一批文件、后一件要用前一件的结果，或不急。一条队列，先到先做，不产生合并冲突。
-- **另开 `proj:<p>:<role>:<slug>`**：几件活互不依赖、改动基本不重叠，而且并发确实能省时间。每个 Inbox 有自己的会话与 `hb-*` worktree。
-- **同一件活的后续**（返工、追问、评审意见）回到原来的 Inbox 和会话，不另开桶。
-- 分桶不是加快的办法：总并发仍受本机槽位 `[runner.local] max_concurrent`（派给 Relay 节点的 Run 不占）与 `[projects.*]`、`[agents.*]`、`[executors.*]` 的 `max_concurrency` 限制。
+外部来的事件（飞书、GitHub、Taskboard、Drive、`POST /events`、MCP `hibernaut_ingest_event`）进 Event Inbox 前由代码先定落点，只看主 Inbox 默认 agent 是 `steward` 的项目；没有 Steward 的项目照旧投到发件方写的 Inbox。
+
+1. **认得的直接投**：事件的键（`review_of`，其次 `correlation_key`：同一个 Issue、PR、飞书话题、之前派活的任务键）正好对上本项目一件还开着的任务（任务 Inbox 里 `active`/`suspended` 的会话，或已投进去还没开始的事件），直接投到那件任务的 Inbox，不经 Steward；正在跑的并进它的会话。对上两件以上的交给 Steward。
+2. **认不得的交 Steward**：投到项目主 Inbox。发件方写的是别的项目 Inbox 的，也改投主 Inbox：原来的 `inbox_id` 写进 `payload.requested_inbox`，点名的 agent 移出 `agent_id`/`executor_id`、写进 `requested_agent`，只作提示；Steward 照不照做都写一句理由。这两个键只有 Hibernaut 能写，发件方带了会被去掉。
+3. 项目群绑定的 Inbox（见「项目群」）是另一个入口，同样的规则，事件不改投主 Inbox。
+4. 不动的：带 `session_id` 的、审批回复、关闭会话的请求，以及开着的 `[runner_pilot]` 的 Inbox。
+5. Steward 的提示里有「Open tasks」：本项目所有还没结束的任务，每件一行（Inbox、键、agent、状态、标题与第一句话）。它对每件事件三选一：
+   - **补充**：转投那件任务的 Inbox，`continues` 填任务键；还没开始的同批处理，正在跑或挂起的进原会话。任务已结束则被拒，按新任务另开 Inbox。
+   - **新任务**：开新的 `proj:<p>:<role>:<slug>`。
+   - **自己答**。
+
+回执（`POST /events` 与 MCP）里的 `inbox_id` 是最终落点。
+
+## 一件任务一个 Inbox
+
+- 新任务开自己的 `proj:<p>:<role>:<slug>`，哪怕和别的活改同一批文件。转投时由代码检查：目标是三段的固定角色队列，或已有别的任务（开着的会话、排着的事件）的 Inbox，都拒绝，并说明要新开 Inbox 或带 `continues` 补充。
+- **同一件任务的后续**（返工、追问、评审意见）带 `continues` 回到原来的 Inbox 和会话。
+- 每个任务 Inbox 有自己的会话与 `hb-*` worktree。
+- Inbox 多了不会多跑：总并发仍受本机槽位 `[runner.local] max_concurrent`（派给 Relay 节点的 Run 不占）与 `[projects.*]`、`[agents.*]`、`[executors.*]` 的 `max_concurrency` 限制，超出的排队等。
 
 ## 依赖
 
-- **两步以内的顺序依赖**（先做 A 再做 B）：投同一个 Inbox，靠队列保证顺序；要看 A 的结果再决定 B，就带 `return_to` 转投 A，结果回来后再派 B。
+- **两步以内的顺序依赖**（先做 A 再做 B）：带 `return_to` 转投 A，结果回来后再派 B（作为 A 的补充，或新任务）。
 - **更复杂的依赖**（多节点、扇入扇出、跨天、要看状态或重排）：交给 Taskboard 建任务和 DAG 依赖，由它在上游完成后派发；不要用多级转投或在 Memory 里手工维护依赖图。
 
 ## 非项目 Inbox 的 `workdir`
@@ -171,6 +186,9 @@ approvers = ["ou_kun"]               # 这个项目所有 Inbox 的审批只认�
 | 事件里的 `explicit_workdir` 不能把有绑定的非项目 Inbox 换到别的目录 | 本轮拒绝 |
 | 一件外部事件最多主动转投 3 次（`MAX_FORWARD_HOPS = 3`）；回投是对转投的答复，不计数 | 转投被拒，当前 agent 就地答复 |
 | 不能转投给同一 `(inbox_id, agent_id)` | 拒绝 |
+| 项目内的新任务不进三段的固定角色队列，也不进已有别的开着任务的 Inbox | 转投被拒，说明新开 Inbox 或带 `continues` |
+| `continues` 只认目标 Inbox 里还开着的那件任务 | 转投被拒，按新任务另投 |
+| 外部事件只进主 Inbox、项目群 Inbox 或键对上的开着的任务 Inbox（主 Inbox 有 Steward 的项目） | 改投主 Inbox，原目标与 agent 只作提示 |
 | 系统 Inbox 不往外转投；转给它的那一轮须有人的单聊消息或本机运营者的事件，或一条来自系统 Inbox、`done`、本会话还在等的回投 | 拒绝；审批放行、Run 收尾时重判 |
 | 系统 Inbox 只收全局 Steward 转来的、绑定群里名单上的人发的、本机运营者投的和自己的审批 | 事件标记 `failed`；远端或经代理的 `POST /events` 返回 403；绑定群里名单外的人的消息在进 Event Inbox 前丢弃、不回 |
 | `[[feishu_groups]]` 的 `inbox_id` 是带 `system_tools` 的绑定的精确 pattern，或被一条 agent 全是 `steward` 的项目绑定覆盖的项目 Inbox（这时 `approvers` 必填）；一个 Inbox 只绑一个群、`chat_id` 不重复、`members` 非空 | 配置拒绝加载；热加载保留旧配置 |

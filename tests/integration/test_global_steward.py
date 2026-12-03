@@ -466,15 +466,18 @@ class EndToEndTests(ChatCase):
         self.assertEqual(len(self.replies()), 2)
 
     async def test_the_two_stay_two_behind_a_project_steward(self) -> None:
-        self.set_plan([{"calls": [forward("proj:b", "first thing")]}, {"calls": [forward("proj:b:sde", "first")]},
-                       {"calls": [forward("proj:b", "second thing")]}, {"calls": [forward("proj:b:sde", "second")]}],
+        self.set_plan([{"calls": [forward("proj:b", "first thing")]}, {"calls": [forward("proj:b:sde:first", "first")]},
+                       {"calls": [forward("proj:b", "second thing")]},
+                       {"calls": [forward("proj:b:sde:second", "second")]}],
                       [WORK, WORK])
         await self.chat("first")
         await self.chat("second")
         self.assertEqual([c["role"] for c in self.launches()], ["steward", "steward", "sde"] * 2)
         dirs = {c["cwd"] for c in self.launches() if c["role"] == "sde"}
         self.assertEqual(len(dirs), 2)
-        self.assertEqual(len(self.daemon.sessions.list_sessions(inbox_id="proj:b:sde")), 2)
+        # One task, one inbox.
+        for inbox_id in ("proj:b:sde:first", "proj:b:sde:second"):
+            self.assertEqual(len(self.daemon.sessions.list_sessions(inbox_id=inbox_id)), 1)
         self.assertEqual(len(self.replies()), 2)
 
     async def test_an_addition_goes_to_the_thing_it_belongs_to(self) -> None:
@@ -501,7 +504,7 @@ class EndToEndTests(ChatCase):
         question = {"output": {"status": "needs_input", "decision": DECISION, "summary": "", "test_evidence": "",
                                "question": "按已有约定处理吗？", "change_kind": "fix", "change_rationale": "x"}}
         self.set_plan([{"calls": [forward("proj:b", "实现文件读取")]},
-                       {"calls": [forward("proj:b:sde", "实现文件读取")]},
+                       {"calls": [forward("proj:b:sde:file-read", "实现文件读取")]},
                        {"output": {"action": "upstream", "category": "派单范围内", "message": "需要派单时约定的目录。"}},
                        {"output": {"action": "answer", "category": "派单范围内", "message": "沿用已授权的目录。"}}],
                       [question, WORK])

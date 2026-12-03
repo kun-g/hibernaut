@@ -249,6 +249,7 @@ def webhook_request_handler(
                         "event_id": result.event_id,
                         "status": result.status,
                         "duplicate": result.duplicate,
+                        "inbox_id": result.inbox_id,
                     },
                 )
                 return

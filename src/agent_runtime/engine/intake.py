@@ -1,0 +1,137 @@
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, replace
+from typing import cast
+
+from agent_runtime.core.models import Event, InboxRoute, SessionRef, is_session_close
+from agent_runtime.core.ports import InboxPort, SessionStorePort
+from agent_runtime.engine.handler import decides
+
+# Where the sender of an event from outside wanted it, kept on an event that went to the main inbox instead: what the
+# Steward reads as a hint.
+REQUESTED_INBOX_KEY = "requested_inbox"
+REQUESTED_AGENT_KEY = "requested_agent"
+# Payload keys a caller cannot set itself: only Hibernaut says where an event was meant to go.
+INTAKE_KEYS = (REQUESTED_INBOX_KEY, REQUESTED_AGENT_KEY)
+_OPEN = ("active", "suspended")
+_SUMMARY_CHARS = 200
+
+Routes = Callable[[str], InboxRoute | None]
+
+
+@dataclass(frozen=True, slots=True)
+class OpenTask:
+    inbox_id: str
+    key: str
+    # active or suspended, or queued: sent there and not started yet.
+    status: str
+    agent_id: str | None
+    title: str
+    summary: str
+    updated_at: str
+
+
+def task_inbox(route: InboxRoute | None) -> bool:
+    # A project inbox that holds one task, as opposed to an entrance where a Steward triages.
+    return route is not None and bool(route.main_inbox) and not route.entrance
+
+
+def role_queue(inbox_id: str, route: InboxRoute | None) -> bool:
+    # proj:<p>:<role>, one segment below the main inbox: a standing queue of old, which takes no new task.
+    if not task_inbox(route):
+        return False
+    assert route is not None
+    rest = inbox_id.removeprefix(f"{route.main_inbox}:")
+    return rest != inbox_id and ":" not in rest
+
+
+def _text(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _summary(event: Event | None) -> tuple[str, str]:
+    # (title, the first sentence of the task)
+    if event is None:
+        return "", ""
+    payload = event.payload
+    title = _text(payload.get("title")) or _text(payload.get("subject"))
+    body = _text(payload.get("text")) or _text(payload.get("body"))
+    # The first line of text, past headings and rules.
+    lines = (part.strip().lstrip("-*> ").strip() for part in body.splitlines() if not part.lstrip().startswith("#"))
+    line = next((part for part in lines if part.strip("-*_= ")), "")
+    sentence = line.split("。", 1)[0].split(". ", 1)[0]
+    if len(sentence) > _SUMMARY_CHARS:
+        sentence = sentence[: _SUMMARY_CHARS - 1] + "…"
+    return title, sentence
+
+
+def _agent(event: Event) -> str | None:
+    found = event.payload.get("agent_id") or event.payload.get("executor_id")
+    return found if isinstance(found, str) and found else None
+
+
+def open_tasks(
+    *, project: str, routes: Routes, sessions: SessionStorePort, inbox: InboxPort, key: str | None = None
+) -> list[OpenTask]:
+    # The tasks of a project that have not ended, newest first: a session still active or suspended in a task inbox, or
+    # work sent to one that has not started.
+    def ours(inbox_id: str) -> bool:
+        route = routes(inbox_id)
+        return task_inbox(route) and route is not None and route.project == project
+
+    found: list[SessionRef] = [
+        s for status in _OPEN for s in sessions.list_sessions(status=status, correlation_key=key)
+        if s.correlation_key and ours(s.inbox_id)
+    ]
+    firsts = inbox.first_events([s.session_id for s in found])
+    tasks: list[OpenTask] = []
+    seen: set[tuple[str, str]] = set()
+    for session in found:
+        key_of = cast(str, session.correlation_key)
+        seen.add((session.inbox_id, key_of))
+        title, summary = _summary(firsts.get(session.session_id))
+        tasks.append(OpenTask(session.inbox_id, key_of, session.status, session.agent_id, title, summary,
+                              session.updated_at))
+    for event in inbox.list_queued(key):
+        if not event.correlation_key or (event.inbox_id, event.correlation_key) in seen or not ours(event.inbox_id):
+            continue
+        seen.add((event.inbox_id, event.correlation_key))
+        title, summary = _summary(event)
+        tasks.append(OpenTask(event.inbox_id, event.correlation_key, "queued", _agent(event), title, summary,
+                              event.occurred_at))
+    tasks.sort(key=lambda task: task.updated_at, reverse=True)
+    return tasks
+
+
+def _keys(event: Event) -> Iterable[str]:
+    # What names the task an event belongs to: the task a review is of, then the event's own key.
+    review_of = _text(event.payload.get("review_of"))
+    return [found for found in (review_of, event.correlation_key) if found]
+
+
+def admit(event: Event, *, routes: Routes, sessions: SessionStorePort, inbox: InboxPort) -> Event:
+    # Where an event from outside is queued. An event of a project goes to the inbox of the open task its key names, with
+    # no Steward in between; any other goes to an entrance, its main inbox unless it came to a project group's inbox.
+    # What names a session, decides a request or closes one is about that state, and stays where it was sent.
+    if event.session_id or decides(event.payload) or is_session_close(event):
+        return event
+    route = routes(event.inbox_id)
+    if route is None or not route.main_inbox:
+        return event
+    for key in _keys(event):
+        places = {task.inbox_id for task in open_tasks(project=route.project, routes=routes, sessions=sessions,
+                                                        inbox=inbox, key=key)}
+        if len(places) == 1:
+            return replace(event, inbox_id=places.pop())
+        if places:
+            # Several tasks share the key: the Steward tells which one this is.
+            break
+    if route.entrance:
+        return event
+    payload = {k: v for k, v in event.payload.items() if k not in ("agent_id", "executor_id")}
+    payload[REQUESTED_INBOX_KEY] = event.inbox_id
+    agent = _agent(event)
+    if agent is not None:
+        payload[REQUESTED_AGENT_KEY] = agent
+    return replace(event, inbox_id=route.main_inbox, payload=payload)
