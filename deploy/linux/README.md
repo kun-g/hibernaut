@@ -199,7 +199,7 @@ PYTHONPATH=src ~/.local/bin/python3.13 -m agent_runtime.app.main --config .hiber
 
 回到上一版：`(umask 077; hbcfg show HEAD~1:hibernaut.toml > .hibernaut.toml.candidate)`，同样 `--check` 后替换并提交。
 
-改 `[runner]`（`[runner.local] max_concurrent` 除外）、派给节点的 agent 的 `max_concurrency`、`[switchboard]`、`[memory_hub]`、`[collaboration]`、`[experts]` 或存储路径时热加载会拒绝，整份新配置都不生效，要 `systemctl --user restart hibernaut`。代码删掉某个配置键之前，先从生产配置里拿掉它再合并：自动更新换上新代码后直接重启，配置读不进就起不来。
+改 `[runner]`（`executors` 名单与 `[runner.local] max_concurrent` 除外）、派给节点的 agent 的 `max_concurrency`、`[switchboard]`、`[memory_hub]`、`[collaboration]`、`[experts]` 或存储路径时热加载会拒绝，整份新配置都不生效，要 `systemctl --user restart hibernaut`。代码删掉某个配置键之前，先从生产配置里拿掉它再合并：自动更新换上新代码后直接重启，配置读不进就起不来。
 
 `hibernaut-workspace-pull.timer` 快进 `~/workspace`。快进不了时（不在 main、有本地改动、和 origin/main 分叉、fetch 失败），服务以退出码 1 失败，原因写在 journal 里，在 `systemctl --user --failed` 里能看到；不会悄悄停在旧版本。
 

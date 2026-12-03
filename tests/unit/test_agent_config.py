@@ -205,7 +205,7 @@ class LegacyConfigTests(unittest.TestCase):
             parse(lambda raw: raw["projects"]["hibernaut"].update(executor="sde"))
         with self.assertRaisesRegex(ValueError, "default_agent"):
             parse(lambda raw: raw["runtime"].update(default_executor="sde"))
-        with self.assertRaisesRegex(ValueError, "projects.hibernaut.default_agent '' is not declared"):
+        with self.assertRaisesRegex(ValueError, "projects.hibernaut.default_agent must name an agent"):
             parse(lambda raw: raw["projects"]["hibernaut"].update(default_agent="  "))
 
     def test_legacy_agents_can_be_bound(self) -> None:

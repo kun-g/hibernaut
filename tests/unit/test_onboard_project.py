@@ -1,22 +1,12 @@
 from __future__ import annotations
 
-import subprocess
 import tempfile
 import unittest
-from collections.abc import Sequence
 from pathlib import Path
 
 from agent_runtime.app.config import load_config
 from scripts.onboard_project import onboard
-
-BASE = """[runtime]
-db_path = "./hb.db"
-
-[projects.hibernaut]
-inbox_id = ["proj:hibernaut", "proj:hibernaut:.+"]
-repo = "kun-g/hibernaut"
-checkout = "/tmp/hibernaut"
-"""
+from tests.support.onboard_project import BASE, FakeGh
 
 
 WITH_STEWARDS = """# mine
@@ -59,27 +49,6 @@ default_agent = "front"
 pattern = "proj:hibernaut:.+"
 default_agent = "coder"
 """
-
-
-class FakeGh:
-    def __init__(self, *, labels: set[str] | None = None, origin: str = "") -> None:
-        self.labels = labels or set()
-        self.origin = origin
-        self.calls: list[list[str]] = []
-
-    def __call__(self, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        args = list(args)
-        self.calls.append(args)
-        ok, out = True, ""
-        if args[:2] == ["gh", "api"] and "/labels/" in args[2]:
-            ok = args[2].rsplit("/", 1)[1] in self.labels
-        elif args[:3] == ["gh", "repo", "clone"]:
-            Path(args[4], ".git").mkdir(parents=True)
-        elif args[:3] == ["gh", "label", "create"]:
-            self.labels.add(args[3])
-        elif args[:2] == ["git", "-C"]:
-            out = self.origin
-        return subprocess.CompletedProcess(args, 0 if ok else 1, out, "")
 
 
 class OnboardTests(unittest.TestCase):
@@ -149,12 +118,6 @@ class OnboardTests(unittest.TestCase):
         plan = onboard(["kun-g/new-tool", "--config", str(self.config)], run=FakeGh())
         self.assertIn("new-tool", load_config(self.config).projects)
         self.assertTrue(any("teward" in line for line in plan.by_hand), plan.by_hand)
-
-    def test_without_a_steward_the_project_still_defaults_to_a_declared_sde(self) -> None:
-        self.config.write_text(BASE + '\n[executors.claude-code]\n\n[agents.sde]\nrole = "sde"\nexecutor = "claude-code"\n'
-                               "review = false\n", encoding="utf-8")
-        onboard(["kun-g/new-tool", "--config", str(self.config)], run=FakeGh())
-        self.assertEqual(load_config(self.config).projects["new-tool"].default_agent, "sde")
 
     def test_refuses_a_checkout_of_another_repository(self) -> None:
         (self.repos / "new-tool" / ".git").mkdir(parents=True)
