@@ -401,15 +401,14 @@ open_pr = true                  # 合并最新 origin/main、按 change_kind 定
 auto_merge = false              # true：仅在独立评审 pass 且 CI 全部通过后合并，回执记录版本与实际合并 SHA；需 open_pr = true
 base_branch = "main"            # 默认 "main"
 remote = "origin"               # 默认 "origin"
-# 项目自己的约定不写在这里，以项目仓库为准：版本文件读仓库 pyproject.toml 的 [tool.setuptools.dynamic] version attr
-# （读不到就不改版本号；breaking→major，feature→minor，fix→patch，test_docs→不变）；合并方式取 GitHub 仓库设置里
-# 允许的第一种（squash、merge、rebase）；其余规矩写在仓库 AGENTS.md。
+version_file = "src/agent_runtime/__init__.py"   # 版本唯一来源；breaking→major，feature→minor，fix→patch，test_docs→不变。读 `__version__ = "X.Y.Z"` 或 Go 的 `Version = "X.Y.Z"`；不写则不改版本号
 checks = [["lint-imports"], ["ruff", "check"], ["pytest", "-n", "auto", "--dist", "worksteal", "-v"], ["pyright"]]   # 仓库门禁，按序在任务 worktree 运行，任一失败则不推送
 check_timeout_seconds = 1800.0  # 默认 1800
 require_review = true           # 默认 true：合并前要求独立评审 pass
 require_ci = true               # 默认 true：合并前要求 PR 的 CI 全部通过（gh pr checks）
 ci_timeout_seconds = 1800.0     # 默认 1800：等 CI 的上限；超时则挂起，批准后再查
 ci_poll_seconds = 30.0          # 默认 30：兼容同步交付调用；SDE 用 webhook 唤醒，截止时重查
+merge_method = "squash"         # squash | merge | rebase；不写 = GitHub 仓库设置允许的第一种（squash、merge、rebase 的顺序）
 max_handbacks = 2               # 默认 2：合入主干出现版本号以外的冲突、或合入后检查失败时，交回同一 SDE 会话解决（手工解冲突后一律复审两次快照间的变更，检查失败后的修复按增量复审，之后自动续交付）的次数；超过后挂起等人，人批准后重新计数；0 = 直接挂起
 close_terminal = true           # 默认 true：PR 交付已核实，或确认无需改动、无新提交且工作树干净时，退出可续接的 SDE 终端；有待处理工作或在线评审交流时保留。显式 false 可保留终端
 delete_branch = true            # 默认 true：PR 合并后删除远端源分支（不强推；已不存在算成功），worktree 回收时一并删除本地分支；false 则都保留
@@ -437,6 +436,7 @@ gh_command = "gh"
 # staging_health_url = "https://pre.example.com/health"
 # production_health_url = "https://example.com/health"
 # production_approvers = ["ou_xxx"]
+# version_file = "backend/internal/version/version.go"   # 可选：写了则 tag 为 c0.9.54，推之前核对该提交上这个文件的版本（Python 或 Go 写法），不一致不推；不写用 c0.9.47-1，不核对
 # pretest_inbox = "sys:exploratory-testing"   # 须有下面这样的绑定；旧键 pretest_bot（Orca bot）只在没写本项时照旧交 bot
 #
 # 测试角色：一个命令执行器，在自己的目录里收测试单（最后一个参数是含 ## events 的提示），用无头浏览器测、出报告、投回 report_inbox。

@@ -12,9 +12,10 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any, cast
 
-from agent_runtime.adapters.delivery.pr_delivery import remote_env
+from agent_runtime.adapters.delivery.pr_delivery import VERSION_LINE, remote_env
 from agent_runtime.adapters.executor_cli.steward_git import ToolError
 from agent_runtime.adapters.executor_cli.steward_tools import PlannedCall, ReleaseApproval
 from agent_runtime.core.models import Event
@@ -25,7 +26,8 @@ _log = logging.getLogger(__name__)
 # What the gate is asked: a staging tag deploys to pre-release and goes ahead; a production tag waits for a person.
 STAGING, PRODUCTION = "release.staging", "release.production"
 
-_VERSION = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-[0-9]+)?")
+_BODY = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+-[0-9]+")
+_PRODUCT_VERSION = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
 _PREFIX = re.compile(r"[a-z]{1,10}")
 _SHA = re.compile(r"[0-9a-f]{40}")
 _WORKFLOW = re.compile(r"[A-Za-z0-9._-]{1,100}\.ya?ml")
@@ -34,7 +36,7 @@ _OPEN_ID = re.compile(r"ou_[0-9a-z]{1,64}")
 _TAGS_REF = "refs/tags/"
 _KEYS = frozenset({
     "staging_prefix", "production_prefix", "workflow", "staging_health_url", "production_health_url",
-    "deploy_timeout_seconds", "poll_seconds", "pretest_inbox", "production_approvers",
+    "deploy_timeout_seconds", "poll_seconds", "pretest_inbox", "production_approvers", "version_file",
     # The Orca bot older configs hand the test to; still honoured when pretest_inbox is not set.
     "pretest_bot",
 })
@@ -76,6 +78,9 @@ class ReleaseConfig:
     pretest_bot: str = ""
     # Feishu open ids whose own card click lets a production tag out; empty: no production tag goes out at all.
     production_approvers: tuple[str, ...] = ()
+    # The repository file holding the product version (`__version__ = "X.Y.Z"`, Go `Version = "X.Y.Z"`). Set: a tag is
+    # <prefix>X.Y.Z and goes out only on a commit whose file says X.Y.Z. Empty: a tag is <prefix>X.Y.Z-n, unchecked.
+    version_file: str = ""
 
     def __post_init__(self) -> None:
         problem = prefix_problem(self.staging_prefix, self.production_prefix)
@@ -136,8 +141,14 @@ def parse_release(where: str, raw: object) -> ReleaseConfig:
         isinstance(a, str) and _OPEN_ID.fullmatch(a) for a in cast(list[object], approvers)
     ):
         raise ValueError(f"{where}: production_approvers must be a list of Feishu open ids (ou_...)")
+    version_file = text("version_file", "")
+    if version_file:
+        posix = PurePosixPath(version_file)
+        if posix.is_absolute() or ".." in posix.parts or "\\" in version_file:
+            raise ValueError(f"{where}: version_file must be a path inside the repository, got {version_file!r}")
+        version_file = str(posix)
     return ReleaseConfig(
-        production_approvers=tuple(cast(list[str], approvers)),
+        production_approvers=tuple(cast(list[str], approvers)), version_file=version_file,
         staging_prefix=staging, production_prefix=production, workflow=workflow,
         staging_health_url=urls["staging_health_url"], production_health_url=urls["production_health_url"],
         deploy_timeout_seconds=seconds("deploy_timeout_seconds", d.deploy_timeout_seconds),
@@ -228,11 +239,15 @@ class ReleaseTagTools:
         environment = self._environment_of(tag)
         prefix = c.production_prefix if environment == "production" else c.staging_prefix
         body = tag[len(prefix):] if environment is not None and tag.startswith(prefix) else ""
-        # Only the shape is checked here; whether the version matches the commit is the project's own deploy workflow's
-        # rule, which runs on the pushed tag.
-        if not _VERSION.fullmatch(body):
-            raise ToolError(f"release_tag: {tag!r} is neither {c.staging_prefix}X.Y.Z nor {c.production_prefix}X.Y.Z "
-                            f"(X.Y.Z-n also accepted), e.g. {c.staging_prefix}0.9.54 (lower case, no refs/tags/)")
+        if c.version_file:
+            if not _PRODUCT_VERSION.fullmatch(body):
+                raise ToolError(f"release_tag: {tag!r} is neither {c.staging_prefix}X.Y.Z nor {c.production_prefix}X.Y.Z "
+                                f"(the version in {c.version_file}), e.g. {c.staging_prefix}0.9.54 (lower case, no "
+                                "refs/tags/)")
+        elif not _BODY.fullmatch(body):
+            raise ToolError(f"release_tag: {tag!r} is neither {c.staging_prefix}<version>-<n> nor "
+                            f"{c.production_prefix}<version>-<n>, e.g. {c.staging_prefix}0.9.47-1 (lower case, no "
+                            "refs/tags/)")
         assert environment is not None
         return environment, body
 
@@ -261,7 +276,7 @@ class ReleaseTagTools:
     def run(self, call: PlannedCall, approval: ReleaseApproval | None = None) -> str:
         tag, commit, environment = str(call.args["tag"]), str(call.args["commit"]), str(call.args["environment"])
         # Judged from the tag itself, not from what the call says: a production tag never goes out as staging.
-        tag_environment, _ = self._checked(tag)
+        tag_environment, tag_body = self._checked(tag)
         if tag_environment != environment:
             raise ToolError(f"release_tag: {tag} is not a {environment} tag")
         if not _SHA.fullmatch(commit):
@@ -270,6 +285,16 @@ class ReleaseTagTools:
             self._approved(tag, commit, approval)
         if self._run([self._git, "cat-file", "-e", f"{commit}^{{commit}}"], self._checkout).returncode != 0:
             self._git_out("fetch", "-q", self._remote, commit)
+        if self._config.version_file:
+            # Before the push: a tag on the remote cannot be taken back, and its number cannot be used again.
+            vf = self._config.version_file
+            shown = self._run([self._git, "show", f"{commit}:{vf}"], self._checkout)
+            m = VERSION_LINE.search(shown.stdout) if shown.returncode == 0 else None
+            if m is None:
+                raise ToolError(f"release_tag: {commit[:12]} has no version line in {vf}, so {tag} cannot be checked")
+            if m.group("quoted") != tag_body:
+                raise ToolError(f"release_tag: {tag} does not match the product version {m.group('quoted')!r} in {vf} "
+                                f"at {commit[:12]}")
         tagger = self._git_out("var", "GIT_COMMITTER_IDENT")
         body = f"object {commit}\ntype commit\ntag {tag}\ntagger {tagger}\n\n{environment} {tag} (Hibernaut)\n"
         tag_object = self._write_tag(body)

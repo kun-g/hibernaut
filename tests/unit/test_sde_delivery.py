@@ -4,14 +4,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from agent_runtime.adapters.channels.gdrive_tasks import DriveTaskPoller, parse_task_markdown
-from agent_runtime.adapters.delivery import (
-    MERGE_TOOL,
-    OPEN_PR_TOOL,
-    DeliveryConfig,
-    DeliveryRecord,
-    PRDelivery,
-    version_file_of,
-)
+from agent_runtime.adapters.delivery import MERGE_TOOL, OPEN_PR_TOOL, DeliveryConfig, DeliveryRecord, PRDelivery
 from agent_runtime.adapters.executor_cli import OrcaWorktreeManager
 from agent_runtime.adapters.executor_cli.claude_code import ClaudeCodeProfile
 from agent_runtime.adapters.executor_cli.sde import SDEExecutor, SDEOptions, _State
@@ -20,6 +13,7 @@ from agent_runtime.app.config import parse_config
 from agent_runtime.core.models import DeliveryOutcome, Emit
 from tests.support.fakes import InMemoryPermission
 from tests.support.gdrive_tasks import _FakeDriveClient
+from tests.support.pr_delivery import VERSION_FILE
 from tests.support.sde_delivery import REPO
 
 
@@ -80,7 +74,7 @@ class TestProjectAdoption(unittest.TestCase):
         cfg = parse_config({
             "executors": {"sde": {"role": "sde", "review": False}},
             "projects": {"hb": {"repo": "o/r", "checkout": "/tmp/x",
-                                "delivery": {"open_pr": True}}},
+                                "delivery": {"open_pr": True, "version_file": VERSION_FILE}}},
         })
         delivery = cfg.projects["hb"].delivery
         assert delivery is not None
@@ -103,11 +97,10 @@ class TestProjectAdoption(unittest.TestCase):
         assert delivery is not None
         self.assertTrue(delivery.open_pr)
         self.assertFalse(delivery.auto_merge)
-        self.assertEqual(delivery.version_file, "")  # the example's checkout path does not exist here
-        self.assertEqual(version_file_of(REPO), "src/agent_runtime/__init__.py")
+        self.assertEqual(delivery.version_file, "src/agent_runtime/__init__.py")
         pytest_gate = ("pytest", "-n", "auto", "--dist", "worksteal", "-v")
         self.assertEqual(delivery.checks, (("lint-imports",), ("ruff", "check"), pytest_gate, ("pyright",)))
-        version = (REPO / version_file_of(REPO)).read_text(encoding="utf-8")
+        version = (REPO / delivery.version_file).read_text(encoding="utf-8")
         PRDelivery(delivery, Mock())._read_version(version, "check")  # the pattern matches the real file
 
     def test_delivery_tools_are_separate_permission_names_allowed_by_auto_mode(self):

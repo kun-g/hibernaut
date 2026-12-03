@@ -51,6 +51,9 @@ class Fixture(unittest.TestCase):
         seed = self.dir / "seed"
         git(self.dir, "clone", "-q", str(self.origin), str(seed))
         (seed / "a.txt").write_text("one\n")
+        self.version_file = seed / "backend/internal/version/version.go"
+        self.version_file.parent.mkdir(parents=True)
+        self.version_file.write_text('package version\nvar Version = "v0.9.47"\n')
         git(seed, "add", ".")
         git(seed, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-m", "one")
         git(seed, "push", "-q", "origin", "HEAD:main")
@@ -88,12 +91,11 @@ class Fixture(unittest.TestCase):
 
 
 class PlanTests(Fixture):
-    def test_every_repository_takes_both_version_shapes(self) -> None:
-        for repo in ("owner/one", "owner/two"):
-            tools = self.make(repo=repo)
-            for tag in ("c1.2.3", "c1.2.4-4"):
-                with self.subTest(repo=repo, tag=tag):
-                    self.assertEqual(tools.plan(tag).tool, STAGING)
+    def test_without_a_version_file_a_tag_keeps_the_numbered_format(self) -> None:
+        tools = self.make(repo="other/auradesk")
+        with self.assertRaises(ToolError):
+            tools.plan("c0.9.54")
+        self.assertIn("pushed", tools.run(tools.plan("c1.2.3-4")))
 
     def test_staging_tag_goes_on_the_remote_main_and_passes_as_staging(self) -> None:
         planned = self.tools.plan("c0.9.47-1")
@@ -112,8 +114,8 @@ class PlanTests(Fixture):
         self.assertIn("c0.9.47-1", planned.summary)
 
     def test_what_cannot_be_released_is_refused(self) -> None:
-        for tag, why in (("v0.9.47-1", "c0.9.47-1"), ("x0.9.47-1", "cX.Y.Z"), ("c00.9.47", "cX.Y.Z"),
-                         ("c0.9.47-1;rm", "cX.Y.Z")):
+        for tag, why in (("v0.9.47-1", "c0.9.47-1"), ("x0.9.47-1", "c<version>-<n>"),
+                         ("c00.9.47", "c<version>-<n>"), ("c0.9.47-1;rm", "c<version>-<n>")):
             with self.subTest(tag=tag), self.assertRaises(ToolError) as caught:
                 self.tools.plan(tag)
             self.assertIn(why, str(caught.exception))
@@ -274,14 +276,24 @@ class StewardTests(Fixture):
         self.assertTrue(made.startswith("approved and made"), made)
         self.assertIn("refs/tags/v0.9.47-1", self.remote_tags())
 
-    def test_the_version_check_is_left_to_the_project(self) -> None:
-        # Whether a tag matches the product version is the project's own deploy workflow's rule: Hibernaut checks the
-        # shape only, whatever any file in the repository says.
+    def test_with_a_version_file_a_tag_goes_out_only_on_a_commit_of_that_version(self) -> None:
+        # Checked before the push: a tag on the remote cannot be taken back, and its number cannot be used again.
+        self.tools = self.make(dataclasses.replace(self.config, version_file="backend/internal/version/version.go"))
         tools = self.steward()
         async def request(tag: str) -> tuple[str, bool]:
             return await tools.call("release_tag", {"tag": tag})
 
-        for tag in ("c0.09.54", "c０.9.54", "c0.9.54\n", "c0.9"):
+        # main says var Version = "v0.9.47": neither the bare version nor the numbered format matches it.
+        for tag in ("c0.9.47", "c0.9.47-1"):
+            with self.subTest(tag=tag):
+                self.assertTrue(asyncio.run(request(tag))[1])
+                self.assertNotIn(f"refs/tags/{tag}", self.remote_tags())
+        seed = self.dir / "seed"
+        self.version_file.write_text('package version\nconst Version = "0.9.54"\n')
+        git(seed, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qam", "switch version scheme")
+        git(seed, "push", "-q", "origin", "HEAD:main")
+        current = git(seed, "rev-parse", "HEAD")
+        for tag in ("c0.9.54-1", "c0.9.55", "v0.9.54", "c0.09.54", "c０.9.54", "c0.9.54\n"):
             with self.subTest(tag=tag):
                 self.assertTrue(asyncio.run(request(tag))[1])
                 self.assertNotIn(f"refs/tags/{tag}", self.remote_tags())
@@ -292,8 +304,26 @@ class StewardTests(Fixture):
         self.assertNotIn("refs/tags/v0.9.54", self.remote_tags())
         self.assertTrue(tools.run_held(pending, approved=True, decided_by=KUN).startswith("approved and made"))
         for prefix in ("c", "v"):
-            self.assertEqual(self.remote_tags()[f"refs/tags/{prefix}0.9.54^{{}}"], self.main)
-        self.assertFalse(asyncio.run(request("c0.9.55-1"))[1])
+            self.assertEqual(self.remote_tags()[f"refs/tags/{prefix}0.9.54^{{}}"], current)
+
+    def test_a_python_version_file_is_read_the_same_way(self) -> None:
+        seed = self.dir / "seed"
+        (seed / "pkg").mkdir()
+        (seed / "pkg/__init__.py").write_text('"""pkg"""\n__version__ = "1.2.3"\n')
+        git(seed, "add", ".")
+        git(seed, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "python package")
+        git(seed, "push", "-q", "origin", "HEAD:main")
+        tools = self.make(dataclasses.replace(self.config, version_file="pkg/__init__.py"))
+        with self.assertRaisesRegex(ToolError, r"does not match the product version '1\.2\.3'"):
+            tools.run(tools.plan("c1.2.4"))
+        self.assertNotIn("refs/tags/c1.2.4", self.remote_tags())
+        self.assertIn("pushed", tools.run(tools.plan("c1.2.3")))
+
+    def test_a_commit_without_the_version_line_gets_no_tag(self) -> None:
+        tools = self.make(dataclasses.replace(self.config, version_file="no/such/file.go"))
+        with self.assertRaisesRegex(ToolError, "has no version line in no/such/file.go"):
+            tools.run(tools.plan("c0.9.47"))
+        self.assertNotIn("refs/tags/c0.9.47", self.remote_tags())
 
     def test_without_release_tools_the_tool_is_not_offered(self) -> None:
         tools = StewardTools(caps=_Caps(), checkout=self.checkout, inbox_id="proj:x", sessions=None,  # type: ignore[arg-type]

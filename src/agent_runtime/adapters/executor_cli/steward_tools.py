@@ -292,7 +292,7 @@ def _release_definition() -> dict[str, Any]:
                        "of the matching staging tag and is held "
                        "for a person's approval. The deployment's outcome (workflow run, health check, the pre-release "
                        "test asked for) arrives later as a new event in the project's main inbox.",
-        "inputSchema": _schema(("tag",), tag={**_TEXT, "description": "c0.9.54 / v0.9.54 (staging / production prefix + X.Y.Z, or X.Y.Z-n)"}),
+        "inputSchema": _schema(("tag",), tag={**_TEXT, "description": "c0.9.54 / v0.9.54 when the project names a version file (must match it); otherwise c0.9.47-1 / v0.9.47-1"}),
     }
 
 
