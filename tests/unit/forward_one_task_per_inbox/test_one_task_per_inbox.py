@@ -3,6 +3,7 @@ from collections.abc import Sequence
 
 from agent_runtime.core.models import Event, ForwardRefused, RunOutcome, SessionRef, Silent
 from agent_runtime.core.ports import RunCapabilities
+from tests.support.direct_queue import queue_into
 from tests.support.inbox_forwarding import MAIN, SDE
 from tests.support.one_task_per_inbox import ISSUE, TASK, OneTaskCase
 
@@ -93,3 +94,21 @@ class OneTaskPerInboxTests(OneTaskCase):
         added = await self.steward_forwards(target_inbox=f"{SDE}:issue-8", text="and this",
                                             continues=queued.correlation_key)
         self.assertIsInstance(added, Event)
+
+    async def test_work_owed_back_under_the_key_of_a_task_in_a_standing_queue_is_a_new_task(self) -> None:
+        found: list[ForwardRefused] = []
+
+        def script(_e: Sequence[Event], _s: SessionRef | None, caps: RunCapabilities) -> RunOutcome:
+            try:
+                caps.forward_to_inbox(SDE, "do it", target_agent="sde", return_to=MAIN)
+            except ForwardRefused as exc:
+                found.append(exc)
+            return Silent()
+
+        self.open_task(SDE, "task-old")
+        self.agents["steward"].script = script
+        queue_into(self.handler, inbox_id=MAIN, source="switchboard:feishu", external_id="m1",
+                   payload={"text": "ask sde"}, correlation_key="task-old")
+        await self.run_inbox(MAIN)
+        [refused] = found
+        self.assertIn("standing queue", str(refused))

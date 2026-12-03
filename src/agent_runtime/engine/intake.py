@@ -116,35 +116,71 @@ def _keys(event: Event) -> Iterable[str]:
 def admit(event: Event, *, routes: Routes, sessions: SessionStorePort, inbox: InboxPort) -> Event:
     # Where an event from outside is queued. An event of a project goes to the inbox of the open task its key names, with
     # no Steward in between; any other goes to an entrance, its main inbox unless it came to a project group's inbox.
-    # What names a session or decides a request is about that state, and stays where it was sent.
-    if decides(event.payload):
+    # A decision on a request, and what names an open session of its inbox, stay where they were sent.
+    route = routes(event.inbox_id)
+    if route is None or not route.main_inbox or decides(event.payload):
         return event
     if event.session_id:
-        if sessions.get(event.session_id) is not None:
+        named = sessions.get(event.session_id)
+        if named is not None and named.inbox_id == event.inbox_id and named.status in _OPEN:
             return event
-        # A session that never was: the event is new work, and a role's queue does not get it by naming one.
+        # A session that has ended, or never was: the event is new work, and naming one opens no inbox to it.
         event = replace(event, session_id=None)
-    route = routes(event.inbox_id)
-    if route is None or not route.main_inbox:
-        return event
-    earlier = inbox.inbox_of(event.source, event.external_id)
-    if earlier is not None and (found := routes(earlier)) is not None and found.project == route.project:
+    earlier = [found for found in inbox.inboxes_of(event.source, event.external_id)
+               if (there := routes(found)) is not None and there.project == route.project]
+    if earlier:
         # Sent again: it goes where it went the first time, which drops it as a duplicate.
-        return replace(event, inbox_id=earlier)
+        return replace(event, inbox_id=earlier[0])
     if route.entrance and event.inbox_id != route.main_inbox:
         # A project group's inbox: its people reach other agents only through its Steward.
         return event
     for key in _keys(event):
         places = {task.inbox_id for task in open_tasks(project=route.project, routes=routes, sessions=sessions,
                                                         inbox=inbox, key=key)}
+        # What the Steward added to a task once, from this issue or thread, goes on to that task.
+        for session_id in inbox.continued_from(key):
+            added = sessions.get(session_id)
+            if added is not None and added.status in _OPEN and task_inbox(there := routes(added.inbox_id)) and (
+                    there is not None and there.project == route.project):
+                places.add(added.inbox_id)
         if len(places) == 1:
-            return replace(event, inbox_id=places.pop(), payload={**event.payload, FOR_TASK_KEY: key})
+            return _for_task(event, places.pop(), key)
         if places:
             # Several tasks share the key: the Steward tells which one this is.
             break
     if route.entrance or is_session_close(event):
         return event
     return to_entrance(event, route.main_inbox)
+
+
+def _for_task(event: Event, inbox_id: str, key: str) -> Event:
+    # The task's own agent goes on with it; only a review hands it to the reviewer the event names.
+    payload = dict(event.payload)
+    if not _text(payload.get("review_of")):
+        agent = _agent(event)
+        payload = {k: v for k, v in payload.items() if k not in ("agent_id", "executor_id")}
+        if agent is not None:
+            payload[REQUESTED_AGENT_KEY] = agent
+    payload[FOR_TASK_KEY] = key
+    return replace(event, inbox_id=inbox_id, payload=payload)
+
+
+def task_of(event: Event) -> str | None:
+    found = event.payload.get(FOR_TASK_KEY)
+    return found if isinstance(found, str) and found else event.correlation_key
+
+
+def for_triage(event: Event, steward: str) -> Event:
+    # An event at an entrance runs its Steward, whatever agent the sender or the inbox's rules would pick: the one it
+    # named is a hint. What names a session, decides a request or is sent to a task is left as it is.
+    if event.session_id or decides(event.payload) or is_session_close(event) or event.payload.get(FOR_TASK_KEY):
+        return event
+    sender = _agent(event)
+    payload = {k: v for k, v in event.payload.items() if k not in ("agent_id", "executor_id")}
+    if sender is not None and sender != steward:
+        payload.setdefault(REQUESTED_AGENT_KEY, sender)
+    payload["agent_id"] = steward
+    return replace(event, payload=payload)
 
 
 def adds_to_task(event: Event) -> bool:

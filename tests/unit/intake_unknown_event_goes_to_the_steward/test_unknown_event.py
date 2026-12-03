@@ -65,3 +65,17 @@ class UnknownEventTests(OneTaskCase):
         self.assertEqual(result.inbox_id, MAIN)
         [event] = self.queued(MAIN)
         self.assertIsNone(event.session_id)
+
+    async def test_naming_a_session_that_ended_does_not_wake_it(self) -> None:
+        session = self.open_task(key="k-old")
+        self.sessions.close_session(session.session_id)
+        result = self.send(TASK, session_id=session.session_id)
+        self.assertEqual(result.inbox_id, MAIN)
+        [event] = self.queued(MAIN)
+        self.assertIsNone(event.session_id)
+
+    async def test_an_id_another_project_used_first_does_not_send_it_there(self) -> None:
+        self.handler.ingest(inbox_id=OTHER, source="switchboard:github", external_id="same", payload={"text": "a"})
+        result = self.handler.ingest(inbox_id=SDE, source="switchboard:github", external_id="same",
+                                     payload={"text": "b"})
+        self.assertEqual((result.inbox_id, result.duplicate), (MAIN, False))

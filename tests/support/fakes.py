@@ -73,9 +73,16 @@ class InMemoryInbox:
             and (correlation_key is None or evt.correlation_key == correlation_key)
         ]
 
-    def inbox_of(self, source: str, external_id: str) -> str | None:
-        return next((evt.inbox_id for evt in self._events
-                     if evt.source == source and evt.external_id == external_id), None)
+    def inboxes_of(self, source: str, external_id: str) -> list[str]:
+        return list(dict.fromkeys(evt.inbox_id for evt in self._events
+                                  if evt.source == source and evt.external_id == external_id))
+
+    def continued_from(self, origin_key: str) -> list[str]:
+        return list(dict.fromkeys(
+            evt.session_id for evt in self._events
+            if evt.session_id and evt.source == "agent:forward" and evt.payload.get("supplement") is True
+            and evt.payload.get("origin_key") == origin_key
+        ))
 
     def first_events(self, session_ids: Collection[str]) -> dict[str, Event]:
         found: dict[str, Event] = {}

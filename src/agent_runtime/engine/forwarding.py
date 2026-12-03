@@ -646,7 +646,7 @@ class ForwardStage:
             target, agent, base, spec
         )
         if not (crossing or relayed or joins or added is not None):
-            self._check_new_task(target, self._key(target, agent, base))
+            self._check_new_task(target, self._key(target, agent, base), back is not None or owed is not None)
         if joins:
             # What the receiver owes for the task answers this too.
             back = owed = None
@@ -766,14 +766,15 @@ class ForwardStage:
                    if evt.inbox_id == target and evt is not besides and evt.correlation_key != key)
         return next(held, None) or next(waiting, None)
 
-    def _check_new_task(self, target: str, key: str | None) -> None:
+    def _check_new_task(self, target: str, key: str | None, delegated: bool) -> None:
         # One task per inbox: new work opens an inbox of its own; what belongs to the task an inbox holds goes back there.
         route = self.routes(target) if self.routes is not None else None
         if not task_inbox(route):
             return
         # The key it is queued under: a second piece of this Run for the same inbox gets one of its own.
         key = self._distinct(target, key)
-        if key is not None and self._holds(target, key):
+        if key is not None and self._holds(target, key) and not delegated:
+            # More of the task the inbox holds; work owed back to someone is a task of its own, which own_task keys apart.
             return
         if role_queue(target, route):
             raise ForwardRefused(

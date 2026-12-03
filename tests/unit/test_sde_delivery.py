@@ -128,12 +128,9 @@ class TestProjectAdoption(unittest.TestCase):
         inboxes = [drive_meta["scope"]]
         for name in ("sde-task.json", "review-task.json"):
             inboxes.append(json.loads((REPO / "docs/dispatch" / name).read_text(encoding="utf-8"))["inbox_id"])
+        # A review of a task still open goes straight to the task's inbox with the reviewer it names; one that finds
+        # none reaches the main inbox's Steward, with the reviewer as a hint.
         self.assertEqual(set(inboxes), {project.inbox_id})
-        # A review of a task still open goes straight to the task's inbox; one that finds none stays in the main
-        # inbox, whose binding must take the reviewer it names.
-        binding = project.route(project.inbox_id).binding
-        assert binding is not None
-        self.assertTrue(binding.allows("code-reviewer"))
 
     def test_drive_template_reaches_the_main_inbox_with_its_activities(self):
         drive = _FakeDriveClient()

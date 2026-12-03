@@ -12,6 +12,7 @@ from agent_runtime.adapters.session_json import forward_from_json, forward_to_js
 from agent_runtime.adapters.storage_sqlite.db import SQLiteDatabase
 from agent_runtime.core.models import (
     CONFIG_TIMER_PREFIX,
+    FORWARD_SOURCE,
     ConfiguredTimer,
     Event,
     EventStatus,
@@ -35,6 +36,8 @@ class EventDiagnostics:
     last_error: str | None
 
 
+# Matches the expression index idx_inbox_origin.
+_ORIGIN_KEY = "json_extract(payload_json, '$.origin_key')"
 _EVENT_COLUMNS = """event_id, inbox_id, source, external_id, occurred_at,
                    payload_json, session_id, correlation_key, status, seq"""
 
@@ -146,12 +149,23 @@ class SQLiteInboxAdapter:
         )
         return [self._row_to_event(row) for row in rows]
 
-    def inbox_of(self, source: str, external_id: str) -> str | None:
-        row = self._db.fetchone(
-            "SELECT inbox_id FROM event_inbox WHERE source = ? AND external_id = ? ORDER BY seq ASC LIMIT 1",
+    def inboxes_of(self, source: str, external_id: str) -> list[str]:
+        rows = self._db.fetchall(
+            "SELECT inbox_id FROM event_inbox WHERE source = ? AND external_id = ? ORDER BY seq ASC",
             (source, external_id),
         )
-        return str(row["inbox_id"]) if row is not None else None
+        return list(dict.fromkeys(str(row["inbox_id"]) for row in rows))
+
+    def continued_from(self, origin_key: str) -> list[str]:
+        rows = self._db.fetchall(
+            f"""
+            SELECT DISTINCT session_id FROM event_inbox
+            WHERE {_ORIGIN_KEY} = ? AND source = ? AND json_extract(payload_json, '$.supplement') = 1
+              AND session_id IS NOT NULL
+            """,
+            (origin_key, FORWARD_SOURCE),
+        )
+        return [str(row["session_id"]) for row in rows]
 
     def first_events(self, session_ids: Collection[str]) -> dict[str, Event]:
         found: dict[str, Event] = {}

@@ -188,7 +188,7 @@ from agent_runtime.engine import (
     RunReport,
     TimerScheduler,
 )
-from agent_runtime.engine.intake import INTAKE_KEYS, admit, open_tasks
+from agent_runtime.engine.intake import INTAKE_KEYS, admit, for_triage, open_tasks
 from agent_runtime.engine.worker import ExecutorFailed
 from agent_runtime.adapters.executor_cli.role_skills import canonical_role
 from agent_runtime.adapters.executor_cli.sde import SDE_ROLE
@@ -2020,14 +2020,27 @@ def build_daemon_from_config(
         route = in_project_route(inbox_id)
         return route if route is not None and route.main_inbox in triaged else None
 
+    # The Steward of each entrance: a main inbox that triages, and the inbox of a project group.
+    stewards = {p.inbox_id: resolve_agent_id(None, None, p.route(p.inbox_id).binding, p.default_agent,
+                                             config.runtime.default_agent)
+                for p in config.projects.values() if p.inbox_id in triaged}
+    for group_inbox in grouped:
+        if (route := _intake_route(group_inbox)) is not None:
+            owner = config.projects[route.project]
+            stewards[group_inbox] = resolve_agent_id(None, None, route.binding, owner.default_agent,
+                                                     config.runtime.default_agent)
+
     def _admit(event: Event) -> Event:
-        placed = admit(event, routes=_intake_route, sessions=daemon.sessions, inbox=daemon.inbox)
-        if (placed.inbox_id != event.inbox_id and placed.inbox_id in grouped
-                and placed.source.strip().lower() == f"{SWITCHBOARD_SOURCE_PREFIX}feishu"
+        group_message = event.source.strip().lower() == f"{SWITCHBOARD_SOURCE_PREFIX}feishu"
+        # A group's own messages stay with its Steward: its people reach other agents only through it.
+        placed = event if group_message and event.inbox_id in grouped else admit(
+            event, routes=_intake_route, sessions=daemon.sessions, inbox=daemon.inbox)
+        if (placed.inbox_id != event.inbox_id and placed.inbox_id in grouped and group_message
                 and entrances.admits(placed) is None):
             # A group's inbox takes no other chat's messages, nor its own unlisted people's: not by triage either.
             return event
-        return placed
+        steward = stewards.get(placed.inbox_id)
+        return for_triage(placed, steward) if steward is not None else placed
 
     # Events from outside go to an entrance of their project, or straight to the open task their key names.
     daemon.handler.triage(_admit, INTAKE_KEYS)

@@ -1,5 +1,6 @@
 # An event from outside whose key names an open task goes straight to that task's inbox, with no Steward in between.
-from agent_runtime.core.models import Emit, SessionRef
+from agent_runtime.core.models import Emit, Event, SessionRef
+from agent_runtime.engine.handler import REMOTE_KEY
 from tests.support.inbox_forwarding import MAIN, SDE
 from tests.support.one_task_per_inbox import ISSUE, TASK, OneTaskCase
 
@@ -85,3 +86,20 @@ class KnownKeyTests(OneTaskCase):
         [moved] = self.queued(MAIN)
         self.assertEqual((moved.payload["text"], moved.payload["requested_inbox"]), ("one more thing", SDE))
         self.assertNotIn("for_task", moved.payload)
+
+    async def test_the_thread_a_steward_added_to_a_task_from_goes_on_to_that_task(self) -> None:
+        self.open_task()
+        added = await self.steward_forwards(target_inbox=TASK, text="and this", continues=ISSUE)
+        assert isinstance(added, Event), added
+        self.assertEqual(added.payload["origin_key"], "feishu:0")
+        await self.run_inbox(TASK)
+        self.assertEqual(self.send(key="feishu:0", text="one more from that thread").inbox_id, TASK)
+
+    async def test_more_from_another_machine_for_a_task_that_ended_is_not_run_or_moved(self) -> None:
+        session = self.open_task(SDE, "task-old")
+        self.inbox.append(Event(inbox_id=SDE, source="switchboard:github", external_id="r1", correlation_key="task-old",
+                                payload={"text": "late", "for_task": "task-old", REMOTE_KEY: True}))
+        self.sessions.close_session(session.session_id)
+        await self.run_inbox(SDE)
+        self.assertEqual(self.agents["sde"].runs, [])
+        self.assertEqual([e.status for e in self.inbox.all_events()], ["failed"])

@@ -82,3 +82,23 @@ class DaemonIntakeTests(unittest.TestCase):
         self.assertEqual(send("1", "oc_elsewhere", "ou_stranger"), "proj:x:sde")
         self.assertEqual(send("2", "oc_group", "ou_stranger"), "proj:x:sde")
         self.assertEqual(send("3", "oc_group", "ou_kun"), "proj:x")
+
+    def test_an_agent_a_sender_names_at_the_main_inbox_is_a_hint_and_the_steward_runs_it(self) -> None:
+        daemon = self.daemon()
+        daemon.handler.ingest(inbox_id="proj:x", source="http", external_id="1", payload={"text": "x", "agent_id": "sde"})
+        [event] = daemon.inbox.fetch_pending("proj:x")
+        self.assertEqual((event.payload["agent_id"], event.payload["requested_agent"]), ("steward", "sde"))
+
+    def test_a_group_s_member_writing_in_a_task_s_thread_reaches_the_group_s_steward(self) -> None:
+        raw = tomllib.loads(CONFIG.format(root=self.root, repo=self.root / "checkout", command=fake_command(self.root)))
+        raw["feishu_groups"] = [{"chat_id": "oc_group", "inbox_id": "proj:x", "members": ["ou_kun"],
+                                 "approvers": ["ou_kun"]}]
+        daemon = build_daemon_from_config(parse_config(raw))
+        self.addCleanup(daemon.close)
+        daemon.sessions.save(SessionRef(session_id="s1", inbox_id="proj:x:sde:t-1", executor_id="sde",
+                                        correlation_key="t-1", status="active"))
+        result = daemon.handler.ingest(
+            inbox_id="proj:x", source="sb:feishu", external_id="1", correlation_key="t-1",
+            payload={"text": "hi", "actor": "ou_kun", "metadata": {"chat_id": "oc_group", "chat_type": "group"}},
+        )
+        self.assertEqual(result.inbox_id, "proj:x")

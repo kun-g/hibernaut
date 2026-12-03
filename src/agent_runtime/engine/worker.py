@@ -73,7 +73,8 @@ from agent_runtime.core.ports import (
     TimerPort,
 )
 from agent_runtime.engine.closing import close_session
-from agent_runtime.engine.intake import adds_to_task, task_inbox, to_entrance
+from agent_runtime.engine.handler import REMOTE_KEY
+from agent_runtime.engine.intake import adds_to_task, task_inbox, task_of, to_entrance
 from agent_runtime.engine.forwarding import (
     EventOrigin,
     ForwardStage,
@@ -926,12 +927,23 @@ class AgentWorker:
         route = self._route(inbox_id)
         if not task_inbox(route) or not all(adds_to_task(evt) for evt in batch):
             return False
+        open_keys = {key for status in ("active", "suspended")
+                     for s in self._sessions.list_sessions(inbox_id=inbox_id, status=status)
+                     for key in (s.correlation_key, s.work_key) if key}
+        if any(task_of(evt) in open_keys for evt in batch):
+            # A reviewer's first event of a task still open, under a key of its own.
+            return False
         assert route is not None
+        remote = [evt.event_id for evt in batch if evt.payload.get(REMOTE_KEY)]
+        if remote:
+            # The main inbox may take nothing from another host; that sender sends it again, as new work.
+            self._inbox.mark_failed(remote, "The task it was sent for ended before it started; send it again as new work")
         for evt in batch:
-            self._queue_event(replace(to_entrance(evt, route.main_inbox), event_id=new_id("evt"),
-                                      external_id=f"outlived:{evt.event_id}", session_id=None, status="pending",
-                                      seq=None))
-        self._inbox.mark_done([evt.event_id for evt in batch])
+            if evt.event_id not in remote:
+                self._queue_event(replace(to_entrance(evt, route.main_inbox), event_id=new_id("evt"),
+                                          external_id=f"outlived:{evt.event_id}", session_id=None, status="pending",
+                                          seq=None))
+        self._inbox.mark_done([evt.event_id for evt in batch if evt.event_id not in remote])
         return True
 
     def _belongs_elsewhere(self, inbox_id: str, event: Event) -> bool:
