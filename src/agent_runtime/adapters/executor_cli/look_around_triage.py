@@ -107,9 +107,10 @@ class LookAroundTriage:
         # (MCP tool name, arguments) -> its structured result.
         call: Callable[[str, dict[str, Any]], dict[str, Any]],
         runner: CommandRunner = _default_runner,
-        # (suspended session, brief, question) -> the dispatcher inbox the approval was queued to, and whether it
-        # was there already; None when the task has no dispatcher. Without it approvals are only reported escalated.
-        consult: Callable[[SessionRef, str, str], tuple[str, bool] | None] | None = None,
+        # (suspended session, brief, question) -> the dispatcher inbox the approval went to, and "sent" now, "queued"
+        # there already, or "answered" before; None when the task has no dispatcher. Without it approvals are only
+        # reported once escalated.
+        consult: Callable[[SessionRef, str, str], tuple[str, str] | None] | None = None,
         # request id -> the approval card a person was shown.
         card: Callable[[str], str | None] = lambda _request: None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
@@ -180,12 +181,14 @@ class LookAroundTriage:
                 sent = self._consult(session, waiting["brief"], self._card(request) or waiting["why"])
             except Exception as exc:  # noqa: BLE001
                 _log.exception("Look-around could not hand %s to a dispatcher", request)
-                found.notes.append(f"{task}：交给派活方时出错（{exc}），没有处理")
-                continue
-            if sent is None:
-                found.decisions.append(ForDecision(task, f"没有派活方接得住：{waiting['why'][:300]}（在审批卡上批准或拒绝）",
+                sent, failed = None, f"交给派活方时出错（{exc}）"
+            else:
+                failed = "没有派活方接得住"
+            if sent is None or sent[1] == "answered":
+                why = f"{sent[0]} 已经答过，审批仍挂着" if sent is not None else failed
+                found.decisions.append(ForDecision(task, f"{why}：{waiting['why'][:300]}（在审批卡上批准或拒绝）",
                                                    waiting["recommendation"] or "见审批卡"))
-            elif sent[1]:
+            elif sent[1] == "queued":
                 found.notes.append(f"{task}：已在 {sent[0]} 排队，等派活方处理")
             else:
                 found.notes.append(f"{task}：没经过派活方，已交给 {sent[0]} 处理")

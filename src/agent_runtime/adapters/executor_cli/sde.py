@@ -445,8 +445,11 @@ def suspended_stage(checkpoint: str | None) -> tuple[str, str] | None:
 
 
 def _developer_state(checkpoint: str | None) -> _State | None:
-    # A task on an autonomous node keeps the developer's checkpoint inside the node's wrapper.
+    # A task on an autonomous node keeps the developer's checkpoint inside the node's wrapper. While it waits for its
+    # node the open request is the retry timer's, and the developer's question inside is already answered.
     wrapped = AutonomousCheckpoint.load(checkpoint)
+    if wrapped is not None and wrapped.waiting_node:
+        return None
     return _State.load(wrapped.inner_checkpoint if wrapped is not None else checkpoint)
 
 

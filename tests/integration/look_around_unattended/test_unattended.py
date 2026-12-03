@@ -31,6 +31,7 @@ def config(tmp_path, home, checkout):
             "x": {"repo": "acme/x", "checkout": str(checkout), "worktree_backend": "git", "terminal_backend": "orca",
                   "inbox_id": ["proj:x", "proj:x:.+"], "default_agent": "sde",
                   "inbox_bindings": [{"pattern": "proj:x", "default_agent": "front", "agents": ["front"]},
+                                     {"pattern": "proj:x:chat", "default_agent": "front", "agents": ["front"]},
                                      {"pattern": "proj:x:.+", "default_agent": "sde", "agents": ["sde"]}]},
             # hb229-mbp: the task runs in the project's only inbox, which has no Steward.
             "y": {"repo": "acme/y", "checkout": str(checkout), "worktree_backend": "git", "terminal_backend": "none",
@@ -55,7 +56,7 @@ def test_the_look_around_hands_approvals_nobody_took_up_to_a_dispatcher_and_repo
     answer = {"output": {"suggestions": [], "action": "escalate", "category": "业务判断", "recommendation": "批准",
                          "message": "评审要的改动要改写 #303 的历史，结束返工要你定。"}}
     plan, log = tmp_path / "plan.json", tmp_path / "calls.jsonl"
-    plan.write_text(json.dumps({"steward": [answer] * 4}))
+    plan.write_text(json.dumps({"steward": [answer] * 6}))
     monkeypatch.setenv("FAKE_PLAN", str(plan))
     monkeypatch.setenv("FAKE_CLAUDE_LOG", str(log))
     monkeypatch.setenv("HIBERNAUT_COLLABORATION_TOKEN", HUB_TOKEN)
@@ -72,6 +73,14 @@ def test_the_look_around_hands_approvals_nobody_took_up_to_a_dispatcher_and_repo
         forward=ForwardSpec(target_inbox="proj:x:rw-misc", target_agent="sde", return_to="proj:x",
                             hop_count=1, forwarded_from="proj:x", parent_session_id="s-chat",
                             question_parents=("s-chat",))))
+    # Forwarded before question_parents were kept: the forward still names the session that sent it.
+    daemon.sessions.save(SessionRef(session_id="s-group", inbox_id="proj:x:chat", executor_id="front"))
+    daemon.sessions.save(SessionRef(
+        session_id="s-old", inbox_id="proj:x:old", executor_id="sde", status="suspended", work_key="gdrive:old",
+        pending_request_id="req-old", parent_session_id="s-group",
+        checkpoint=waiting("delivery_pending", title="旧的一单", requirements="旧需求", reason="gh pr merge failed"),
+        forward=ForwardSpec(target_inbox="proj:x:old", target_agent="sde", hop_count=1, forwarded_from="proj:x:chat",
+                            parent_session_id="s-group")))
     daemon.outbox.enqueue("proj:x:rw-misc", CARD, {"kind": "approval_request", "request_id": "req-fruit",
                                                     "approval_request_id": "req-fruit", "session_id": "s-fruit"})
     inner = waiting("needs_input", title="add test_counter.py", requirements="add test_counter.py",
@@ -100,7 +109,9 @@ def test_the_look_around_hands_approvals_nobody_took_up_to_a_dispatcher_and_repo
     try:
         asyncio.run(run())
         # The fruit approval went to the Steward that dispatched it, with the card the person was shown.
-        [question] = [e for e in daemon.inbox.list_events(limit=100) if e.source == QUESTION_SOURCE]
+        asked = {e.payload["asker"]: e for e in daemon.inbox.list_events(limit=100) if e.source == QUESTION_SOURCE}
+        assert set(asked) == {"s-fruit", "s-old"} and asked["s-old"].inbox_id == "proj:x:chat"
+        question = asked["s-fruit"]
         assert (question.inbox_id, question.payload["asker"], question.payload["request"]) == (
             "proj:x", "s-fruit", "req-fruit")
         assert question.payload["question"] == CARD

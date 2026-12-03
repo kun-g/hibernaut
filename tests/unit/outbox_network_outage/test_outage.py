@@ -38,6 +38,12 @@ class Rejecting:
         raise RuntimeError("switchboard rejected execution.reported: bad report")
 
 
+class Forbidden:
+    # urllib raises an answered HTTP status as an OSError subclass; the hub did answer.
+    async def send(self, inbox_id: str, content: str, metadata: dict[str, Any]) -> None:
+        raise urllib.error.HTTPError("https://hub/webhook", 403, "Forbidden", None, None)  # type: ignore[arg-type]
+
+
 class Clock:
     def __init__(self, start: datetime) -> None:
         self.now = start
@@ -88,6 +94,19 @@ class NetworkOutageTests(unittest.IsolatedAsyncioTestCase):
         msg = self.outbox.enqueue("u1", "report")
         await self.run_for(dispatcher, 15)
         self.assertEqual(self.row(msg.message_id), ("failed", 6))
+
+    async def test_an_http_status_counts_as_an_answer(self) -> None:
+        dispatcher = OutboxDispatcher(outbox=self.outbox, channel=Forbidden(), utc_clock=self.clock)
+        msg = self.outbox.enqueue("u1", "report")
+        await self.run_for(dispatcher, 15)
+        self.assertEqual(self.row(msg.message_id), ("failed", 6))
+
+    async def test_an_explicit_cap_still_reuses_the_last_step_for_a_refusal(self) -> None:
+        dispatcher = OutboxDispatcher(outbox=self.outbox, channel=Rejecting(), utc_clock=self.clock, max_attempts=4,
+                                      retry_backoff_seconds=(1.0,))
+        msg = self.outbox.enqueue("u1", "report")
+        await self.run_for(dispatcher, 1, step=1)
+        self.assertEqual(self.row(msg.message_id), ("failed", 4))
 
 
 if __name__ == "__main__":

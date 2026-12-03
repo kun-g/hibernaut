@@ -4,6 +4,7 @@ import asyncio
 import time
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, UTC
+from urllib.error import HTTPError
 
 from agent_runtime.core.models import OutboxMessage, to_utc_iso
 from agent_runtime.core.ports import ChannelPort, OutboxPort
@@ -36,10 +37,12 @@ class OutboxDispatcher:
         network = (*backoff, *(float(s) for s in network_retry_tail_seconds)) if backoff else ()
         if any(s < 0 for s in network or backoff):
             raise ValueError("retry_backoff_seconds must not be negative")
-        # One first attempt plus one retry per backoff step, unless the caller caps it explicitly.
+        # One first attempt plus one retry per backoff step, unless the caller caps it explicitly; retries beyond the
+        # table then reuse its last step.
         attempts_cap = len(network) + 1 if max_attempts is None else max_attempts
         if attempts_cap < 1:
             raise ValueError("max_attempts must be at least 1")
+        self._answered_cap = len(backoff) + 1 if max_attempts is None else max_attempts
         self._outbox = outbox
         self._channel = channel
         self._min_interval_seconds = min_interval_seconds
@@ -83,7 +86,7 @@ class OutboxDispatcher:
 
     def _record_failure(self, msg: OutboxMessage, error: str, *, network: bool) -> None:
         steps = self._network_backoff_seconds if network else self._retry_backoff_seconds
-        if msg.attempts + 1 >= min(self._max_attempts, len(steps) + 1) or not steps:
+        if msg.attempts + 1 >= (self._max_attempts if network else self._answered_cap) or not steps:
             self._outbox.mark_failed(msg.message_id, error)
             return
         step = min(msg.attempts, len(steps) - 1)
@@ -110,6 +113,9 @@ def _unreached(exc: BaseException) -> bool:
     seen: BaseException | None = exc
     for _ in range(8):
         if seen is None:
+            return False
+        if isinstance(seen, HTTPError):
+            # urllib raises an answered HTTP status as an OSError too.
             return False
         if isinstance(seen, OSError):
             return True

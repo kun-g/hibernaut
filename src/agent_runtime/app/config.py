@@ -176,15 +176,15 @@ class ProjectConfig:
     # What the project is, for a Steward outside it that may send work here.
     description: str = ""
 
-    def route(self, inbox_id: str) -> InboxRoute:
+    def route(self, inbox_id: str, runtime_default: str | None = None) -> InboxRoute:
         bound = next((b.binding for b in (*self.expert_bindings, *self.inbox_bindings) if b.rule.matches(inbox_id)), None)
         return InboxRoute(project=self.name, binding=bound, has_bindings=bool(self.inbox_bindings),
-                          steward_inbox=self.inbox_id if self._steward_answers_main() else "")
+                          steward_inbox=self.inbox_id if self._steward_answers_main(runtime_default) else "")
 
-    def _steward_answers_main(self) -> bool:
+    def _steward_answers_main(self, runtime_default: str | None) -> bool:
         main = next((b.binding for b in (*self.expert_bindings, *self.inbox_bindings) if b.rule.matches(self.inbox_id)),
                     None)
-        name = main.default_agent if main is not None else self.default_agent
+        name = main.default_agent if main is not None else self.default_agent or runtime_default
         return any(a.name == name and a.role == STEWARD_ROLE for a in self.agents)
 
     @property

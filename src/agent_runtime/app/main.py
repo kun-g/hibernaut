@@ -1467,22 +1467,28 @@ def build_daemon_from_config(
             assert daemon.mcp_server is not None
             return daemon.mcp_server.call_tool(name, args)
 
-        def _consult(session: SessionRef, brief: str, question: str) -> tuple[str, bool] | None:
+        def _consult(session: SessionRef, brief: str, question: str) -> tuple[str, str] | None:
             # The consultation a new stuck approval gets (AgentWorker._dispatcher_question), for one that never had it.
             spec = session.forward
+            # A forward stored before question_parents were kept still names the session that sent it.
+            parents = list(spec.question_parents) if spec else []
+            if spec is not None and not parents and spec.parent_session_id and spec.forwarded_from:
+                parents = [spec.parent_session_id]
             asked = dispatcher_question(
                 session.inbox_id, session.executor_id or "",
                 {"request": session.pending_request_id, "asker": session.session_id, "brief": brief,
-                 "question": question, "findings": "", "parents": list(spec.question_parents) if spec else []},
+                 "question": question, "findings": "", "parents": parents},
                 sessions=daemon.sessions, permissions=_permissions(config.runner), routes=_route,
                 named=spec.question_inbox if spec else None, fallback=True,
             )
             if asked is None:
                 return None
-            _, duplicate = daemon.inbox.append(asked)
+            stored, duplicate = daemon.inbox.append(asked)
             if not duplicate:
                 daemon.pool.wake(asked.inbox_id)
-            return asked.inbox_id, duplicate
+                return asked.inbox_id, "sent"
+            # Asked before: still queued, or the dispatcher already answered and the approval stayed stuck.
+            return asked.inbox_id, "queued" if stored.status in ("pending", "processing") else "answered"
 
         look_around_triage = LookAroundTriage(
             workspaces=daemon.workspaces, deliveries=deliveries, sessions=daemon.sessions,
@@ -1810,7 +1816,7 @@ def build_daemon_from_config(
                 return None
             # The pilot inbox offers its own executor and no other, whatever binding covers it when the route is off.
             if project is not None:
-                route = project.route(inbox_id)
+                route = project.route(inbox_id, config.runtime.default_agent)
             else:
                 bound = config.runtime.workdir_binding(inbox_id)
                 route = replace(bound.route(), forward_to=targets.allowed(inbox_id, bound.forward_to)) if (
