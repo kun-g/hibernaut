@@ -27,8 +27,9 @@ _SCHEMA_TYPES = ("object", "array", "string", "boolean")
 # enum is held to strings: the check compares with ==, under which 1 is true.
 _SCHEMA_KEYS = frozenset({"type", "enum", "required", "properties", "items", "pattern", "if", "then", "description",
                           "title"})
-# The interactive handoff names each turn with this argument beside the report's own fields.
-_RESERVED_FIELDS = ("turn",)
+# Fields the transports put beside the report's own and strip before it is checked: the interactive handoff's turn,
+# the peer handoff's task and attempt ids (peer_handoff.RESULT_IDS).
+RESERVED_FIELDS = ("turn", "task_id", "attempt_id")
 _NAME = re.compile(r"[a-z][a-z0-9-]*")
 
 
@@ -99,15 +100,32 @@ def _check_schema(where: str, schema: object) -> None:
     if not isinstance(enum, list) or not all(isinstance(v, str) for v in cast(list[object], enum)):
         raise ValueError(f"{where}.enum must be a list of strings")
     if "pattern" in node:
+        if not isinstance(node["pattern"], str):
+            raise ValueError(f"{where}.pattern must be a string")
         try:
-            re.compile(str(node["pattern"]))
+            re.compile(node["pattern"])
         except re.error as exc:
             raise ValueError(f"{where}.pattern is not a regular expression ({exc})") from None
-    for key, sub in cast(dict[str, Any], node.get("properties", {})).items():
+    required = node.get("required", [])
+    if not isinstance(required, list) or not all(isinstance(v, str) for v in cast(list[object], required)):
+        raise ValueError(f"{where}.required must be a list of strings")
+    properties = node.get("properties", {})
+    if not isinstance(properties, dict):
+        raise ValueError(f"{where}.properties must be a table")
+    for key, sub in cast(dict[str, Any], properties).items():
         _check_schema(f"{where}.properties.{key}", sub)
     for key in ("items", "if", "then"):
         if key in node:
             _check_schema(f"{where}.{key}", node[key])
+
+
+def _fields(node: Mapping[str, Any]) -> set[str]:
+    # The report's own field names, including those its if / then branches name.
+    named = {*node.get("properties", {}), *node.get("required", [])}
+    for key in ("if", "then"):
+        if key in node:
+            named |= _fields(node[key])
+    return named
 
 
 def parse_role_spec(name: str, raw: Mapping[str, Any], *, base_dir: Path, where: str, builtin: bool = False) -> RoleSpec:
@@ -148,9 +166,8 @@ def parse_role_spec(name: str, raw: Mapping[str, Any], *, base_dir: Path, where:
     report = _report(where, raw["report"], base_dir)
     if not builtin:
         _check_schema(f"{where}.report", report)
-        named = (*report.get("properties", {}), *report.get("required", []))
-        if taken := [f for f in _RESERVED_FIELDS if f in named]:
-            raise ValueError(f"{where}.report: the field {', '.join(taken)} is reserved for the interactive handoff")
+        if taken := [f for f in RESERVED_FIELDS if f in _fields(report)]:
+            raise ValueError(f"{where}.report: {', '.join(taken)} is reserved: the handoff sets it beside the report")
     return RoleSpec(
         name=name, description=description.strip(), instructions=instructions, tools=tools, denied_tools=denied,
         launch_tool=launch_tool.strip(), report=report, checkout=checkout, interactive=interactive, builtin=builtin,
