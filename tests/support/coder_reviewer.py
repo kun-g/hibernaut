@@ -96,7 +96,7 @@ class ReviewerCase(unittest.IsolatedAsyncioTestCase):
 
     def executor(self, **overrides):
         overrides.setdefault("launcher", ClaudeCodeLauncher(name="fake", command=fake_command(self.root)))
-        profile = ClaudeCodeProfile(name="coder-reviewer", **overrides)
+        profile = ClaudeCodeProfile(name="code-reviewer", **overrides)
         return CoderReviewerExecutor(profile=profile, workspaces=self.workspaces,
                                      tasks=SQLiteTaskMetadataStore(self.db))
 
@@ -105,7 +105,7 @@ class ReviewerCase(unittest.IsolatedAsyncioTestCase):
 
     def payload(self, **extra):
         return {
-            "executor_id": "coder-reviewer",
+            "executor_id": "code-reviewer",
             "text": "divide must reject zero",
             "test_evidence": "pytest: 3 passed",
             "explicit_workdir": str(self.repo),

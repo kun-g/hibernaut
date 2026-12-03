@@ -54,7 +54,7 @@ class SDEIssueCase(SDEDeliveryCase):
             profile=ClaudeCodeProfile(name="sde", launcher=launcher),
             options=SDEOptions(review=review),
             reviewer=CoderReviewerExecutor(
-                profile=ClaudeCodeProfile(name="coder-reviewer", launcher=launcher, model="claude-sonnet-5-5"),
+                profile=ClaudeCodeProfile(name="code-reviewer", launcher=launcher, model="claude-sonnet-5-5"),
                 workspaces=self.workspaces, tasks=SQLiteTaskMetadataStore(self.db),
             ) if review else None,
             worktree_manager=self.manager,

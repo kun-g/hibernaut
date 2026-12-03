@@ -79,7 +79,7 @@ def test_a_project_table_puts_actions_in_each_of_the_three_tiers_over_the_defaul
 
 def test_a_role_table_overrides_its_project_table_for_that_role_only() -> None:
     cfg = config({"steward": ["Bash"], "roles": {"sde": {"allow": ["Bash"], "person": ["delivery.open_pr"]},
-                                                 "coder-reviewer": {"block": ["Bash"]}}})
+                                                 "code-reviewer": {"block": ["Bash"]}}})
     tools = ["Bash", "delivery.open_pr"]
     assert tiers(cfg, "proj:demo:x", "sde", tools) == {"Bash": "allow", "delivery.open_pr": "person"}
     assert tiers(cfg, "proj:demo:x", "code-reviewer", tools) == {"Bash": "block", "delivery.open_pr": "allow"}
@@ -97,11 +97,11 @@ def test_a_role_table_overrides_its_project_table_for_that_role_only() -> None:
     ({"allow": ["Bash"], "person": ["Bash"]}, "'Bash' is in both allow and person"),
     ({"ask": ["Bash"]}, "unknown keys: ask"),
     ({"roles": {"ops": {"allow": ["Bash"]}}}, "unknown keys: ops"),
-    ({"roles": {"coder-reviewer": {}, "code-reviewer": {}}}, "names role 'code-reviewer' twice"),
+    ({"roles": {"coder-reviewer": {}}}, "unknown keys: coder-reviewer"),
     ({"allow": "Bash"}, r"permissions\.allow must be an array of tool names"),
     # Their callers only run or refuse them: a wait would never be answered.
     ({"person": ["memory_read"]}, "memory_read can only be allowed or blocked"),
-    ({"roles": {"sde": {"steward": ["coder_reviewer.launch"]}}}, "code_reviewer.launch can only be allowed or blocked"),
+    ({"roles": {"sde": {"steward": ["code_reviewer.launch"]}}}, "code_reviewer.launch can only be allowed or blocked"),
 ])
 def test_a_table_that_cannot_hold_is_refused_at_load(permissions: dict[str, Any], message: str) -> None:
     with pytest.raises(ValueError, match=message):
@@ -112,11 +112,6 @@ def test_a_table_cannot_lift_what_the_runner_section_blocks(tmp_path: Path) -> N
     raw = raw_config(tmp_path, {"enabled": True, "allow_tools": ["Bash"], "block_tools": ["WebFetch"]})
     raw["projects"]["hibernaut"]["permissions"] = {"allow": ["WebFetch"]}
     with pytest.raises(ValueError, match="WebFetch is blocked for every project"):
-        parse_config(raw)
-    # Under its old name too.
-    raw["runner"]["block_tools"] = ["coder_reviewer.launch"]
-    raw["projects"]["hibernaut"]["permissions"] = {"allow": ["code_reviewer.launch"]}
-    with pytest.raises(ValueError, match=r"code_reviewer\.launch is blocked for every project"):
         parse_config(raw)
 
 

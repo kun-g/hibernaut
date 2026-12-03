@@ -13,6 +13,7 @@ from agent_runtime.adapters.storage_sqlite.db import SQLiteDatabase
 from agent_runtime.core.models import (
     ADVICE_SOURCE,
     CONFIG_TIMER_PREFIX,
+    FORWARD_SOURCE,
     ConfiguredTimer,
     Event,
     EventStatus,
@@ -37,6 +38,8 @@ class EventDiagnostics:
     last_error: str | None
 
 
+# Matches the expression index idx_inbox_origin.
+_ORIGIN_KEY = "json_extract(payload_json, '$.origin_key')"
 _EVENT_COLUMNS = """event_id, inbox_id, source, external_id, occurred_at,
                    payload_json, session_id, correlation_key, status, seq"""
 
@@ -150,6 +153,59 @@ class SQLiteInboxAdapter:
             (inbox_id,),
         )
         return [self._row_to_event(row) for row in rows]
+
+    def list_queued(self, correlation_key: str | None = None) -> list[Event]:
+        rows = self._db.fetchall(
+            f"""
+            SELECT {_EVENT_COLUMNS}
+            FROM event_inbox
+            WHERE status IN ('pending', 'processing') AND (? IS NULL OR correlation_key = ?)
+            ORDER BY seq ASC
+            """,
+            (correlation_key, correlation_key),
+        )
+        return [self._row_to_event(row) for row in rows]
+
+    def inboxes_of(self, source: str, external_id: str) -> list[str]:
+        rows = self._db.fetchall(
+            "SELECT inbox_id FROM event_inbox WHERE source = ? AND external_id = ? ORDER BY seq ASC",
+            (source, external_id),
+        )
+        return list(dict.fromkeys(str(row["inbox_id"]) for row in rows))
+
+    def continued_from(self, origin_key: str) -> list[tuple[str, str]]:
+        rows = self._db.fetchall(
+            f"""
+            SELECT DISTINCT inbox_id, correlation_key FROM event_inbox
+            WHERE {_ORIGIN_KEY} = ? AND source = ? AND json_extract(payload_json, '$.supplement') = 1
+              AND correlation_key IS NOT NULL
+            """,
+            (origin_key, FORWARD_SOURCE),
+        )
+        return [(str(row["inbox_id"]), str(row["correlation_key"])) for row in rows]
+
+    def first_events(self, session_ids: Collection[str]) -> dict[str, Event]:
+        found: dict[str, Event] = {}
+        ids = list(dict.fromkeys(session_ids))
+        # 500 stays under SQLite's smallest default bound-parameter limit (999).
+        for start in range(0, len(ids), 500):
+            part = ids[start : start + 500]
+            placeholders = ",".join("?" for _ in part)
+            rows = self._db.fetchall(
+                f"""
+                SELECT {_EVENT_COLUMNS}
+                FROM event_inbox
+                WHERE seq IN (
+                    SELECT MIN(seq) FROM event_inbox WHERE session_id IN ({placeholders}) GROUP BY session_id
+                )
+                """,
+                tuple(part),
+            )
+            for row in rows:
+                event = self._row_to_event(row)
+                if event.session_id is not None:
+                    found[event.session_id] = event
+        return found
 
     def claim_pending(self, inbox_id: str, event_ids: Collection[str] | None = None) -> list[Event]:
         wanted = set(event_ids) if event_ids is not None else None

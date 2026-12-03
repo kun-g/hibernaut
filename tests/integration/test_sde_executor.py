@@ -55,7 +55,7 @@ class TestSDEExecutor(unittest.IsolatedAsyncioTestCase):
     def executor(self, review=True, max_review_rounds=3, **overrides):
         overrides.setdefault("launcher", self.launcher())
         reviewer = CoderReviewerExecutor(
-            profile=ClaudeCodeProfile(name="coder-reviewer", launcher=self.launcher(), model="claude-sonnet-5-5"),
+            profile=ClaudeCodeProfile(name="code-reviewer", launcher=self.launcher(), model="claude-sonnet-5-5"),
             workspaces=self.workspaces, tasks=SQLiteTaskMetadataStore(self.db),
         )
         return SDEExecutor(
@@ -225,7 +225,7 @@ class TestSDEDispatchAndHotReload(unittest.TestCase):
                 + launcher_table("sg-a", True) + launcher_table("sg-b", False)
                 + f'[projects.demo]\ninbox_id = "proj:demo"\nrepo = "o/demo"\ncheckout = "{repo}"\n'
                 'worktree_backend = "git"\n'
-                f'[executors.coder-reviewer]\nrole = "coder-reviewer"\nlauncher = "sg-a"\ninteractive = false\n'
+                f'[executors.code-reviewer]\nrole = "code-reviewer"\nlauncher = "sg-a"\ninteractive = false\n'
                 f'[executors.sde]\nrole = "sde"\nharness = "{harness}"\nlauncher = "{launcher}"\ninteractive = false\n'
                 f'billing = "{billing}"\nmodel = "{model}"\neffort = "{effort}"\nreview = {str(review).lower()}\n'
             )

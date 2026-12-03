@@ -17,7 +17,7 @@ from runner.transport.relay_client import RunnerRelayAgent
 from runner.transport.relay_hub import RelayNode, RunnerRelayHub
 from tests.support.private_ca import ServerCert, issue
 from tests.support.runner_composition import raw_config, relay
-from tests.support.runner_pilot_support import write_token
+from tests.support.runner_support import write_token
 from tests.support.runner_tool_gate import Node, allow, request, with_relay
 
 

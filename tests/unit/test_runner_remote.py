@@ -18,7 +18,7 @@ from runner.agent_service import AGENT_TOOLS, agent_driver, load_agent_service_c
 from runner.daemon import RunnerDaemon
 from runner.tool_gate import ToolGateBinding
 from runner.workspace_guard import workspace_read_refusal
-from tests.support.runner_pilot_support import ROOT, write_token
+from tests.support.runner_support import ROOT, write_token
 from tests.support.runner_composition import raw_config, relay
 from tests.support.runner_tool_gate import Node, request
 from tests.support.runner_remote import AGENT, _first_order, _first_order_query
@@ -156,18 +156,6 @@ def test_unusable_relay_settings_are_refused(tmp_path: Path, section: dict[str, 
         parse_config(raw_config(tmp_path, relay(**section)), base_dir=tmp_path)
 
 
-def test_the_two_relays_do_not_share_a_token(tmp_path: Path) -> None:
-    pilot = {
-        "enabled": True, "inbox_id": "hibernaut:81", "runner_id": "p", "project_key": "hibernaut", "port": 8791,
-        "token_file": "./relay.token",
-    }
-    raw = raw_config(tmp_path, relay(token_file="relay.token", listen_port=8790), runner_pilot=pilot)
-    with pytest.raises(ValueError, match="token_file"):
-        parse_config(raw, base_dir=tmp_path)
-    raw["runner"]["token_file"] = "other.token"
-    parse_config(raw, base_dir=tmp_path)
-
-
 def _example(marker: str) -> dict[str, Any]:
     text = (ROOT / "deploy/runner/REMOTE.md").read_text(encoding="utf-8")
     return tomllib.loads(text.split(f"<!-- {marker} -->", 1)[1].split("```toml", 1)[1].split("```", 1)[0])
@@ -181,11 +169,11 @@ def test_remote_examples_fit_the_services_and_each_other(tmp_path: Path) -> None
     assert set(node["EnvironmentVariables"]) == {"PYTHONPATH", "PATH"}
     raw = _example("hibernaut.toml")
     hb = parse_config(
-        raw_config(tmp_path, raw["runner"], runner_pilot=raw["runner_pilot"])
+        raw_config(tmp_path, raw["runner"])
         | {"executors": {"claude": {"command": "claude"}, **raw["executors"]}}
     )
     assert hb.runner.enabled and hb.runner.mode == "relay" and hb.runner.readonly_only
-    assert hb.runner.listen_host == "127.0.0.1" and hb.runner.listen_port != hb.runner_pilot.port
+    assert hb.runner.listen_host == "127.0.0.1"
     assert hb.runner.executors == tuple(cfg.drivers) == (AGENT,)
     assert hb.runner.allow_tools == frozenset(AGENT_TOOLS)
     # Wherever the relay does not take the executor (no project, Runner off), its local command does nothing.
@@ -208,8 +196,7 @@ def test_the_documented_first_order_reaches_the_remote_executor_in_the_example_p
     cfg = parse_config(tomllib.loads((ROOT / "hibernaut.example.toml").read_text(encoding="utf-8") + textwrap.dedent(added)))
     order = _first_order()
     inbox = order["inbox_id"]
-    # The pilot takes its own inbox over; this one has to be the project's by the project's own rules.
-    assert inbox != cfg.runner_pilot.inbox_id
+    # The order's inbox has to be the project's by the project's own rules.
     project = ProjectRouter(cfg.projects.values()).resolve(inbox)
     assert project is not None and project.name == "hibernaut"
     node = load_agent_service_config(ROOT / "deploy/runner/agent-runner.example.toml")
