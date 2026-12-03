@@ -9,7 +9,7 @@ from agent_runtime.core.models import utc_now_iso
 NodeWorkspaceStatus: TypeAlias = Literal["active", "pending", "reclaimed"]
 
 _COLUMNS = ("owner_scope, work_key, project_key, runner_id, status, cause, result, kept_ref, attempts, created_at, "
-            "updated_at")
+            "updated_at, routed_work_key")
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +26,7 @@ class NodeWorkspaceRecord:
     attempts: int
     created_at: str
     updated_at: str
+    routed_work_key: str | None = None
 
 
 class SQLiteNodeWorkspaceStore:
@@ -40,24 +41,40 @@ class SQLiteNodeWorkspaceStore:
             owner_scope=str(r["owner_scope"]), work_key=str(r["work_key"]), project_key=str(r["project_key"]),
             runner_id=str(r["runner_id"]), status=cast(NodeWorkspaceStatus, str(r["status"])), cause=str(r["cause"]),
             result=str(r["result"]), kept_ref=str(r["kept_ref"]), attempts=int(str(r["attempts"])),
+            routed_work_key=cast(str | None, r["routed_work_key"]),
             created_at=str(r["created_at"]), updated_at=str(r["updated_at"]),
         )
 
-    def note(self, *, owner_scope: str, work_key: str, project_key: str, runner_id: str = "") -> None:
+    def note(self, *, owner_scope: str, work_key: str, project_key: str, runner_id: str = "",
+             routed_work_key: str | None = None) -> bool:
         # A development turn is going to a node, or came back from one: the task uses the worktree there again.
         now = utc_now_iso()
         with self._db.transaction() as conn:
-            conn.execute(
+            changed = conn.execute(
                 f"""
                 INSERT INTO node_workspaces ({_COLUMNS})
-                VALUES (?, ?, ?, ?, 'active', '', '', '', 0, ?, ?)
+                VALUES (?, ?, ?, ?, 'active', '', '', '', 0, ?, ?, ?)
                 ON CONFLICT(owner_scope, work_key) DO UPDATE SET
-                    project_key = excluded.project_key,
+                    project_key = excluded.project_key, routed_work_key = excluded.routed_work_key,
                     runner_id = CASE WHEN excluded.runner_id <> '' THEN excluded.runner_id ELSE runner_id END,
-                    status = 'active', cause = '', attempts = 0, updated_at = excluded.updated_at
+                    status = 'active', cause = '', kept_ref = '', result = '', attempts = 0, updated_at = excluded.updated_at
+                WHERE excluded.routed_work_key IS NULL OR node_workspaces.status <> 'pending'
                 """,
-                (owner_scope, work_key, project_key, runner_id, now, now),
+                (owner_scope, work_key, project_key, runner_id, now, now, routed_work_key),
             )
+            return changed.rowcount == 1
+
+    def restore(self, *, owner_scope: str, work_key: str, project_key: str, runner_id: str, routed_work_key: str) -> None:
+        # Nodes from before the hub ledger already advertise their write keys on hello. Only backfill missing rows.
+        with self._db.transaction() as conn:
+            if self.get(owner_scope, work_key) is not None:
+                return
+            self.note(owner_scope=owner_scope, work_key=work_key, project_key=project_key, runner_id=runner_id,
+                      routed_work_key=routed_work_key)
+            statuses = {r["status"] for r in conn.execute("SELECT status FROM sessions WHERE inbox_id=? AND work_key=?",
+                                                          (owner_scope, routed_work_key))}
+            if statuses and statuses <= {"closed"}:
+                self.request(work_key, owner_scope=owner_scope, cause="task closed before node reconnected")
 
     def request(self, work_key: str, *, owner_scope: str | None, cause: str) -> int:
         # The task ended: its worktree on a node is to be reclaimed. Returns how many rows were waiting for that.
@@ -65,7 +82,8 @@ class SQLiteNodeWorkspaceStore:
         params: tuple[str, ...] = (cause, utc_now_iso(), work_key) + (() if owner_scope is None else (owner_scope,))
         with self._db.transaction() as conn:
             cur = conn.execute(
-                "UPDATE node_workspaces SET status = 'pending', cause = ?, updated_at = ? "
+                "UPDATE node_workspaces SET status = 'pending', cause = CASE WHEN status='active' THEN ? ELSE cause END, "
+                "updated_at = CASE WHEN status='active' THEN ? ELSE updated_at END "
                 f"WHERE work_key = ? AND status IN ('active', 'pending'){scope}",
                 params,
             )
@@ -83,10 +101,10 @@ class SQLiteNodeWorkspaceStore:
                 SET status = ?, result = ?, attempts = attempts + 1, updated_at = ?,
                     runner_id = CASE WHEN ? <> '' THEN ? ELSE runner_id END,
                     kept_ref = CASE WHEN ? <> '' THEN ? ELSE kept_ref END
-                WHERE owner_scope = ? AND work_key = ? AND status = ?
+                WHERE owner_scope = ? AND work_key = ? AND status = ? AND updated_at = ?
                 """,
                 (status, result, utc_now_iso(), runner_id, runner_id, kept_ref, kept_ref, record.owner_scope,
-                 record.work_key, record.status),
+                 record.work_key, record.status, record.updated_at),
             )
             return cur.rowcount == 1
 

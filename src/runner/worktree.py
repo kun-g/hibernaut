@@ -233,7 +233,7 @@ def _git_head_sha(workdir: Path) -> str | None:
 
 def _git_is_dirty(workdir: Path) -> bool:
     res = _run_cmd(["git", "status", "--porcelain", "--untracked-files=all"], cwd=workdir)
-    return bool(res.stdout.strip())
+    return res.returncode != 0 or bool(res.stdout.strip())
 
 
 def _head_is_on_remote(workdir: Path, head_sha: str) -> bool:
@@ -302,6 +302,116 @@ def _env_refused(exc: ChildEnvError, *, branch_kept: str | None = None) -> Recla
     return ReclaimResult(
         reclaimed=False, status="blocked", reason=str(exc), blockers=("child_env_refused",), branch_kept=branch_kept
     )
+
+
+def worktree_present(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def reclaim_worktree(
+    *, primary: Path, workdir: Path, branch: str, backend: WorktreeBackend,
+    merged_head_sha: str | None, keep_leftovers: bool, remote: str = "origin",
+    before_remove: Callable[[ReclaimResult], None] | None = None,
+) -> ReclaimResult:
+    saved: _Leftovers | None = None
+    try:
+        # The recorded branch must still be checked out at its original linked worktree before saving or deleting.
+        present = worktree_present(workdir)
+        listed = _registered_worktrees(primary).get(branch)
+        if (workdir.resolve() != workdir or workdir == primary
+                or (listed != workdir and (present or listed is not None))):
+            return ReclaimResult(reclaimed=False, status="blocked", reason=f"worktree ownership changed at {workdir}",
+                                 blockers=("not_owned",), branch_kept=branch)
+        if present:
+            actual = _run_cmd(["git", "rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir"], cwd=workdir)
+            common = _run_cmd(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=primary)
+            head = _run_cmd(["git", "symbolic-ref", "HEAD"], cwd=workdir)
+            if (actual.returncode or common.returncode or head.returncode
+                    or actual.stdout.splitlines() != [str(workdir), common.stdout.strip()]
+                    or head.stdout.strip() != f"refs/heads/{branch}"):
+                return ReclaimResult(reclaimed=False, status="blocked", reason=f"not the recorded checkout of {branch}",
+                                     blockers=("not_owned",), branch_kept=branch)
+        if keep_leftovers and present:
+            saved = _save_leftovers(workdir, remote=remote)
+        blockers = _local_git_blockers(workdir, merged_head_sha=merged_head_sha, saved=saved is not None)
+    except ChildEnvError as exc:
+        return _env_refused(exc, branch_kept=branch)
+    except LeftoversNotSaved as exc:
+        return ReclaimResult(reclaimed=False, status="blocked", reason=f"leftovers not saved: {exc}",
+                             blockers=(exc.blocker,), branch_kept=branch)
+    if blockers:
+        return ReclaimResult(
+            reclaimed=False,
+            status="blocked",
+            reason="local git safety gates refused reclaim: " + ", ".join(blockers),
+            blockers=tuple(blockers),
+            branch_kept=branch,
+        )
+
+    if saved is not None:
+        what = [*(["uncommitted changes committed"] if saved.committed else []),
+                f"{saved.commits} commit(s) no remote has returned in a bundle" if saved.commits else
+                "nothing missing from the remote"]
+        result = ReclaimResult(
+            reclaimed=True,
+            status="reclaimed",
+            reason=f"reclaimed with its leftovers kept on {branch} at {saved.head[:12]}: {'; '.join(what)}",
+            blockers=(),
+            branch_kept=branch,
+            kept_head=saved.head,
+            bundle=saved.bundle,
+        )
+    else:
+        result = ReclaimResult(
+            reclaimed=True,
+            status="reclaimed",
+            reason="reclaimed after local git safety checks",
+            blockers=(),
+            branch_kept=branch,
+        )
+    if before_remove is not None and workdir.exists():
+        before_remove(result)
+    try:
+        if workdir.exists():
+            backend.remove(primary_checkout=primary, workdir=workdir)
+        if worktree_present(workdir):
+            raise RuntimeError(f"worktree remains at {workdir}")
+    except ChildEnvError as exc:
+        return _env_refused(exc, branch_kept=branch)
+    except Exception as exc:
+        return ReclaimResult(
+            reclaimed=False,
+            status="error",
+            reason=str(exc),
+            blockers=("remove_failed",),
+            branch_kept=branch,
+        )
+
+    return result
+
+
+def _local_git_blockers(workdir: Path, *, merged_head_sha: str | None, saved: bool = False) -> list[str]:
+    # saved: the leftovers are committed on the kept branch and bundled for the control plane, so neither a dirty
+    # tree nor unpushed commits are lost with the directory.
+    if not workdir.exists():
+        return []
+    blockers: list[str] = []
+    if _git_is_dirty(workdir):
+        blockers.append("dirty_working_tree")
+    head_sha = _git_head_sha(workdir)
+    if head_sha is None:
+        blockers.append("unreadable_head")
+    elif saved:
+        pass
+    else:
+        matches_merged = merged_head_sha is not None and head_sha == merged_head_sha.strip()
+        if not matches_merged and not _head_is_on_remote(workdir, head_sha):
+            blockers.append("unpushed_commits")
+    return blockers
 
 
 class WorktreeManager:
@@ -680,85 +790,17 @@ class WorktreeManager:
                     branch_kept=rec.branch,
                 )
 
-        saved: _Leftovers | None = None
         try:
-            if keep_leftovers and rec.workdir.exists():
-                saved = _save_leftovers(rec.workdir)
-            blockers = self._local_git_blockers(rec.workdir, merged_head_sha=merged_head_sha,
-                                                saved=saved is not None)
-        except ChildEnvError as exc:
+            result = reclaim_worktree(primary=primary, workdir=rec.workdir, branch=rec.branch, backend=self._backend,
+                                      merged_head_sha=merged_head_sha, keep_leftovers=keep_leftovers)
+        except BaseException:
             self._release_reclaim(rec, claim_token)
-            return _env_refused(exc, branch_kept=rec.branch)
-        except LeftoversNotSaved as exc:
-            self._release_reclaim(rec, claim_token)
-            return ReclaimResult(reclaimed=False, status="blocked", reason=f"leftovers not saved: {exc}",
-                                 blockers=(exc.blocker,), branch_kept=rec.branch)
-        if blockers:
-            self._release_reclaim(rec, claim_token)
-            return ReclaimResult(
-                reclaimed=False,
-                status="blocked",
-                reason="local git safety gates refused reclaim: " + ", ".join(blockers),
-                blockers=tuple(blockers),
-                branch_kept=rec.branch,
-            )
-
-        try:
-            if rec.workdir.exists():
-                self._backend.remove(primary_checkout=primary, workdir=rec.workdir)
-        except ChildEnvError as exc:
-            self._release_reclaim(rec, claim_token)
-            return _env_refused(exc, branch_kept=rec.branch)
-        except Exception as exc:
-            self._release_reclaim(rec, claim_token)
-            return ReclaimResult(
-                reclaimed=False,
-                status="error",
-                reason=str(exc),
-                blockers=("remove_failed",),
-                branch_kept=rec.branch,
-            )
-
-        self._finish_reclaim(rec, claim_token)
-        if saved is not None:
-            what = [*(["uncommitted changes committed"] if saved.committed else []),
-                    f"{saved.commits} commit(s) no remote has returned in a bundle" if saved.commits else
-                    "nothing missing from the remote"]
-            return ReclaimResult(
-                reclaimed=True,
-                status="reclaimed",
-                reason=f"reclaimed with its leftovers kept on {rec.branch} at {saved.head[:12]}: {'; '.join(what)}",
-                blockers=(),
-                branch_kept=rec.branch,
-                kept_head=saved.head,
-                bundle=saved.bundle,
-            )
-        return ReclaimResult(
-            reclaimed=True,
-            status="reclaimed",
-            reason="reclaimed after local git safety checks",
-            blockers=(),
-            branch_kept=rec.branch,
-        )
-
-    def _local_git_blockers(self, workdir: Path, *, merged_head_sha: str | None, saved: bool = False) -> list[str]:
-        # saved: the leftovers are committed on the kept branch and bundled for the control plane, so neither a dirty
-        # tree nor unpushed commits are lost with the directory.
-        if not workdir.exists():
-            return []
-        blockers: list[str] = []
-        if _git_is_dirty(workdir):
-            blockers.append("dirty_working_tree")
-        head_sha = _git_head_sha(workdir)
-        if head_sha is None:
-            blockers.append("unreadable_head")
-        elif saved:
-            pass
+            raise
+        if result.reclaimed:
+            self._finish_reclaim(rec, claim_token)
         else:
-            matches_merged = merged_head_sha is not None and head_sha == merged_head_sha.strip()
-            if not matches_merged and not _head_is_on_remote(workdir, head_sha):
-                blockers.append("unpushed_commits")
-        return blockers
+            self._release_reclaim(rec, claim_token)
+        return result
 
     def _allocate_names(
         self, prefix: str, hint: str, base_dir: Path, existing_branches: set[str], *, held_dirs: set[str]

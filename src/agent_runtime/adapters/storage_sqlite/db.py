@@ -208,6 +208,7 @@ CREATE TABLE IF NOT EXISTS node_workspaces (
     owner_scope TEXT NOT NULL,
     work_key TEXT NOT NULL,
     project_key TEXT NOT NULL,
+    routed_work_key TEXT,
     runner_id TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL,
     cause TEXT NOT NULL DEFAULT '',
@@ -217,6 +218,17 @@ CREATE TABLE IF NOT EXISTS node_workspaces (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (owner_scope, work_key)
+);
+
+-- Bundles kept for redelivery when a reclaim reply or its import on the hub failed.
+CREATE TABLE IF NOT EXISTS node_reclaim_receipts (
+    project_key TEXT NOT NULL,
+    owner_scope TEXT NOT NULL,
+    work_key TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    workdir TEXT NOT NULL,
+    result TEXT NOT NULL,
+    PRIMARY KEY (project_key, owner_scope, work_key)
 );
 
 -- Unfinished Runs of resumable executors, at most one per session; the executor's own state is in run_dir.
@@ -328,6 +340,8 @@ class SQLiteDatabase:
 
     @staticmethod
     def _ensure_migrations(conn: sqlite3.Connection) -> None:
+        if "routed_work_key" not in {r["name"] for r in conn.execute("PRAGMA table_info(node_workspaces)")}:
+            conn.execute("ALTER TABLE node_workspaces ADD COLUMN routed_work_key TEXT")
         binding_cols = {
             str(row["name"])
             for row in conn.execute("PRAGMA table_info(terminal_bindings)").fetchall()

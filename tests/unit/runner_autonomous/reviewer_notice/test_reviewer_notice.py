@@ -34,7 +34,7 @@ async def _exercise(tmp_path):
     names = ["first-reviewer", "next-reviewer"]
     raw["executors"]["sde"].update(review=True, reviewer=names)
     raw["executors"].update({name: {"command": "/usr/bin/false"} for name in names})
-    execs, db = _build_node_executors(parse_config(raw), state_dir=tmp_path / "node", project_filter=(), role_filter=())
+    execs, db, _ = _build_node_executors(parse_config(raw), state_dir=tmp_path / "node", project_filter=(), role_filter=())
     pool = execs["demo"]["sde"]._pool
     notices = NodeReviewNotices(db)
 

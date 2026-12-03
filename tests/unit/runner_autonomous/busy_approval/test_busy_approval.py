@@ -32,7 +32,8 @@ async def _exercise(tmp_path, occupant):
                 resumed.append(([e.event_id for e in events], session.checkpoint, session.pending_request_id))
             return Silent()
 
-    def reclaim(req):
+    def reclaim(req, registered):
+        assert registered
         entered.set()
         assert release.wait(10)
         if occupant == "reclaim_done":

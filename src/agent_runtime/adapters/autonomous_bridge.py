@@ -102,6 +102,7 @@ class AutonomousRunnerBridge:
         interactive: bool = False,
         interrupt_poll_interval: float = 0.05,
         namespace: str = _DEFAULT_NAMESPACE,
+        on_workspace_finished: Callable[[RunRequest], None] | None = None,
         readonly: bool = False,
         portable: bool = False,
         work_key_for: Callable[[Sequence[Event], SessionRef | None], str] = task_work_key,
@@ -118,6 +119,7 @@ class AutonomousRunnerBridge:
         self._interactive = interactive
         self._poll = interrupt_poll_interval
         self._namespace = namespace
+        self._on_workspace_finished = on_workspace_finished
         self._readonly = readonly
         self._portable = portable
         self._work_key_for = work_key_for
@@ -348,7 +350,9 @@ class AutonomousRunnerBridge:
             should_reclaim = outcome.close_session or (
                 outcome.delivery is not None and outcome.delivery.state in ("merged", "abandoned")
             )
-            if should_reclaim and not self._readonly:
+            if should_reclaim and not self._readonly and self._on_workspace_finished is not None:
+                self._on_workspace_finished(req)
+            elif should_reclaim and not self._readonly:
                 try:
                     await self._runner.reclaim_workspace(
                         ReclaimRequest(

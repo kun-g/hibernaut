@@ -137,6 +137,7 @@ class OrcaWorktreeManager:
         worktree_base_dir: str | Path | None = None,
         reclaim_stale_after_seconds: float = 600.0,
         usage: Callable[[str], list[str]] | None = None,
+        node_owned: Callable[[str | None, str], bool] | None = None,
         primary_inbox_id: str | None = None,
         isolate_inboxes: bool = False,
         settle: Callable[[str, str, Callable[[], Sequence[MergedPR]]], None] | None = None,
@@ -149,6 +150,7 @@ class OrcaWorktreeManager:
         self._isolate = isolate_inboxes
         self._store = workspace_store
         # Reports who else still needs a task's worktree (reviewers, queued events, an unfinished delivery).
+        self._node_owned = node_owned
         self._usage = usage
         # Told of a workspace, its inbox, and how to find out which PRs of its branch were merged: in every sweep, and
         # before it goes.
@@ -327,6 +329,8 @@ class OrcaWorktreeManager:
         record = self._store.get(key)
         if record is None:
             return ReclaimResult(reclaimed=False, reason="workspace not managed in workspaces table")
+        if self._node_owned and self._node_owned(record.inbox_id, key):
+            return ReclaimResult(reclaimed=False, reason="the autonomous node owns this workspace", workdir=record.workdir)
         if self._isolate and inbox_id is not None and record.inbox_id not in (None, inbox_id):
             msg = f"Refused reclaim for '{record.workdir}': owned by {record.inbox_id!r}, not {inbox_id!r}"
             self._alert(notify_outbox, inbox_id, msg)

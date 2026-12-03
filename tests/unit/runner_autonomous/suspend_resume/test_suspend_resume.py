@@ -32,7 +32,8 @@ async def _test_suspend_frees_slot_and_resumes(tmp_path: Path) -> None:
 
     reclaimed: list[str] = []
 
-    def _on_reclaim(req: ReclaimRequest) -> ReclaimResult:
+    def _on_reclaim(req: ReclaimRequest, registered: bool) -> ReclaimResult:
+        assert registered
         reclaimed.append(req.work_key)
         return ReclaimResult(reclaimed=True, status="reclaimed", reason="cleaned")
 
