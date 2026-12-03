@@ -15,15 +15,16 @@ FAR_FUTURE = "2999-01-01T00:00:00.000000+00:00"
 
 
 class FlakyChannel:
-    def __init__(self, fail_times: int) -> None:
+    def __init__(self, fail_times: int, error: type[Exception] = ConnectionRefusedError) -> None:
         self.fail_times = fail_times
+        self.error = error
         self.calls = 0
         self.sent: list[str] = []
 
     async def send(self, inbox_id: str, content: str, metadata: dict[str, Any]) -> None:
         self.calls += 1
         if self.calls <= self.fail_times:
-            raise ConnectionRefusedError(f"refused #{self.calls}")
+            raise self.error(f"refused #{self.calls}")
         self.sent.append(content)
 
 
@@ -78,7 +79,8 @@ class BackoffMixin:
 
     async def test_failed_only_after_every_backoff_step_is_used(self) -> None:
         outbox = self.make_outbox()
-        dispatcher = self.dispatcher(outbox, FlakyChannel(fail_times=100))
+        # An answer from the hub; a send that never reached it has more steps (tests/unit/outbox_network_outage).
+        dispatcher = self.dispatcher(outbox, FlakyChannel(fail_times=100, error=RuntimeError))
         msg = outbox.enqueue("u1", "report")
 
         for attempt, delay in enumerate((5.0, 15.0, 45.0, 135.0, 405.0), start=1):

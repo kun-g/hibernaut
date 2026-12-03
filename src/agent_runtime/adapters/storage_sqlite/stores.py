@@ -11,12 +11,14 @@ from typing import Any, cast
 from agent_runtime.adapters.session_json import forward_from_json, forward_to_json, task_link_from_json, task_link_to_json
 from agent_runtime.adapters.storage_sqlite.db import SQLiteDatabase
 from agent_runtime.core.models import (
+    ADVICE_SOURCE,
     CONFIG_TIMER_PREFIX,
     ConfiguredTimer,
     Event,
     EventStatus,
     OutboxMessage,
     OutboxStatus,
+    QUESTION_SOURCE,
     SessionRef,
     SessionStatus,
     TimerKind,
@@ -92,6 +94,21 @@ class SQLiteInboxAdapter:
                 ),
             )
         return replace(stored, seq=cursor.lastrowid), is_duplicate
+
+    def consultation(self, request_id: str) -> tuple[str, str] | None:
+        # Where a dispatcher consultation on this approval stands: ("open", inbox) while a question to any dispatcher
+        # up the chain, or the advice it sent back, is queued or running there; ("asked", last dispatcher) once all of
+        # it is settled; None if none was ever asked.
+        rows = self._db.fetchall(
+            "SELECT inbox_id, source, status FROM event_inbox WHERE status != 'dropped' "
+            "AND ((source = ? AND substr(external_id, 1, ?) = ?) OR (source = ? AND external_id = ?)) ORDER BY seq DESC",
+            (QUESTION_SOURCE, len(request_id) + 1, f"{request_id}:", ADVICE_SOURCE, request_id),
+        )
+        open_row = next((row for row in rows if row["status"] in ("pending", "processing")), None)
+        if open_row is not None:
+            return "open", str(open_row["inbox_id"])
+        asked = next((row for row in rows if row["source"] == QUESTION_SOURCE), None)
+        return None if asked is None else ("asked", str(asked["inbox_id"]))
 
     def has_open_event(self, inbox_id: str, source: str, external_id: str) -> bool:
         row = self._db.fetchone(
@@ -539,6 +556,16 @@ class SQLiteOutboxAdapter:
             )
             for row in rows
         ]
+
+    def approval_card(self, request_id: str) -> tuple[str, bool] | None:
+        # The latest approval card for this request, and whether it is done travelling: sent, or given up on. A card
+        # held for the digest or still retrying is pending.
+        row = self._db.fetchone(
+            "SELECT content, status FROM outbox WHERE json_extract(metadata_json, '$.kind') = 'approval_request' "
+            "AND json_extract(metadata_json, '$.approval_request_id') = ? ORDER BY seq DESC LIMIT 1",
+            (request_id,),
+        )
+        return None if row is None else (str(row["content"]), row["status"] != "pending")
 
     def mark_sent(self, message_id: str) -> None:
         with self._db.transaction() as conn:
