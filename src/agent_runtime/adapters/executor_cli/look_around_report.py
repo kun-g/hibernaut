@@ -12,10 +12,15 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-def render_report(day: str, handled: Sequence[str], decisions: Sequence[ForDecision], others: Sequence[str]) -> str:
-    if not handled and not decisions and not others:
+def render_report(
+    day: str, handled: Sequence[str], decisions: Sequence[ForDecision], others: Sequence[str],
+    dispatched: Sequence[str] = (),
+) -> str:
+    if not handled and not decisions and not others and not dispatched:
         return f"巡视报告 {day}：没有要你定的事。"
     lines = [f"巡视报告 {day}"]
+    if dispatched:
+        lines += ["已派出（巡视自己找到的跟进）：", *(f"- {line}" for line in dispatched)]
     if handled:
         lines += ["已处理：", *(f"- {line}" for line in handled)]
     lines += ["要你定：", *(f"- {d.line()}" for d in decisions)] if decisions else ["要你定：没有。"]
@@ -46,6 +51,8 @@ class LookAroundReporter:
     def record(self, result: TriageResult) -> None:
         if result.handled:
             self._store.log_handled([h.line() for h in result.handled])
+        if result.dispatched:
+            self._store.log_handled([d.line() for d in result.dispatched], section="dispatched")
 
     def report(self, result: TriageResult) -> MorningReport | None:
         now = self._clock().astimezone(self._at.tzinfo)
@@ -54,9 +61,11 @@ class LookAroundReporter:
         day = now.date().isoformat()
         if self._store.reported(day):
             return None
-        upto, handled = self._store.handled_lines()
+        upto, logged = self._store.handled_lines()
         suggestions = [f"{s['title']}：{s['detail']}" for s in self._store.active()]
-        return MorningReport(day, render_report(day, handled, result.decisions, [*result.notes, *suggestions]), upto)
+        text = render_report(day, logged.get("handled", []), result.decisions, [*result.notes, *suggestions],
+                             logged.get("dispatched", []))
+        return MorningReport(day, text, upto)
 
     def delivered(self, report: MorningReport) -> None:
         self._store.mark_reported(report.day, report.upto)

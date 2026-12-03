@@ -18,28 +18,35 @@ class SuggestionStore:
             db.execute("""CREATE TABLE IF NOT EXISTS suggestions (
                 title_key TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, title TEXT NOT NULL, detail TEXT NOT NULL,
                 visible_until REAL NOT NULL, dismissed_until REAL)""")
-            # What the look-around did since its last report, and the days a report was taken for.
+            # What the look-around did since its last report, and the days a report was taken for. section says
+            # which part of the report a line goes in: what it settled ("handled") or sent out ("dispatched").
             db.execute("CREATE TABLE IF NOT EXISTS handled (id INTEGER PRIMARY KEY AUTOINCREMENT, line TEXT NOT NULL, "
-                       "at REAL NOT NULL)")
+                       "at REAL NOT NULL, section TEXT NOT NULL DEFAULT 'handled')")
+            if "section" not in {str(row[1]) for row in db.execute("PRAGMA table_info(handled)")}:
+                db.execute("ALTER TABLE handled ADD COLUMN section TEXT NOT NULL DEFAULT 'handled'")
             db.execute("CREATE TABLE IF NOT EXISTS reports (day TEXT PRIMARY KEY, taken_at REAL NOT NULL)")
             db.commit()
 
-    def log_handled(self, lines: Sequence[str]) -> None:
+    def log_handled(self, lines: Sequence[str], section: str = "handled") -> None:
         with closing(sqlite3.connect(self._path)) as db, db:
             now = self._clock()
             # Reports switched off must not let the log grow without end.
             db.execute("DELETE FROM handled WHERE at <= ?", (now - timedelta(days=14).total_seconds(),))
-            db.executemany("INSERT INTO handled (line, at) VALUES (?, ?)", [(line, now) for line in lines])
+            db.executemany("INSERT INTO handled (line, at, section) VALUES (?, ?, ?)",
+                           [(line, now, section) for line in lines])
 
     def reported(self, day: str) -> bool:
         with closing(sqlite3.connect(self._path)) as db:
             return db.execute("SELECT 1 FROM reports WHERE day = ?", (day,)).fetchone() is not None
 
-    def handled_lines(self) -> tuple[int, list[str]]:
-        # (the last row read, the handled lines not yet in a delivered report); read only.
+    def handled_lines(self) -> tuple[int, dict[str, list[str]]]:
+        # (the last row read, section -> its lines not yet in a delivered report); read only.
         with closing(sqlite3.connect(self._path)) as db:
-            rows = db.execute("SELECT id, line FROM handled ORDER BY id").fetchall()
-        return (int(rows[-1][0]) if rows else 0), [str(row[1]) for row in rows]
+            rows = db.execute("SELECT id, line, section FROM handled ORDER BY id").fetchall()
+        sections: dict[str, list[str]] = {}
+        for row in rows:
+            sections.setdefault(str(row[2]), []).append(str(row[1]))
+        return (int(rows[-1][0]) if rows else 0), sections
 
     def mark_reported(self, day: str, upto: int) -> None:
         # Only once the report is in the Outbox: until then the day stays open and its lines stay for a resend.

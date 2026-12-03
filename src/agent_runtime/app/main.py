@@ -73,6 +73,7 @@ from agent_runtime.adapters.executor_cli.orca import (
 from agent_runtime.adapters.executor_cli.attempt_notes import AttemptNotes
 from agent_runtime.adapters.executor_cli.steward import GlobalScope, GroupRoster
 from agent_runtime.adapters.executor_cli.look_around_report import LookAroundReporter
+from agent_runtime.adapters.executor_cli.look_around_followups import FailedRun, FollowupProject, LookAroundFollowups
 from agent_runtime.adapters.executor_cli.look_around_triage import LookAroundTriage
 from agent_runtime.adapters.executor_cli.node_reclaim import (
     DEFAULT_RETRY_SECONDS as NODE_RECLAIM_RETRY_SECONDS,
@@ -178,7 +179,7 @@ from agent_runtime.app.release_tools import ReleaseTagTools
 from agent_runtime.app.repo_tools import DriveSources, RepoCreator
 from agent_runtime.app.system_tools import RuntimeStatus, SystemToolbox
 from agent_runtime.core.models import Event, InboxRoute, NewEventPolicy, SessionRef, resolve_agent_id
-from agent_runtime.core.ports import ChannelPort, ExecutorPort, OutboxPort, RunCapabilities
+from agent_runtime.core.ports import ChannelPort, ExecutorPort, OutboxPort, PermissionPort, RunCapabilities
 from agent_runtime.engine import (
     AgentWorker,
     EventHandler,
@@ -187,7 +188,7 @@ from agent_runtime.engine import (
     TimerScheduler,
 )
 from agent_runtime.engine.handler import IntakeRefused
-from agent_runtime.engine.intake import INTAKE_KEYS, admit, for_triage, open_tasks
+from agent_runtime.engine.intake import INTAKE_KEYS, admit, for_triage, open_tasks, task_inbox
 from agent_runtime.engine.worker import ExecutorFailed, dispatcher_question
 from agent_runtime.adapters.executor_cli.sde import SDE_ROLE
 from agent_runtime.adapters.executor_cli.role_executor import RoleExecutor
@@ -1139,6 +1140,61 @@ def _permissions(link: RunnerLinkConfig) -> AutoModePermissionAdapter:
     )
 
 
+def followup_projects(
+    config: HibernautConfig, gate: Callable[[str, str | None], PermissionPort],
+    routes: Callable[[str], InboxRoute | None],
+) -> list[FollowupProject]:
+    # Every project whose main inbox has a Steward, which takes what the look-around sends; its permission table, as
+    # that Steward has it, says what is sent.
+    found: list[FollowupProject] = []
+    for project in config.projects.values():
+        route = project.route(project.inbox_id, config.runtime.default_agent)
+        if not route.steward_inbox:
+            continue
+        agent = resolve_agent_id(None, None, route.binding, project.default_agent, config.runtime.default_agent)
+        delivery = project.delivery
+
+        def owns(inbox_id: str, name: str = project.name) -> bool:
+            there = routes(inbox_id)
+            return there is not None and there.project == name
+
+        def holds_tasks(inbox_id: str, name: str = project.name) -> bool:
+            there = routes(inbox_id)
+            return task_inbox(there) and there is not None and there.project == name
+
+        found.append(FollowupProject(
+            name=project.name, main_inbox=project.inbox_id, repo=project.repo if delivery is not None else "",
+            checkout=project.checkout, base_branch=delivery.base_branch if delivery is not None else "main",
+            gh=delivery.gh_command if delivery is not None else "gh", gate=gate(project.inbox_id, agent),
+            owns=owns, holds_tasks=holds_tasks,
+        ))
+    return found
+
+
+def failed_runs(ledger: RunLedger | None, inbox: SQLiteInboxAdapter, since: str) -> list[FailedRun]:
+    # The look-around's retries: what each failed Run was asked, from its own first event (a long conversation's
+    # session began with something else), or the first event of its session.
+    if ledger is None:
+        return []
+    runs = ledger.retryable_failures(since)
+    own = inbox.events_by_id([event_id for run, _kind in runs for event_id in run.event_ids])
+    firsts = inbox.first_events([run.session_id for run, _kind in runs])
+    found: list[FailedRun] = []
+    for run, kind in runs:
+        first = next((own[e] for e in run.event_ids if e in own), None) or firsts.get(run.session_id)
+        payload = first.payload if first is not None else {}
+        title = next((v.strip() for k in ("title", "subject") if isinstance(v := payload.get(k), str) and v.strip()),
+                     run.correlation_key or run.session_id)
+        request = next((v.strip() for k in ("text", "body", "requirements")
+                        if isinstance(v := payload.get(k), str) and v.strip()), "")
+        found.append(FailedRun(
+            run_id=run.run_id, inbox_id=run.inbox_id, session_id=run.session_id,
+            key=run.correlation_key or run.work_key or run.session_id, error_kind=kind,
+            error=" ".join((run.error_summary or "").split())[:300], title=title, request=request,
+        ))
+    return found
+
+
 def permission_scope(config: HibernautConfig) -> Callable[[str, str | None], AutoModePermissionAdapter]:
     # (inbox_id, agent_id) -> the gate of that Run: the defaults with [runner]'s lists, then the project's table, then
     # the table of the agent's role in it. An inbox of no project, or a project without a table, gets the defaults.
@@ -1486,10 +1542,18 @@ def build_daemon_from_config(
                 daemon.pool.wake(asked.inbox_id)
             return asked.inbox_id, "sent"
 
+        look_around_followups = LookAroundFollowups(
+            projects=lambda: followup_projects(config, gate, in_project_route), deliveries=deliveries,
+            sessions=daemon.sessions, queued=daemon.inbox.list_queued, sent=daemon.inbox.inboxes_of,
+            failed_runs=lambda since: failed_runs(daemon.ledger, daemon.inbox, since),
+            open_task=lambda project, key: bool(open_tasks(project=project, routes=in_project_route,
+                                                           sessions=daemon.sessions, inbox=daemon.inbox, key=key)),
+            call=_operator_tool,
+        )
         look_around_triage = LookAroundTriage(
             workspaces=daemon.workspaces, deliveries=deliveries, sessions=daemon.sessions,
             target_for=lambda record: _sweep_target(record), activity=usage.activity, call=_operator_tool,
-            consult=_consult, card=daemon.outbox.approval_card,
+            consult=_consult, card=daemon.outbox.approval_card, followups=look_around_followups.run,
         )
         report_at = config.collaboration.look_around_report_at
         look_around_report = (

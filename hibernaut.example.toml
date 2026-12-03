@@ -428,6 +428,9 @@ gh_command = "gh"
 # person = ["delivery.merge"]          # 本项目合并 PR 一律问人
 # [projects.hibernaut.permissions.roles.sde]
 # steward = ["sde.launch"]             # SDE 每次启动先给派活方看
+# 巡视找到的 Hibernaut 自己工作的跟进（评审跟进、main 上挂掉的 CI、合并冲突、能重试的失败），allow 的投到本项目主 Inbox：
+# [projects.hibernaut.permissions]
+# allow = ["look_around.review", "look_around.ci", "look_around.conflict", "look_around.retry"]
 
 # 可选：项目 Steward 的 release_tag（打 c* / v* tag 部署，见 README 配置表）。写了 pretest_inbox 时，预发布健康后向它投一张测试单，
 # payload.test 写明这次测哪个环境、哪个 tag，报告投回哪里（<项目主 Inbox>:pretest-<tag>，由项目 Steward 分拣）；不写 = 不测。
@@ -593,7 +596,8 @@ gh_command = "gh"
 # expert_budget_chars = 6500             # 每个专家启动时的记忆预算（字符）
 # look_around_report_at = "08:30+08:00"  # 每天这之后的第一次巡视发报告到审批卡所在的地方；"" 不发
 # 定时检查（可选）：先启用 collaboration 和下面的 hub，并将 user:main 绑定到全局 Steward。
-# 巡视会放弃并回收明确重复或已停下、且没有 main 上缺的改动的 hb-* 工作区（HEAD 存进 refs/hb-abandoned/）。
+# 巡视会放弃并回收明确重复或已停下、且没有 main 上缺的改动的 hb-* 工作区（HEAD 存进 refs/hb-abandoned/），
+# 并按各项目权限表的 look_around.* 派出或建议它自己工作的跟进（见上面 [projects.hibernaut.permissions]）。
 # [[timers]]
 # name = "look-around"
 # inbox_id = "user:main"

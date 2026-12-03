@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from agent_runtime.adapters.delivery import DeliveryRecord
+from agent_runtime.adapters.executor_cli.look_around_followups import Dispatched, FollowupRound
 from agent_runtime.adapters.executor_cli.reclaim_sweep import SweepTarget
 from agent_runtime.adapters.executor_cli.sde import escalation, unattended
 from agent_runtime.adapters.executor_cli.worktree import CommandRunner, _default_runner  # pyright: ignore[reportPrivateUsage]
@@ -79,6 +80,9 @@ class TriageResult:
     decisions: tuple[ForDecision, ...] = ()
     # What could not be checked or done; the report lists it with the other suggestions.
     notes: tuple[str, ...] = ()
+    # Follow-ups of Hibernaut's own work it sent out, and those the permission table left to a person.
+    dispatched: tuple[Dispatched, ...] = ()
+    suggestions: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(slots=True)
@@ -117,6 +121,8 @@ class LookAroundTriage:
         # request id -> the latest approval card for it, and whether it is done travelling (not pending).
         card: Callable[[str], tuple[str, bool] | None] = lambda _request: None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        # The follow-ups of Hibernaut's own work (LookAroundFollowups.run); None looks for none.
+        followups: Callable[[], FollowupRound] | None = None,
     ) -> None:
         self._workspaces = workspaces
         self._deliveries = deliveries
@@ -128,6 +134,7 @@ class LookAroundTriage:
         self._consult = consult
         self._card = card
         self._clock = clock
+        self._followups = followups
 
     def run(self) -> TriageResult:
         found = _Round()
@@ -141,7 +148,15 @@ class LookAroundTriage:
         found.decisions += self._escalated()
         self._unattended(found)
         found.notes += self._waiting_on_nodes()
-        return TriageResult(tuple(found.handled), tuple(found.decisions), tuple(found.notes))
+        sent = FollowupRound()
+        if self._followups is not None:
+            try:
+                sent = self._followups()
+            except Exception as exc:  # noqa: BLE001
+                _log.exception("Look-around follow-ups failed")
+                found.notes.append(f"跟进：检查出错（{exc}），没有派")
+        return TriageResult(tuple(found.handled), tuple(found.decisions), (*found.notes, *sent.notes),
+                            tuple(sent.dispatched), tuple(sent.suggestions))
 
     def _waiting_on_nodes(self) -> list[str]:
         # Worktrees of ended tasks a writable node has not reclaimed yet (node_reclaim.py keeps sending it); the
