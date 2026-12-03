@@ -1,5 +1,6 @@
 # What the deployment wires: POST /events, MCP and Drive go through intake for a project whose main inbox has a
 # Steward; a project without one takes events where they are sent.
+import asyncio
 import json
 import tempfile
 import tomllib
@@ -11,6 +12,7 @@ from agent_runtime.adapters.channels import DriveTaskPoller
 from agent_runtime.app.config import parse_config
 from agent_runtime.app.main import build_daemon_from_config
 from agent_runtime.core.models import SessionRef
+from agent_runtime.engine.handler import IntakeRefused
 from tests.support.coder_reviewer import fake_command
 from tests.support.gdrive_tasks import _FakeDriveClient  # pyright: ignore[reportPrivateUsage]
 from tests.support.steward import CONFIG
@@ -66,7 +68,7 @@ class DaemonIntakeTests(unittest.TestCase):
         self.assertEqual(json.dumps(event.payload, sort_keys=True),
                          json.dumps({"text": "build it", "agent_id": "sde"}, sort_keys=True))
 
-    def test_a_main_inbox_bound_to_a_group_takes_no_other_chat_s_message_by_triage(self) -> None:
+    def test_a_message_no_entrance_of_its_project_takes_is_refused(self) -> None:
         raw = tomllib.loads(CONFIG.format(root=self.root, repo=self.root / "checkout", command=fake_command(self.root)))
         raw["feishu_groups"] = [{"chat_id": "oc_group", "inbox_id": "proj:x", "members": ["ou_kun"],
                                  "approvers": ["ou_kun"]}]
@@ -79,9 +81,12 @@ class DaemonIntakeTests(unittest.TestCase):
                 payload={"text": "hi", "actor": actor, "metadata": {"chat_id": chat, "chat_type": "group"}},
             ).inbox_id
 
-        self.assertEqual(send("1", "oc_elsewhere", "ou_stranger"), "proj:x:sde")
-        self.assertEqual(send("2", "oc_group", "ou_stranger"), "proj:x:sde")
+        # The inbox it was sent to is a role's standing queue, which takes no new task: nothing takes it.
+        for external_id, chat, actor in (("1", "oc_elsewhere", "ou_stranger"), ("2", "oc_group", "ou_stranger")):
+            with self.assertRaises(IntakeRefused):
+                send(external_id, chat, actor)
         self.assertEqual(send("3", "oc_group", "ou_kun"), "proj:x")
+        self.assertEqual([e.inbox_id for e in daemon.inbox.list_events()], ["proj:x"])
 
     def test_an_agent_a_sender_names_at_the_main_inbox_is_a_hint_and_the_steward_runs_it(self) -> None:
         daemon = self.daemon()
@@ -102,3 +107,17 @@ class DaemonIntakeTests(unittest.TestCase):
             payload={"text": "hi", "actor": "ou_kun", "metadata": {"chat_id": "oc_group", "chat_type": "group"}},
         )
         self.assertEqual(result.inbox_id, "proj:x")
+
+    def test_more_for_a_task_that_ended_before_it_ran_goes_to_the_steward_as_new_work(self) -> None:
+        daemon = self.daemon()
+        task = "proj:x:sde:t-1"
+        daemon.sessions.save(SessionRef(session_id="s1", inbox_id=task, executor_id="sde", correlation_key="t-1",
+                                        status="active"))
+        sent = daemon.handler.ingest(inbox_id="proj:x", source="http", external_id="2", correlation_key="t-1",
+                                     payload={"text": "more", "tags": ["review"], "agent_id": "code-reviewer"})
+        self.assertEqual(sent.inbox_id, task)
+        daemon.sessions.close_session("s1")
+        asyncio.run(daemon.pool._worker_factory(task, "w").process_inbox(task))  # pyright: ignore[reportPrivateUsage]
+        [moved] = daemon.inbox.fetch_pending("proj:x")
+        self.assertEqual((moved.payload["text"], moved.payload["agent_id"], moved.payload["requested_inbox"]),
+                         ("more", "steward", task))

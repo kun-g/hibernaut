@@ -39,6 +39,7 @@ class OneTaskCase(ForwardCase):
         self.handler.triage(
             lambda event: admit(event, routes=task_routes, sessions=self.sessions, inbox=self.inbox), INTAKE_KEYS
         )
+        self.readmit = self.handler.readmit
         self._sent = 0
 
     def send(self, inbox_id: str = MAIN, *, key: str | None = None, session_id: str | None = None,

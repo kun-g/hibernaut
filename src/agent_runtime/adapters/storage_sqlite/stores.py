@@ -173,16 +173,16 @@ class SQLiteInboxAdapter:
         )
         return list(dict.fromkeys(str(row["inbox_id"]) for row in rows))
 
-    def continued_from(self, origin_key: str) -> list[str]:
+    def continued_from(self, origin_key: str) -> list[tuple[str, str]]:
         rows = self._db.fetchall(
             f"""
-            SELECT DISTINCT session_id FROM event_inbox
+            SELECT DISTINCT inbox_id, correlation_key FROM event_inbox
             WHERE {_ORIGIN_KEY} = ? AND source = ? AND json_extract(payload_json, '$.supplement') = 1
-              AND session_id IS NOT NULL
+              AND correlation_key IS NOT NULL
             """,
             (origin_key, FORWARD_SOURCE),
         )
-        return [str(row["session_id"]) for row in rows]
+        return [(str(row["inbox_id"]), str(row["correlation_key"])) for row in rows]
 
     def first_events(self, session_ids: Collection[str]) -> dict[str, Event]:
         found: dict[str, Event] = {}

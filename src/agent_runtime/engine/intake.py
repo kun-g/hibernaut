@@ -120,10 +120,16 @@ def admit(event: Event, *, routes: Routes, sessions: SessionStorePort, inbox: In
     route = routes(event.inbox_id)
     if route is None or not route.main_inbox or decides(event.payload):
         return event
+    if is_session_close(event) and (event.session_id or event.payload.get("session_id")):
+        # A close request names the session it ends: one that ended already stays ended, and no later session that
+        # took its key is closed instead.
+        return event
     if event.session_id:
         named = sessions.get(event.session_id)
         if named is not None and named.inbox_id == event.inbox_id and named.status in _OPEN:
-            return event
+            # More of that task: if it ends before this runs, the worker sends this to the Steward as new work.
+            return _for_task(event, event.inbox_id, named.correlation_key or named.session_id, named.session_id) if (
+                task_inbox(route)) else event
         # A session that has ended, or never was: the event is new work, and naming one opens no inbox to it.
         event = replace(event, session_id=None)
     earlier = [found for found in inbox.inboxes_of(event.source, event.external_id)
@@ -135,16 +141,18 @@ def admit(event: Event, *, routes: Routes, sessions: SessionStorePort, inbox: In
         # A project group's inbox: its people reach other agents only through its Steward.
         return event
     for key in _keys(event):
-        places = {task.inbox_id for task in open_tasks(project=route.project, routes=routes, sessions=sessions,
-                                                        inbox=inbox, key=key)}
-        # What the Steward added to a task once, from this issue or thread, goes on to that task.
-        for session_id in inbox.continued_from(key):
-            added = sessions.get(session_id)
-            if added is not None and added.status in _OPEN and task_inbox(there := routes(added.inbox_id)) and (
-                    there is not None and there.project == route.project):
-                places.add(added.inbox_id)
+        places: dict[str, tuple[str, str | None]] = {
+            task.inbox_id: (key, None)
+            for task in open_tasks(project=route.project, routes=routes, sessions=sessions, inbox=inbox, key=key)}
+        # What the Steward added to a running task once, from this issue or thread, goes on into that task's session.
+        for there, task_key in inbox.continued_from(key):
+            added = sessions.find_by_correlation_key(there, task_key)
+            if added is not None and task_inbox(found := routes(there)) and (
+                    found is not None and found.project == route.project):
+                places.setdefault(there, (task_key, added.session_id))
         if len(places) == 1:
-            return _for_task(event, places.pop(), key)
+            [(there, (task_key, session_id))] = places.items()
+            return _for_task(event, there, task_key, session_id)
         if places:
             # Several tasks share the key: the Steward tells which one this is.
             break
@@ -153,8 +161,9 @@ def admit(event: Event, *, routes: Routes, sessions: SessionStorePort, inbox: In
     return to_entrance(event, route.main_inbox)
 
 
-def _for_task(event: Event, inbox_id: str, key: str) -> Event:
-    # The task's own agent goes on with it; only a review hands it to the reviewer the event names.
+def _for_task(event: Event, inbox_id: str, key: str, session_id: str | None = None) -> Event:
+    # The task's own agent goes on with it; only a review hands it to the reviewer the event names. An event whose own
+    # key is not the task's joins the task's session by its id, and keeps its key for the answer.
     payload = dict(event.payload)
     if not _text(payload.get("review_of")):
         agent = _agent(event)
@@ -162,7 +171,7 @@ def _for_task(event: Event, inbox_id: str, key: str) -> Event:
         if agent is not None:
             payload[REQUESTED_AGENT_KEY] = agent
     payload[FOR_TASK_KEY] = key
-    return replace(event, inbox_id=inbox_id, payload=payload)
+    return replace(event, inbox_id=inbox_id, payload=payload, session_id=session_id or event.session_id)
 
 
 def task_of(event: Event) -> str | None:

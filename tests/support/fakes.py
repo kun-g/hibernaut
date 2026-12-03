@@ -77,10 +77,10 @@ class InMemoryInbox:
         return list(dict.fromkeys(evt.inbox_id for evt in self._events
                                   if evt.source == source and evt.external_id == external_id))
 
-    def continued_from(self, origin_key: str) -> list[str]:
+    def continued_from(self, origin_key: str) -> list[tuple[str, str]]:
         return list(dict.fromkeys(
-            evt.session_id for evt in self._events
-            if evt.session_id and evt.source == "agent:forward" and evt.payload.get("supplement") is True
+            (evt.inbox_id, evt.correlation_key) for evt in self._events
+            if evt.correlation_key and evt.source == "agent:forward" and evt.payload.get("supplement") is True
             and evt.payload.get("origin_key") == origin_key
         ))
 

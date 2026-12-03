@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping
-from dataclasses import dataclass
+import threading
+from collections.abc import Callable, Collection, Generator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Any
 
 from agent_runtime.core.models import INTERNAL_SOURCES, Event, EventStatus
@@ -35,6 +37,16 @@ class ApprovalRefused(ValueError):
     pass
 
 
+class IntakeRefused(ValueError):
+    pass
+
+
+@dataclass(slots=True)
+class _Placing:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    users: int = 0
+
+
 def decides(payload: Mapping[str, Any]) -> bool:
     # Whatever names a pending request resumes it, whichever source or event type it claims.
     return payload.get("approval_request_id") is not None or payload.get("event_type") in (
@@ -53,6 +65,9 @@ class EventHandler:
         self._deciders: Callable[[str], Collection[str] | None] = lambda _inbox_id: None
         self._admit: Callable[[Event], Event] = lambda event: event
         self._withheld: Collection[str] = ()
+        # Placing reads where an event went before: two deliveries of one event at once must not both miss it.
+        self._guard = threading.Lock()
+        self._places: dict[tuple[str, str], _Placing] = {}
 
     def keep_local(self, local_only: Callable[[str], bool]) -> None:
         # The inboxes that take events put in on this host only.
@@ -95,17 +110,45 @@ class EventHandler:
             stored[DECIDED_BY_KEY] = decided_by
         if remote:
             stored[REMOTE_KEY] = True
-        event = self._admit(Event(
-            inbox_id=inbox_id,
-            source=source,
-            external_id=external_id,
-            payload=stored,
-            session_id=session_id,
-            correlation_key=correlation_key,
-        ))
-        if remote and self._local_only(event.inbox_id):
-            raise RemoteRefused(f"inbox {event.inbox_id!r}, where this goes, takes events from this host only")
-        return self.queue(event)
+        with self._placing(source, external_id):
+            event = self._admit(Event(
+                inbox_id=inbox_id,
+                source=source,
+                external_id=external_id,
+                payload=stored,
+                session_id=session_id,
+                correlation_key=correlation_key,
+            ))
+            if remote and self._local_only(event.inbox_id):
+                raise RemoteRefused(f"inbox {event.inbox_id!r}, where this goes, takes events from this host only")
+            return self.queue(event)
+
+    def readmit(self, event: Event) -> IngestResult | None:
+        # Work queued for a task that ended before it ran, placed again as if it came in now. None: no inbox of its
+        # project takes it from where it came.
+        with self._placing(event.source, event.external_id):
+            try:
+                placed = self._admit(event)
+            except IntakeRefused:
+                return None
+            if event.payload.get(REMOTE_KEY) and self._local_only(placed.inbox_id):
+                return None
+            return self.queue(placed)
+
+    @contextmanager
+    def _placing(self, source: str, external_id: str) -> Generator[None]:
+        key = (source, external_id)
+        with self._guard:
+            slot = self._places.setdefault(key, _Placing())
+            slot.users += 1
+        try:
+            with slot.lock:
+                yield
+        finally:
+            with self._guard:
+                slot.users -= 1
+                if not slot.users:
+                    del self._places[key]
 
     def queue(self, event: Event) -> IngestResult:
         # For events this process built itself, internal sources included; never for what a caller sent in.

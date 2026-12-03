@@ -188,6 +188,7 @@ from agent_runtime.engine import (
     RunReport,
     TimerScheduler,
 )
+from agent_runtime.engine.handler import IntakeRefused
 from agent_runtime.engine.intake import INTAKE_KEYS, admit, for_triage, open_tasks
 from agent_runtime.engine.worker import ExecutorFailed, dispatcher_question
 from agent_runtime.adapters.executor_cli.role_skills import canonical_role
@@ -2017,6 +2018,7 @@ def build_daemon_from_config(
                 sessions=daemon.sessions,
                 new_event_policy=config.runtime.new_event_policy,
                 next_digest=_next_digest,
+                readmit=daemon.handler.readmit,
             )
 
         def _cli_on_reports(reports: list[RunReport]) -> None:
@@ -2096,8 +2098,10 @@ def build_daemon_from_config(
             event, routes=_intake_route, sessions=daemon.sessions, inbox=daemon.inbox)
         if (placed.inbox_id != event.inbox_id and placed.inbox_id in grouped and group_message
                 and entrances.admits(placed) is None):
-            # A group's inbox takes no other chat's messages, nor its own unlisted people's: not by triage either.
-            return event
+            # A group's inbox takes no other chat's messages, nor its own unlisted people's, and the inbox it was sent
+            # to takes no new task: nothing in the project takes it.
+            raise IntakeRefused(f"{placed.inbox_id!r}, where {event.inbox_id!r} takes its new work from, is a project "
+                                "group's inbox and takes no message from this chat or person")
         steward = stewards.get(placed.inbox_id)
         return for_triage(placed, steward) if steward is not None else placed
 
