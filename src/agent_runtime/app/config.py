@@ -1968,7 +1968,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
         handoff = item.get("handoff", "mcp")
         if handoff not in HANDOFFS:
             raise ValueError(f"Unsupported handoff for '{name}': {handoff!r} (supported: {', '.join(HANDOFFS)})")
-        default_agent = str(item["default_agent"]).strip() or None if "default_agent" in item else None
+        default_agent = str(item["default_agent"]).strip() if "default_agent" in item else None
         if default_agent is not None and default_agent not in agents:
             raise ValueError(f"projects.{name}.default_agent '{default_agent}' is not declared in [agents]")
         repo = table_entry.text("repo")

@@ -39,7 +39,7 @@ mcp_token_env = "HIBERNAUT_MCP_TOKEN"
 
 # 三层：Executor（[executors.*]，怎么调用一个 CLI / 启动器，没有业务含义）→ Agent（[agents.*]，角色、Skill、模型、权限边界）
 # → Inbox 绑定（[[projects.<name>.inbox_bindings]]，哪个 inbox 用哪些 agent）。
-# 旧写法仍可用：[executors.<id>] 写 role 或 command 即同时是同名 agent，[agents.<id>] 的键（review、reviewer、max_concurrency 等）写在同一节。
+# 旧写法仍可用：[executors.<id>] 写 role 或 command 即同时是同名 agent，description、max_concurrency 和该 role 的选项（如 sde 的 review、reviewer）写在同一节。
 
 [executors.claude]
 orca_agent = "claude"

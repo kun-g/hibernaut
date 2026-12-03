@@ -164,7 +164,7 @@ repo = "{REPO}"
 checkout = "{primary}"
 inbox_id = ["proj:demo", "proj:demo:.+"]
 worktree_backend = "orca"
-executor = "sde"
+default_agent = "sde"
 handoff = "mcp"
 
 # Shadow, as make_config.py writes it: production tokens may sit in hb's environment (hb.env), and nothing hb starts

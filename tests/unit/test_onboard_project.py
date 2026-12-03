@@ -150,6 +150,12 @@ class OnboardTests(unittest.TestCase):
         self.assertIn("new-tool", load_config(self.config).projects)
         self.assertTrue(any("teward" in line for line in plan.by_hand), plan.by_hand)
 
+    def test_without_a_steward_the_project_still_defaults_to_a_declared_sde(self) -> None:
+        self.config.write_text(BASE + '\n[executors.claude-code]\n\n[agents.sde]\nrole = "sde"\nexecutor = "claude-code"\n'
+                               "review = false\n", encoding="utf-8")
+        onboard(["kun-g/new-tool", "--config", str(self.config)], run=FakeGh())
+        self.assertEqual(load_config(self.config).projects["new-tool"].default_agent, "sde")
+
     def test_refuses_a_checkout_of_another_repository(self) -> None:
         (self.repos / "new-tool" / ".git").mkdir(parents=True)
         with self.assertRaises(SystemExit):

@@ -49,17 +49,16 @@ class TestReviewerConfig(unittest.TestCase):
         cfg = parse_config({"executors": {"sde": {"role": "sde", "review": False, "reviewer": "ghost"}}})
         self.assertFalse(cfg.roles["sde"].sde.review)  # type: ignore[union-attr]
 
-    def test_the_old_role_and_builtin_skill_names_still_work(self):
+    def test_the_builtin_skill_resolves_and_the_old_skill_name_is_refused(self):
         cfg = parse_config({"executors": {"cr": {"role": "code-reviewer", "skills": ["builtin:code-reviewer"]},
-                                          "new": {"role": "code-reviewer", "skills": ["builtin:code-reviewer"]},
                                           "sde": {"role": "sde", "reviewer": "cr"}}})
         skill = builtin_skill("code-reviewer")
         self.assertEqual(skill.parent.name, "code-reviewer")
         self.assertTrue(skill.is_file())
-        self.assertEqual(builtin_skill("code-reviewer"), skill)
-        for name in ("cr", "new"):
-            self.assertEqual((cfg.roles[name].role, cfg.roles[name].profile.skills), ("code-reviewer", (skill,)))
+        self.assertEqual((cfg.roles["cr"].role, cfg.roles["cr"].profile.skills), ("code-reviewer", (skill,)))
         self.assertEqual(cfg.roles["sde"].sde.reviewer, "cr")  # type: ignore[union-attr]
+        with self.assertRaisesRegex(ValueError, "'builtin:coder-reviewer' is not available"):
+            parse_config({"executors": {"cr": {"role": "code-reviewer", "skills": ["builtin:coder-reviewer"]}}})
         with self.assertRaisesRegex(ValueError, "'builtin:code-reviewer' is not available for role 'sde'"):
             parse_config({"executors": {"sde": {"role": "sde", "review": False, "skills": ["builtin:code-reviewer"]}}})
 

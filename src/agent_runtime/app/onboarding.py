@@ -8,7 +8,7 @@ import signal
 import subprocess
 import tomllib
 from collections import Counter
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -223,14 +223,15 @@ def _add_forward(edit: TomlEdit, config: HibernautConfig, inbox: str, report: Re
     report.done.append(f"forward_to: {bound.rule.text} may send work to {inbox}")
 
 
-def project_block(request: Request, agents: ProjectAgents | None) -> str:
+def project_block(request: Request, agents: ProjectAgents | None, *, declared: Collection[str] = ()) -> str:
     name, key = request.name, toml_key(request.name)
     values: dict[str, object] = {
         "description": request.description, "inbox_id": [f"proj:{name}", f"proj:{name}:.+"], "repo": request.repo,
         "checkout": str(request.checkout), "worktree_backend": "orca",
     }
-    if agents is not None:
-        values["default_agent"] = agents.sde
+    # Without a Steward the project still defaults to the sde agent, where one is declared (default_agent is checked).
+    if (default := agents.sde if agents is not None else "sde" if "sde" in declared else None) is not None:
+        values["default_agent"] = default
     lines = [f"\n[projects.{key}]",
              f'# Onboarded by Hibernaut: issues labelled "{request.label}" arrive through the Switchboard webhook.']
     lines += [f"{k} = {toml_value(v)}" for k, v in values.items() if v]
@@ -409,7 +410,7 @@ class Onboarding:
                 raise
             report.by_hand.append(f"steward: {exc}")
         edit = TomlEdit(text)
-        edit.append_text(project_block(request, agents))
+        edit.append_text(project_block(request, agents, declared=config.agents))
         report.done.append(f"{self._file.path.name}: [projects.{request.name}] added")
         if agents is not None:
             report.done.append(f"steward: proj:{request.name} goes to {agents.steward} first, its other inboxes to {agents.sde}")
