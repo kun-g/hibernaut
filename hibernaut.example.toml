@@ -149,6 +149,24 @@ skills = ["builtin:steward"]    # 可省略，默认即此项
 # workdir = "~/stewards/hibernaut"   # 可选：工作目录（~ 可用，相对路径以本文件所在目录为准），须是 Orca 认得的检出；未写用项目 checkout。多个项目要不同目录就各写一个 steward agent
 # branch = "main"               # 可选：每次运行前核对工作目录的当前分支，不一致则挂起说明原因；只核对，不切换
 
+# 用数据加一个角色，不改代码（可选）：说明、工具、权限、交付格式写在这里，通用执行器在项目主检出里只读跑一轮，
+# 跑完核对检出没被改、交付合 report 的 schema。不能写可写工具（Edit / Write / MultiEdit / NotebookEdit）或 Bash，不能与内置角色同名。
+# 内置的 sde、code-reviewer、steward 也是这样描述的：包内 adapters/executor_cli/skills/<role>/role.toml。
+# [roles.doc-checker]
+# description = "读项目文档，报告与代码对不上的地方"
+# instructions = ["roles/doc-checker/SKILL.md"]       # 相对本文件所在目录
+# tools = ["Read", "Grep", "Glob"]                     # 只能是这三个；每个工具的档位也算进启动
+# report = "roles/doc-checker/report.schema.json"      # JSON Schema（type = object），也可写内联表
+# launch_tool = "doc_checker.launch"                    # 默认 <角色名>.launch；没在权限表里写档位时，每次启动找人批
+# interactive = false
+#
+# [agents.doc-checker]
+# role = "doc-checker"
+# executor = "claude-code"
+#
+# [projects.hibernaut.permissions.roles.doc-checker]
+# allow = ["doc_checker.launch", "Read", "Grep", "Glob"]
+
 [executors.cursor-agent]
 command = "cursor-agent"
 args = ["-p"]

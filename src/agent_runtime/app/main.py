@@ -190,6 +190,7 @@ from agent_runtime.engine.handler import IntakeRefused
 from agent_runtime.engine.intake import INTAKE_KEYS, admit, for_triage, open_tasks
 from agent_runtime.engine.worker import ExecutorFailed, dispatcher_question
 from agent_runtime.adapters.executor_cli.sde import SDE_ROLE
+from agent_runtime.adapters.executor_cli.role_executor import RoleExecutor
 from agent_runtime.adapters.ledger_bridge import RunLedger
 from agent_runtime.adapters.storage_sqlite.ops_status import RunSummary, SQLiteOpsStatus
 from collaboration import CloseoutCoordinator, NotificationPolicyEngine
@@ -1606,6 +1607,12 @@ def build_daemon_from_config(
 
             built: dict[str, ExecutorPort] = dict(reviewers)
             for name, role in config.roles.items():
+                spec = config.role_specs[role.role]
+                if not spec.builtin:
+                    # A role written as data ([roles.<name>]) runs on the generic role executor.
+                    built[name] = RoleExecutor(spec=spec, profile=role.profile, checkouts=inbox_checkout_map,
+                                               terminal=terminal(role))
+                    continue
                 if role.role == STEWARD_ROLE:
                     built[name] = _steward(role, project, no_terminal)
                 if role.sde is None:

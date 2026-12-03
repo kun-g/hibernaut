@@ -1,0 +1,102 @@
+{
+  "type": "object",
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": [
+        "done",
+        "needs_input"
+      ]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "test_evidence": {
+      "type": "string"
+    },
+    "question": {
+      "type": "string"
+    },
+    "decision": {
+      "type": "object",
+      "properties": {
+        "background": {
+          "type": "string",
+          "pattern": "[一-鿿]"
+        },
+        "reason": {
+          "type": "string",
+          "pattern": "[一-鿿]"
+        },
+        "approve": {
+          "type": "string",
+          "pattern": "[一-鿿]"
+        },
+        "reject": {
+          "type": "string",
+          "pattern": "[一-鿿]"
+        },
+        "recommendation": {
+          "type": "string",
+          "enum": [
+            "批准",
+            "拒绝"
+          ]
+        }
+      },
+      "required": [
+        "background",
+        "reason",
+        "approve",
+        "reject",
+        "recommendation"
+      ]
+    },
+    "change_kind": {
+      "type": "string",
+      "enum": [
+        "breaking",
+        "feature",
+        "fix",
+        "test_docs"
+      ]
+    },
+    "change_rationale": {
+      "type": "string"
+    },
+    "code_change": {
+      "type": "boolean"
+    },
+    "pr_comment": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "status",
+    "summary",
+    "test_evidence",
+    "change_kind",
+    "change_rationale"
+  ],
+  "if": {
+    "properties": {
+      "status": {
+        "enum": [
+          "needs_input"
+        ]
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "question",
+      "decision"
+    ],
+    "properties": {
+      "question": {
+        "type": "string",
+        "pattern": "[一-鿿]"
+      }
+    }
+  }
+}

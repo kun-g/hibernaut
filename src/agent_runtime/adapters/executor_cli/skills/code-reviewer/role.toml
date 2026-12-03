@@ -1,0 +1,19 @@
+# The code-reviewer role as data. Hibernaut's code collects the review evidence (diff, project guidance, test
+# evidence) and checks the working tree did not change during the review.
+description = "Independent code reviewer: judges a change against its requirements, diff and test evidence; never fixes it."
+instructions = ["SKILL.md"]
+checkout = "readonly"
+interactive = true
+launch_tool = "code_reviewer.launch"
+report = "report.schema.json"
+tools = [
+  "Read",
+  "Grep",
+  "Glob",
+  "Bash(git diff:*)",
+  "Bash(git log:*)",
+  "Bash(git show:*)",
+  "Bash(git status:*)",
+  "Bash(git blame:*)",
+]
+denied_tools = ["Edit", "Write", "NotebookEdit", "MultiEdit"]

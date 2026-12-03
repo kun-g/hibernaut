@@ -29,6 +29,7 @@ from agent_runtime.adapters.executor_cli.look_around_report import LookAroundRep
 from agent_runtime.adapters.executor_cli.look_around_triage import TriageResult
 from agent_runtime.adapters.executor_cli.process import ProcessTimeout, is_approval
 from agent_runtime.adapters.executor_cli.role_skills import builtin_skill
+from agent_runtime.adapters.executor_cli.role_spec import BUILTIN_ROLE_SPECS
 from agent_runtime.adapters.executor_cli.steward_git import ToolError, exec_git
 from agent_runtime.adapters.executor_cli.steward_tools import (
     HELD_CALLS,
@@ -63,22 +64,12 @@ STEWARD_ROLE = "steward"
 GLOBAL_STEWARD_SKILL = "steward-global"
 SYSTEM_STEWARD_SKILL = "steward-system"
 OPS_STEWARD_SKILL = "steward-ops"
-STEWARD_LAUNCH_TOOL = "steward.launch"
-# The session has no built-in tools: everything it can do is one of the runtime's own MCP tools, so every call passes
-# PermissionPort. The refusals only matter for a launcher that adds its own --tools.
-_REFUSED_TOOLS = ("Read", "Grep", "Glob", "Bash", "Edit", "Write", "MultiEdit", "NotebookEdit", "Agent", "Task", "WebFetch",
-                  "WebSearch")
-
-STEWARD_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "action": {"type": "string", "enum": ["reply", "silent"]},
-        "message": {"type": "string"},
-        # "failed" when what was asked could not be done; a result that goes back to another inbox says so.
-        "status": {"type": "string", "enum": ["done", "failed"]},
-    },
-    "required": ["action", "message"],
-}
+_SPEC = BUILTIN_ROLE_SPECS[STEWARD_ROLE]
+STEWARD_LAUNCH_TOOL = _SPEC.launch_tool
+# The session has no built-in tools (skills/steward/role.toml): everything it can do is one of the runtime's own MCP
+# tools, so every call passes PermissionPort. The refusals only matter for a launcher that adds its own --tools.
+_REFUSED_TOOLS = _SPEC.denied_tools
+STEWARD_SCHEMA: dict[str, Any] = _SPEC.report
 
 _MAX_SUGGESTIONS = 5
 _SUGGESTION_SCHEMA = {"type": "object", "required": ["suggestions"], "properties": {

@@ -99,6 +99,7 @@ from agent_runtime.adapters.executor_cli.project_guidance import (
     resolve_commit,
 )
 from agent_runtime.adapters.executor_cli.review_scope import merge_notes
+from agent_runtime.adapters.executor_cli.role_spec import BUILTIN_ROLE_SPECS
 from agent_runtime.adapters.executor_cli.reviewer import (
     CODE_REVIEWER_ROLE,
     CoderReviewerExecutor,
@@ -159,46 +160,12 @@ _PERMISSION_STAGES = ("launch_pending", "tool_pending")
 _MAX_TRIAGE = 2
 # Sources whose events carry no task of their own (the GitHub webhook keeps a comment's payload as GitHub sent it).
 _FOLLOW_UP_SOURCES = frozenset({"github:issue_comment"})
-_DEV_TOOLS = ("Read", "Grep", "Glob", "Edit", "Write", "MultiEdit", "NotebookEdit", "Bash")
-# Force-pushing rewrites shared branch history and is always denied. A reviewer is its own task, never a subagent
-# the developer starts.
-_FORCE_PUSH_DENIED = (
-    "Bash(git push --force*)",
-    "Bash(git push * --force*)",
-    "Bash(git push -f)",
-    "Bash(git push -f *)",
-    "Bash(git push * -f)",
-    "Bash(git push * -f *)",
-    "Bash(git push * +*)",
-)
-_DEV_DENIED = (*_FORCE_PUSH_DENIED, *SUBAGENT_TOOLS)
-
-_CHINESE_TEXT = {"type": "string", "pattern": "[一-鿿]"}
+_SPEC = BUILTIN_ROLE_SPECS[SDE_ROLE]
+_DEV_TOOLS = _SPEC.tools
+_DEV_DENIED = _SPEC.denied_tools
 _DECISION_FIELDS = ("background", "reason", "approve", "reject", "recommendation")
-_DECISION_SCHEMA = {
-    "type": "object",
-    "properties": {**dict.fromkeys(_DECISION_FIELDS, _CHINESE_TEXT),
-                   "recommendation": {"type": "string", "enum": ["批准", "拒绝"]}},
-    "required": list(_DECISION_FIELDS),
-}
-
-SDE_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "status": {"type": "string", "enum": ["done", "needs_input"]},
-        "summary": {"type": "string"},
-        "test_evidence": {"type": "string"},
-        "question": {"type": "string"},
-        "decision": _DECISION_SCHEMA,
-        "change_kind": {"type": "string", "enum": list(CHANGE_KINDS)},
-        "change_rationale": {"type": "string"},
-        "code_change": {"type": "boolean"},
-        "pr_comment": {"type": "string"},
-    },
-    "required": ["status", "summary", "test_evidence", "change_kind", "change_rationale"],
-    "if": {"properties": {"status": {"enum": ["needs_input"]}}},
-    "then": {"required": ["question", "decision"], "properties": {"question": _CHINESE_TEXT}},
-}
+# The report the sde role hands back (skills/sde/report.schema.json); its change_kind enum is CHANGE_KINDS.
+SDE_SCHEMA: dict[str, Any] = _SPEC.report
 _STRING = {"type": "string"}
 # The report of a task that names a goal (payload attempt_notes): it also says what the task tried, for its record.
 ATTEMPT_SCHEMA: dict[str, Any] = {
@@ -994,7 +961,7 @@ class SDEExecutor:
 
     def _steward_may_grant(self, state: _State, caps: RunCapabilities) -> bool:
         if state.stage == "launch_pending":
-            decision = caps.permissions.check("sde.launch", {**self._launch_args(), "workdir": state.workdir})
+            decision = caps.permissions.check(_SPEC.launch_tool, {**self._launch_args(), "workdir": state.workdir})
         elif state.stage == "delivery_pending" and state.delivery_approval:
             decision = caps.permissions.check(state.delivery_approval, {})
         else:
@@ -1283,7 +1250,7 @@ class SDEExecutor:
                     return self._suspend(session_id, native, state)
                 # Every developer launch passes the gate, fix rounds included; an approved deferral runs once, and an
                 # approval never lifts a block that came after it.
-                decision = caps.permissions.check("sde.launch", {**self._launch_args(), "workdir": state.workdir})
+                decision = caps.permissions.check(_SPEC.launch_tool, {**self._launch_args(), "workdir": state.workdir})
                 if decision.action == "block":
                     return self._stopped(session_id, native, state, f"launch blocked: {decision.reason}")
                 if decision.action == "defer" and not approved_launch:
