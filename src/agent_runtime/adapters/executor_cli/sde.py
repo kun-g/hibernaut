@@ -150,9 +150,11 @@ _PHASES = ("develop", "review", "deliver")
 _DELIVERY_RETRY_MINUTES = (1, 5, 15)
 # How often a task whose writable node is away (offline, no free slot) tries it again; nobody is asked meanwhile.
 NODE_RETRY_SECONDS = 300
-# Stages whose approval the dispatcher handles first; a permission a person grants (a launch, a delivery gate) and a
-# missing terminal are always asked of a person.
+# Stages whose approval the dispatcher handles first; a permission (a launch, a delivery gate) goes to a person unless
+# the permission table says "steward", and a missing terminal always does.
 _TRIAGED = ("needs_input", "delivery_pending", "review_pending", "no_reviewer", "incomplete")
+# A deferred launch or node tool call: the dispatcher handles it first only when the permission table says "steward".
+_PERMISSION_STAGES = ("launch_pending", "tool_pending")
 # Stuck approvals a dispatcher may settle without a person before the next one goes to a person.
 _MAX_TRIAGE = 2
 # Sources whose events carry no task of their own (the GitHub webhook keeps a comment's payload as GitHub sent it).
@@ -345,6 +347,8 @@ class _State:
     reason: str = ""
     decision: dict[str, str] = field(default_factory=_no_reply)
     question_escalated: bool = False
+    # Who the pending launch or tool call goes to first ("steward" or "person"); "" in older checkpoints.
+    ask: str = ""
     # What dispatchers did with this task's stuck approvals since a person last decided, and how many they settled.
     triage_log: list[str] = field(default_factory=_no_history)
     triaged: int = 0
@@ -369,6 +373,8 @@ class _State:
     review_note: str = ""
     # The permission tool a person was asked to approve for the delivery step.
     delivery_approval: str = ""
+    # Every permission tool approved for the delivery attempt that stopped (open PR and merge may both wait).
+    delivery_granted: list[str] = field(default_factory=_no_history)
     delivery_retries: int = 0
     delivery_wait_seconds: int = 0
     # The developer's claim that no repository change is needed; checked against the worktree, never trusted alone.
@@ -463,6 +469,11 @@ def escalation(checkpoint: str | None) -> dict[str, Any] | None:
             "title": _first_line(state.title or state.requirements), "why": _first_line(state.reason)}
 
 
+def _permission(state: _State) -> bool:
+    # Waiting on a permission: a launch, a tool call on a node, or a delivery gate (open PR, merge).
+    return state.stage in _PERMISSION_STAGES or (state.stage == "delivery_pending" and bool(state.delivery_approval))
+
+
 def unattended(checkpoint: str | None) -> dict[str, str] | None:
     # An approval a dispatcher may settle that no dispatcher has taken up yet: one suspended before stuck approvals
     # went to dispatchers (12-02), or one whose task had none to go to. The look-around hands it over.
@@ -475,13 +486,17 @@ def unattended(checkpoint: str | None) -> dict[str, str] | None:
 
 
 def _for_dispatcher(state: _State) -> bool:
-    # A permission a person grants stays with a person, whatever the dispatcher did before.
-    return state.stage in _TRIAGED and not (state.stage == "delivery_pending" and state.delivery_approval)
+    # A permission stays with a person unless the permission table sends it to the dispatcher first, whatever the
+    # dispatcher did before.
+    if _permission(state):
+        return state.ask == "steward"
+    return state.stage in _TRIAGED
 
 
 def _escalated(state: _State) -> bool:
-    return _for_dispatcher(state) and (
-        state.question_escalated or (state.stage != "needs_input" and state.triaged >= _MAX_TRIAGE))
+    # A question or a permission is one decision each; a stuck step comes back and is counted.
+    once = state.stage == "needs_input" or _permission(state)
+    return _for_dispatcher(state) and (state.question_escalated or (not once and state.triaged >= _MAX_TRIAGE))
 
 
 class _Progress:
@@ -813,7 +828,7 @@ class SDEExecutor:
             ) for e in events):
                 answer = True, ""
             advice = None
-            if answer is None and state.stage in _TRIAGED:
+            if answer is None and (state.stage in _TRIAGED or _for_dispatcher(state)):
                 advice = next((e for e in events if e.source == ADVICE_SOURCE
                                and e.payload.get("approval_request_id") == pending_id), None)
                 if advice is not None:
@@ -832,6 +847,9 @@ class SDEExecutor:
             # How the dispatcher gets a stuck approval going again: with what it tells the developer ("answer") or
             # by approving it as it stands ("retry"); it never declines one.
             steer = ""
+            # A permission the table no longer leaves to the dispatcher (changed while it looked): its approval does not
+            # count, and the gate decides again.
+            revoked = advice is not None and _permission(state) and not self._steward_may_grant(state, caps)
             if advice is not None:
                 action = str(advice.payload.get("action") or ("escalate" if advice.payload.get("escalate") else "answer"))
                 state.triage_log.append(_triage_line(action, comment))
@@ -848,7 +866,9 @@ class SDEExecutor:
                     state.question_escalated = True
                     return self._suspend(session_id, native, state)
                 if state.stage != "needs_input":
-                    state.triaged += 1
+                    # A permission is one decision, so it does not count toward escalating a stuck step.
+                    if not _permission(state):
+                        state.triaged += 1
                     steer = comment if action == "answer" else ""
                     comment = ""
             else:
@@ -879,8 +899,10 @@ class SDEExecutor:
                 state.handbacks = 0
                 state.delivery_retries = 0
             if state.stage in ("delivery_pending", "delivery_retry", "delivery_wait") and not followups:
-                # Only the delivery step is retried; an approved permission counts for this attempt.
-                granted = frozenset({state.delivery_approval}) - {""}
+                # Only the delivery step is retried; the permissions approved in this attempt count for it.
+                granted = frozenset({state.delivery_approval, *state.delivery_granted}) - {""}
+                if revoked:
+                    granted -= {state.delivery_approval}
                 return await self._finish(session_id, native, state, caps, review=state.review_status,
                                           note=state.review_note, approved=granted, progress=progress)
             if state.stage == "needs_input":
@@ -892,6 +914,7 @@ class SDEExecutor:
                     answer_text = "\n\n".join(p for p in (approval, reply) if p)
                     prompt = f"## Answer from a person\n{answer_text or '(approved without comment)'}"
             elif state.stage == "tool_pending":
+                # A dispatcher only ever approves: with its advice there is no person's answer, and the call is granted.
                 answers = [e for e in events if e.payload.get("approval_request_id") == pending_id
                            and e.source not in (ADVICE_SOURCE, PR_WAKE_SOURCE) and not is_timed_resume(e)]
                 prompt = self._tool_answer(state, pending_id or "", answers, native, caps)
@@ -904,7 +927,7 @@ class SDEExecutor:
             elif state.stage in ("launch_pending", "terminal_pending"):
                 prompt = state.pending_prompt + (f"\n\n## Follow-up from a person\n{followups}" if followups else "")
                 # Approving a missing terminal only retries; the launch gate still runs.
-                approved_launch = state.stage == "launch_pending"
+                approved_launch = state.stage == "launch_pending" and not revoked
             elif state.stage == "incomplete":
                 state.nudged = True
                 reply = "\n\n".join(p for p in (comment, followups) if p)
@@ -966,6 +989,15 @@ class SDEExecutor:
             state.requirements = f"{state.requirements}\n\n## Follow-up from a person\n{text}"
         state.followups = []
         return text
+
+    def _steward_may_grant(self, state: _State, caps: RunCapabilities) -> bool:
+        if state.stage == "launch_pending":
+            decision = caps.permissions.check("sde.launch", {**self._launch_args(), "workdir": state.workdir})
+        elif state.stage == "delivery_pending" and state.delivery_approval:
+            decision = caps.permissions.check(state.delivery_approval, {})
+        else:
+            return False
+        return decision.action == "allow" or (decision.action == "defer" and decision.ask == "steward")
 
     def _launch_args(self) -> dict[str, Any]:
         p = self._profile
@@ -1247,14 +1279,15 @@ class SDEExecutor:
                     # Interactive work never falls back to a background run.
                     state.stage, state.reason, state.pending_prompt = "terminal_pending", self._terminal.reason, prompt
                     return self._suspend(session_id, native, state)
-                # Every developer launch passes the gate, fix rounds included; an approved deferral runs once.
-                if not approved_launch:
-                    decision = caps.permissions.check("sde.launch", {**self._launch_args(), "workdir": state.workdir})
-                    if decision.action == "block":
-                        return self._stopped(session_id, native, state, f"launch blocked: {decision.reason}")
-                    if decision.action == "defer":
-                        state.stage, state.reason, state.pending_prompt = "launch_pending", decision.reason, prompt
-                        return self._suspend(session_id, native, state)
+                # Every developer launch passes the gate, fix rounds included; an approved deferral runs once, and an
+                # approval never lifts a block that came after it.
+                decision = caps.permissions.check("sde.launch", {**self._launch_args(), "workdir": state.workdir})
+                if decision.action == "block":
+                    return self._stopped(session_id, native, state, f"launch blocked: {decision.reason}")
+                if decision.action == "defer" and not approved_launch:
+                    state.stage, state.reason, state.pending_prompt = "launch_pending", decision.reason, prompt
+                    state.ask = decision.ask
+                    return self._suspend(session_id, native, state)
                 approved_launch = False
                 state.pending_prompt = ""
                 if progress is not None:
@@ -1267,7 +1300,9 @@ class SDEExecutor:
                     return self._suspend(session_id, native, state)
                 except ToolDeferred as deferred:
                     state.stage, state.reason, state.pending_prompt = "tool_pending", deferred.reason, prompt
-                    state.runner_id = deferred.runner_id
+                    # The node runs only the developer's own tools, which the table leaves to the CLI's allowed list
+                    # (runner.sde.bash = "defer" asks a person): none goes to the dispatcher.
+                    state.runner_id, state.ask = deferred.runner_id, "person"
                     state.tool_defer = {"tool_name": deferred.tool_name, "args": deferred.call_args,
                                         "reason": deferred.reason,
                                         "grants": [{"request_id": g.request_id, "key": g.key} for g in deferred.grants]}
@@ -1695,6 +1730,7 @@ class SDEExecutor:
             state.stage, state.reason = "delivery_wait", str(wait)
             state.delivery_wait_seconds = math.ceil(wait.remaining)
             state.delivery_approval = next(iter(approved), "")
+            state.delivery_granted = sorted(approved)
             return self._suspend(session_id, native, state, request_id=wait.request_id)
         if self._attempts is not None:
             await asyncio.to_thread(self._attempts.delivered, session_id, record.pr_url, record.pushed_sha)
@@ -1703,6 +1739,7 @@ class SDEExecutor:
             if record.transient and state.delivery_retries < len(_DELIVERY_RETRY_MINUTES):
                 state.delivery_retries += 1
                 state.stage, state.reason, state.delivery_approval = "delivery_retry", record.problem, ""
+                state.delivery_granted = []
                 return self._suspend(session_id, native, state)
             if record.handback and state.handbacks < limit:
                 state.delivery_retries = 0
@@ -1716,8 +1753,9 @@ class SDEExecutor:
                 reason += (f"\nHanded back to the developer {state.handbacks} time(s) already (limit {limit}); "
                            "a person decides now.")
             state.stage, state.reason, state.delivery_approval = "delivery_pending", reason, record.approval
+            state.ask, state.delivery_granted = record.approval_ask, sorted(approved)
             return self._suspend(session_id, native, state)
-        state.delivery_approval = ""
+        state.delivery_approval, state.delivery_granted = "", []
         exit_note = await self._exit_terminal(session_id, native, state, record)
         if record.state == "merged" and not record.problem and state.runner_id:
             exit_note = "\n".join(n for n in (exit_note, await self._reclaim_remote(state, record)) if n)
