@@ -32,7 +32,9 @@ PY, GO = "pkg/__init__.py", "backend/internal/version/version.go"
     (GO, 'package v\nvar s = "/*"\nconst Version = "1.0.0"\nvar t = "*/"\n', "1.0.0", "1.0.0"),
     (PY, '"""pkg\n__version__ = "0.0.1"\n"""\n__version__ = "6.0.0"\n', "6.0.0", "6.0.0"),
     (PY, '# """\n__version__ = "6.0.0"\n# """\n', "6.0.0", "6.0.0"),
-    (PY, '__all__ = ["__version__"]\n__version__ = "6.0.0"\nprint(__version__)\n', "6.0.0", "6.0.0"),
+    (PY, '__all__ = ["__version__"]\nfrom __future__ import annotations\n__version__ = "6.0.0"\nBUILD: int = 4\n', "6.0.0",
+     "6.0.0"),
+    (PY, '__version__ = "1.2.2"\nmodules = ["os"]\n', "1.2.2", "1.2.2"),
     (GO, 'package v\nconst Version = "1.2.3"\nconst FieldName = "Version"\n', "1.2.3", "1.2.3"),
     (GO, 'package v\nconst (\n\tA = "(x"\n\tVersion = "1.0.0"\n)\n', "1.0.0", "1.0.0"),
 ])
@@ -69,6 +71,12 @@ def test_python_and_go_version_lines_give_x_y_z(path: str, text: str, quoted: st
     (GO, 'package v\nconst (\n\tLeftParen = "("\n)\nvar (\n\tVersion = "1.2.2"\n)\nfunc init() {\n\tVersion = "1.2.3"\n}\n'),
     (PY, '__version__ = "1.2.2"\nglobals().update({"__version__": "1.2.3"})\n'),
     (PY, '__version__ = "1.2.2"\ntry:\n    pass\nexcept ValueError as __version__:\n    pass\n'),
+    # a module that runs code (an import, a call) could change it: only literals are read
+    (PY, 'from builtins import globals as g\n__version__ = "1.2.2"\ng().update({"__version__": "1.2.3"})\n'),
+    (PY, 'import os\n__version__ = "1.2.3"\n'),
+    (PY, 'x = f()\n__version__ = "1.2.3"\n'),
+    (PY, 'x: f() = 1\n__version__ = "1.2.3"\n'),
+    (PY, 'a = __version__ = "1.2.3"\n'),
     ("VERSION.txt", '__version__ = "1.2.3"\n'),
     ("VERSION", '__version__ = "1.2.3"\n'),
 ])

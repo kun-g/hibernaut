@@ -49,9 +49,6 @@ _GO_VERSION = re.compile(r"""^[ \t]*(?P<const>const[ \t]+)?Version(?:[ \t]+strin
                          r'"(?P<quoted>v?(?P<version>[0-9]+\.[0-9]+\.[0-9]+))"[ \t]*$', re.MULTILINE)
 _GO_NAME = re.compile(r"(?<![\w.])Version(?!\w)")
 _GO_CONST_GROUP = re.compile(r"(?<!\w)const[ \t\n]*\(")
-# What can write a module's namespace without naming the variable; a version module using any of it is not read.
-_PY_DYNAMIC = frozenset({"globals", "vars", "locals", "setattr", "delattr", "getattr", "exec", "eval", "compile",
-                         "__import__", "__dict__", "__builtins__", "builtins", "modules", "importlib"})
 
 
 def check_version_file(where: str, value: str) -> str:
@@ -65,10 +62,10 @@ def check_version_file(where: str, value: str) -> str:
 
 def version_declarations(text: str, path: str) -> list[re.Match[str]]:
     # The version declarations of a version file, read the way its language reads it; callers take anything but
-    # exactly one as unreadable, and none is what an ambiguous file gives. Python (.py, .pyw): the module-level
-    # `__version__ = "X.Y.Z"`, and only when nothing else in the module binds that name or writes the namespace
-    # dynamically. Go: a package-level `const Version = "X.Y.Z"` (a const cannot be changed by init() or -ldflags),
-    # and only when the identifier `Version` appears nowhere else outside function bodies. Any other file: none.
+    # exactly one as unreadable, and none is what an ambiguous file gives. Python (.py, .pyw): `__version__ = "X.Y.Z"`
+    # in a module of literals only (see _python_version_line). Go: a package-level `const Version = "X.Y.Z"` (a const
+    # cannot be changed by init() or -ldflags), and only when the identifier `Version` appears nowhere else outside
+    # strings and function bodies. Any other file: none.
     # A match's positions index `text` itself.
     if path.endswith((".py", ".pyw")):
         line = _python_version_line(text)
@@ -83,48 +80,45 @@ def version_declarations(text: str, path: str) -> list[re.Match[str]]:
 
 
 def _python_version_line(text: str) -> int:
-    # The line of the one module-level `__version__ = "<str>"`; 0 when the file does not parse, has none, or binds
-    # the name any other way too (another assignment anywhere, an import, global, a def, setattr / globals()[...]).
+    # The line of the one `__version__ = "<str>"`, read only from a module that is nothing but literals: a docstring,
+    # `name = <literal>` / `name: <name> = <literal>`, `from __future__ import ...`. Nothing in such a module runs
+    # code, so the value written is the value it has. Any other statement (an import, a call, if, def, try), a
+    # second `__version__`, or a file that does not parse: 0.
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             module = ast.parse(text)
     except (SyntaxError, ValueError):
         return 0
-    name = "__version__"
-    binds = 0
-    for node in ast.walk(module):
-        if isinstance(node, ast.Name):
-            binds += (node.id == name and not isinstance(node.ctx, ast.Load)) or node.id in _PY_DYNAMIC
-        elif isinstance(node, ast.Attribute):
-            binds += (node.attr == name and not isinstance(node.ctx, ast.Load)) or node.attr in _PY_DYNAMIC
-        elif isinstance(node, ast.ExceptHandler):
-            binds += node.name == name
-        elif isinstance(node, ast.alias):
-            binds += node.name == "*" or name in (node.name.rsplit(".", 1)[-1], node.asname)
-        elif isinstance(node, (ast.Global, ast.Nonlocal)):
-            binds += name in node.names
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            binds += node.name == name
-        elif isinstance(node, ast.arg):
-            binds += node.arg == name
-        elif isinstance(node, ast.Subscript):
-            binds += isinstance(node.slice, ast.Constant) and node.slice.value == name
-        elif isinstance(node, ast.Call):
-            binds += any(isinstance(a, ast.Constant) and a.value == name for a in node.args)
-            binds += any(k.arg == name for k in node.keywords)
-        elif isinstance(node, (ast.MatchAs, ast.MatchStar)):
-            binds += node.name == name
-        elif isinstance(node, ast.MatchMapping):
-            binds += node.rest == name
-    if binds != 1:
-        return 0
+    lines: list[int] = []
     for stmt in module.body:
-        if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
-                and stmt.targets[0].id == name and isinstance(stmt.value, ast.Constant)
-                and isinstance(stmt.value.value, str)):
-            return stmt.lineno
-    return 0
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            continue
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__":
+            continue
+        if isinstance(stmt, ast.Assign) and all(isinstance(t, ast.Name) for t in stmt.targets):
+            names, value = [cast(ast.Name, t).id for t in stmt.targets], stmt.value
+        elif (isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None
+              and isinstance(stmt.annotation, (ast.Name, ast.Constant))):
+            names, value = [stmt.target.id], stmt.value
+        else:
+            return 0
+        if not _literal(value):
+            return 0
+        if "__version__" in names:
+            if not (names == ["__version__"] and isinstance(stmt, ast.Assign) and isinstance(value, ast.Constant)
+                    and isinstance(value.value, str)):
+                return 0
+            lines.append(stmt.lineno)
+    return lines[0] if len(lines) == 1 else 0
+
+
+def _literal(node: ast.expr) -> bool:
+    try:
+        ast.literal_eval(node)
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        return False
+    return True
 
 
 def _closing_paren(code: str, i: int) -> int:
