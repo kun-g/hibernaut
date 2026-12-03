@@ -113,6 +113,7 @@ from agent_runtime.adapters.executor_cli.reviewer import (
     ReviewQuotaExhausted,
     ReviewRequest,
     format_blocking,
+    git_output,
     render_terminals,
     review_scope,
     review_title,
@@ -1475,7 +1476,7 @@ class SDEExecutor:
             return newest_base(workdir, snapshot, [configured]) or newest_base(workdir, snapshot, refs)
         return newest_base(workdir, snapshot, refs)
 
-    def _delivered_snapshot(self, state: _State, base_sha: str) -> str:
+    def _delivered_snapshot(self, state: _State, base_sha: str, now: str = "") -> str:
         # The delivery step's own commits (the base merge, the version) need no review: when nothing else happened
         # since the passed review, the developer's turn is measured from where the delivery step left the branch.
         reviewed, delivery = state.reviewed_snapshot, self._delivery
@@ -1483,7 +1484,7 @@ class SDEExecutor:
         if not reviewed or delivery is None:
             return reviewed
         try:
-            now = worktree_fingerprint(workdir)
+            now = now or worktree_fingerprint(workdir)
             since = without_base(workdir, reviewed, now, base_sha)
             tree = now.split(":", 1)[1]
             for path in changed_paths(workdir, since.tree, tree):
@@ -1817,7 +1818,7 @@ class SDEExecutor:
             delivery, self._delivery_request(state, session_id), token=state.delivery_token,
             permissions=caps.permissions, approved=approved, is_interrupted=caps.is_interrupted,
             should_detach=progress.run.should_detach if progress is not None else _stays,
-            unreviewed=lambda base: self._unreviewed(state, base),
+            unreviewed=lambda base, commit: self._unreviewed(state, base, commit),
         )
         prompt = self._delivery_prompt_turn(state, entry, approved)
         try:
@@ -1904,6 +1905,11 @@ class SDEExecutor:
         unfinished, check = await asyncio.to_thread(self._unfinished, state)
         if check is not None and check.changes:
             return record, unfinished, ""
+        if record.state == "merged" and record.pushed_sha:
+            # Whether a review ran or not, nothing past the merged head was delivered.
+            head = await asyncio.to_thread(git_output, Path(state.workdir), "rev-parse", "HEAD")
+            if head.strip() != record.pushed_sha:
+                return record, "", f"HEAD {head.strip()[:12]} is past the merged head {record.pushed_sha[:12]}"
         changed = await asyncio.to_thread(self._unreviewed, state, record.base_sha)
         return (record, "", changed) if changed else None
 
@@ -1941,8 +1947,14 @@ class SDEExecutor:
                             f"back to the developer {state.handbacks} time(s) already (limit {limit}); a person "
                             "decides now")
             return self._suspend(session_id, native, state)
-        handback = record.handback or {"kind": "agent", "base_sha": record.base_sha,
-                                       "base": f"{self._delivery.config.remote}/{self._delivery.config.base_branch}"}
+        cfg = self._delivery.config
+        handback = dict(record.handback or {"kind": "agent", "base": f"{cfg.remote}/{cfg.base_branch}"})
+        # The re-review measures the fix from the newest base the branch holds, so a merge of it that dropped its
+        # changes shows them.
+        workdir = Path(state.workdir)
+        handback["base_sha"] = await asyncio.to_thread(
+            self._newest_base, workdir, await asyncio.to_thread(worktree_fingerprint, workdir), record.base_sha,
+        ) or record.base_sha
         await self._note_handback(state, handback, limit, "fixed by the developer in its delivery turn")
         state.delivery_retries = 0
         state.delivery_approval, state.delivery_granted = "", []
@@ -1964,14 +1976,20 @@ class SDEExecutor:
             inbox_id=state.inbox_id, session_id=session_id,
         )
 
-    def _unreviewed(self, state: _State, base_sha: str) -> str:
-        # What the branch has that the passed review did not see; "" when nothing (the delivery step's own base merge
-        # and version do not count) or when no review passed to compare with.
+    def _newest_base(self, workdir: Path, now: str, base_sha: str) -> str:
+        cfg = self._delivery.config if self._delivery is not None else None
+        refs = [r for r in (base_sha, f"refs/remotes/{cfg.remote}/{cfg.base_branch}" if cfg else "") if r]
+        return newest_base(workdir, now, refs) if refs else ""
+
+    def _unreviewed(self, state: _State, base_sha: str, commit: str = "") -> str:
+        # What the worktree (or the given commit) has that the passed review did not see; "" when nothing (the
+        # delivery step's own base merge and version do not count) or when no review passed to compare with.
         if state.review_status != "pass" or not state.reviewed_snapshot:
             return ""
         workdir = Path(state.workdir)
         try:
-            now = worktree_fingerprint(workdir)
+            now = (f"{commit}:{git_output(workdir, 'rev-parse', f'{commit}^{{tree}}').strip()}" if commit
+                   else worktree_fingerprint(workdir))
             reviewed_head, reviewed_tree = state.reviewed_snapshot.split(":", 1)
             head, tree = now.split(":", 1)
             # The same tree reached by plain commits is the reviewed work; reached by a merge it may have dropped what
@@ -1980,10 +1998,8 @@ class SDEExecutor:
                 return ""
             # From the newest base the branch holds, not the one the PR was last prepared on: a merge of a newer base
             # resolved to the reviewed tree dropped that base's changes.
-            cfg = self._delivery.config if self._delivery is not None else None
-            refs = [r for r in (base_sha, f"refs/remotes/{cfg.remote}/{cfg.base_branch}" if cfg else "") if r]
-            newest = newest_base(workdir, now, refs) if refs else ""
-            if newest and self._delivered_snapshot(state, newest) == now:
+            newest = self._newest_base(workdir, now, base_sha)
+            if newest and self._delivered_snapshot(state, newest, now) == now:
                 return ""
             paths = changed_paths(workdir, reviewed_tree, tree)
         except (ReviewAborted, ValueError, OSError) as exc:

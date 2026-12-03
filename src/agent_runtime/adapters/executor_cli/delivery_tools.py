@@ -84,7 +84,7 @@ class DeliveryToolbox:
         approved: frozenset[str],
         is_interrupted: Callable[[], bool],
         should_detach: Callable[[], bool],
-        unreviewed: Callable[[str], str],
+        unreviewed: Callable[[str, str], str],
     ) -> None:
         self._delivery = delivery
         self._request = request
@@ -161,7 +161,7 @@ class DeliveryToolbox:
             self._open_prs += 1
         if name in ("open_pr", "merge"):
             base = self._delivery.record(self._request.work_key).base_sha
-            changed = self._unreviewed(base)
+            changed = self._unreviewed(base, "")
             if changed:
                 self.refused, self.waiting = changed, None
                 self.calls.append(f"{name}: refused, unreviewed changes")

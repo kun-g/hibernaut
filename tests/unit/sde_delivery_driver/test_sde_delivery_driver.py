@@ -69,7 +69,7 @@ def test_only_the_session_s_token_reaches_the_tools() -> None:
     delivery.record.return_value = Mock(base_sha="", state="pr_open", pr_url="u", head_sha="h", bump="", ci="",
                                         merge_hold="", approval="", problem="", handback={}, notes=[])
     box = DeliveryToolbox(delivery, Mock(work_key="k"), token="right", permissions=Mock(), approved=frozenset(),
-                          is_interrupted=lambda: False, should_detach=lambda: False, unreviewed=lambda _: "")
+                          is_interrupted=lambda: False, should_detach=lambda: False, unreviewed=lambda *_: "")
     refused = asyncio.run(box._answer(json.dumps({"token": "wrong", "name": "open_pr"}).encode()))  # pyright: ignore[reportPrivateUsage]
     assert refused == {"text": "this session may not deliver this task", "error": True}
     delivery.run_tool.assert_not_called()

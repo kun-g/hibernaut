@@ -25,5 +25,8 @@ class TestNewerBaseKeptSide(AgentDeliveryCase):
         assert isinstance(outcome, Emit), outcome
         self.assertEqual(self.results()[:2], ["done", "refused"])
         self.assertIn("refused: the branch has changes since the passed review", self.answers()[1][1])
-        self.assertEqual(len(self.calls("reviewer")), 2)
+        reviews = self.calls("reviewer")
+        self.assertEqual(len(reviews), 2)
+        # Measured from the newer base, the re-review sees the base's file the merge dropped.
+        self.assertIn("upstream.py", reviews[1]["prompt"].split("## Changes since the passed review")[1])
         self.assertIn("Delivery: merged", outcome.messages[0])

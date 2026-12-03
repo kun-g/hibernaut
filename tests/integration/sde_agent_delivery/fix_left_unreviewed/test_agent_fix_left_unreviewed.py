@@ -56,12 +56,16 @@ class TestAgentFixLeftUnreviewed(AgentDeliveryCase):
         self.assertEqual(self.gh_calls("merge"), [])
 
     async def test_a_change_after_the_merge_is_named_not_delivered(self):
-        self.set_plan(sde=[dev({"calc.py": "x = 1\n"}), deliver(OPEN, WAIT, MERGE, files=FIX, commit="late")],
-                      reviewer=[PASS])
-        outcome = await self.start(self.executor(delivery=self.agent_delivery()))
-        assert isinstance(outcome, Emit), outcome
-        text = outcome.messages[0]
-        self.assertIn("Delivery: merged", text)
-        self.assertIn("Not delivered: the developer changed the branch after PR #1 merged (calc.py", text)
-        self.assertEqual(git(self.bare, "show", "main:calc.py"), "x = 1")
-        self.assertEqual(len(self.calls("reviewer")), 1)
+        for review in (True, False):
+            with self.subTest(review=review):
+                self.setUp()
+                self.set_plan(sde=[dev({"calc.py": "x = 1\n"}), deliver(OPEN, WAIT, MERGE, files=FIX, commit="late")],
+                              reviewer=[PASS])
+                delivery = self.agent_delivery(**({} if review else {"require_review": False}))
+                outcome = await self.start(self.executor(review=review, delivery=delivery))
+                assert isinstance(outcome, Emit), outcome
+                text = outcome.messages[0]
+                self.assertIn("Delivery: merged", text)
+                self.assertIn("Not delivered: the developer changed the branch after PR #1 merged (HEAD ", text)
+                self.assertEqual(git(self.bare, "show", "main:calc.py"), "x = 1")
+                self.assertEqual(len(self.calls("reviewer")), int(review))

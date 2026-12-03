@@ -22,7 +22,7 @@ def toolbox(delivery: Mock) -> DeliveryToolbox:
     delivery.record.return_value = Mock(base_sha="", state="pr_open", pr_url="u", head_sha="h", bump="", ci="",
                                         merge_hold="", approval="", problem="", handback={}, notes=[])
     return DeliveryToolbox(delivery, Mock(work_key="k"), token="t", permissions=Mock(), approved=frozenset(),
-                           is_interrupted=lambda: False, should_detach=lambda: False, unreviewed=lambda _: "")
+                           is_interrupted=lambda: False, should_detach=lambda: False, unreviewed=lambda *_: "")
 
 
 def state(**fields: Any) -> _State:

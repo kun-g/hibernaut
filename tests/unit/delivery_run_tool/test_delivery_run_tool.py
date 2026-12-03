@@ -129,11 +129,11 @@ def test_open_pr_pushes_nothing_the_passed_review_has_not_seen(case: Case) -> No
     record = DeliveryRecord(branch="hb/t", head_sha=HEAD, base_sha=BASE)
     seen: list[str] = []
 
-    def vet(base: str) -> str:
-        seen.append(base)
+    def vet(base: str, commit: str) -> str:
+        seen.append(f"{base} {commit}")
         return "calc.py differ from what the review passed"
 
     with pytest.raises(_Problem, match=r"changes the passed review has not seen \(calc.py"):
         case.delivery._push(case.request, record, exact=True, vet=vet)  # pyright: ignore[reportPrivateUsage]
-    assert seen == [BASE]
+    assert seen == [f"{BASE} {HEAD}"]
     assert [c for c in case.git.call_args_list if c.args[1] == "push"] == []
