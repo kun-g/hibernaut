@@ -20,7 +20,16 @@ from agent_runtime.adapters.executor_cli.peer import SUBAGENT_TOOLS
 from agent_runtime.adapters.executor_cli.process import is_approval
 from agent_runtime.adapters.executor_cli.reviewer import ReviewAborted, git_output, worktree_fingerprint
 from agent_runtime.adapters.executor_cli.role_spec import WRITE_TOOLS, RoleSpec
-from agent_runtime.core.models import Emit, EmitStatus, Event, RunOutcome, SessionRef, Suspend, new_id
+from agent_runtime.core.models import (
+    Emit,
+    EmitStatus,
+    Event,
+    PermissionDecision,
+    RunOutcome,
+    SessionRef,
+    Suspend,
+    new_id,
+)
 from agent_runtime.core.ports import RunCapabilities
 
 _CHECKPOINT_KEY = "role_launch"
@@ -113,7 +122,7 @@ class RoleExecutor:
                 return self._emit(session_id, "launch declined", "stopped")
             approved = cast(dict[str, Any], waiting.get("launch"))
         # Judged at every launch: an approval answers one wait for this same launch and never lifts a block.
-        decision = caps.permissions.check(self._spec.launch_tool, args)
+        decision = self._gate(caps, args)
         if decision.action == "block":
             return self._emit(session_id, decision.reason, "refused")
         if decision.action == "defer" and approved != args:
@@ -142,11 +151,27 @@ class RoleExecutor:
                 "tools": list(self._spec.tools), "workdir": str(workdir), "harness": p.harness,
                 "launcher": p.launcher.name, "billing": p.billing, "model": p.model, "effort": p.effort}
 
+    def _gate(self, caps: RunCapabilities, args: dict[str, Any]) -> PermissionDecision:
+        # The launch takes the strictest tier of its permission tool and of each tool it hands the agent (a blocked one
+        # is withheld instead): a run cannot stop mid-turn to ask, so the approval of the launch, whose arguments list
+        # the tools, is the approval of those tools for this run.
+        decision = caps.permissions.check(self._spec.launch_tool, args)
+        if decision.action == "block":
+            return decision
+        held = {t: d for t in self._spec.tools if (d := caps.permissions.check(t, {})).action == "defer"}
+        if not held:
+            return decision
+        asks = [d.ask for d in held.values()] + ([decision.ask] if decision.action == "defer" else [])
+        reason = (decision.reason + " " if decision.action == "defer" else "") + \
+            f"Tools that wait for approval: {', '.join(held)}."
+        return PermissionDecision(action="defer", reason=reason, request_id=decision.request_id,
+                                  ask="person" if "person" in asks else "steward")
+
     def _role_args(self, caps: RunCapabilities) -> list[str]:
         spec = self._spec
         # A tool the project's table blocks for this role is refused even though the role lists it. A read-only role
         # never gets a file-writing tool or a subagent, whatever it lists.
-        blocked = [t for t in spec.tools if caps.permissions.check(t, {"role": spec.name}).action == "block"]
+        blocked = [t for t in spec.tools if caps.permissions.check(t, {}).action == "block"]
         allowed = [t for t in spec.tools if t not in blocked]
         denied = tuple(dict.fromkeys((*spec.denied_tools, *blocked, *WRITE_TOOLS, *SUBAGENT_TOOLS)))
         args = ["--disallowedTools", ",".join(denied)]

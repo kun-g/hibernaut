@@ -75,7 +75,7 @@ def test_a_role_written_as_data_runs_with_its_instructions_tools_and_report(setu
     (call,) = calls(setup.log)
     argv = call["argv"]
     assert Path(call["cwd"]).resolve() == setup.checkout.resolve()
-    assert argv[argv.index("--allowedTools") + 1] == "Read,Grep,Bash(git log:*)"
+    assert argv[argv.index("--allowedTools") + 1] == "Read,Grep,Glob"
     assert set(argv[argv.index("--disallowedTools") + 1].split(",")) >= {"Edit", "Write", "MultiEdit",
                                                                           "NotebookEdit", "Agent", "Task"}
     assert json.loads(argv[argv.index("--json-schema") + 1]) == REPORT
@@ -138,12 +138,18 @@ def test_what_arrives_while_a_launch_waits_goes_into_the_launch(setup: Setup) ->
 
 
 def test_a_tool_the_table_blocks_for_the_role_is_refused_to_the_agent(setup: Setup) -> None:
-    out = run(setup.config({"roles": {"tester": {"allow": ["tester.launch"], "block": ["Bash(git log:*)"]}}}),
+    out = run(setup.config({"roles": {"tester": {"allow": ["tester.launch", "Read", "Grep"], "block": ["Glob"]}}}),
               [event()])
     assert isinstance(out, Emit) and out.status == "done"
     argv = calls(setup.log)[0]["argv"]
     assert argv[argv.index("--allowedTools") + 1] == "Read,Grep"
-    assert "Bash(git log:*)" in argv[argv.index("--disallowedTools") + 1].split(",")
+    assert "Glob" in argv[argv.index("--disallowedTools") + 1].split(",")
+
+
+def test_a_tool_the_table_leaves_to_a_person_makes_the_launch_wait(setup: Setup) -> None:
+    out = run(setup.config({"roles": {"tester": {"allow": ["tester.launch", "Read", "Grep"], "person": ["Glob"]}}}),
+              [event()])
+    assert isinstance(out, Suspend) and "Glob" in out.prompt and calls(setup.log) == []
 
 
 def test_staging_an_existing_edit_is_a_changed_checkout(setup: Setup, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -19,11 +19,12 @@ ROLE_KEYS = frozenset({"description", "instructions", "tools", "denied_tools", "
                        "interactive"})
 # Tools that write files; a read-only role may neither list them nor leave them out of denied_tools by accident.
 WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
-# The only shell a read-only role may name: git commands that read the repository. Any other command could write.
-READ_ONLY_BASH = tuple(f"Bash(git {cmd}:*)" for cmd in ("diff", "log", "show", "status", "blame", "grep", "ls-files"))
+# The only tools a role declared in [roles] may name. No shell: even git diff and git log write a file given --output.
+DATA_ROLE_TOOLS = ("Read", "Grep", "Glob")
 # The JSON Schema keywords Hibernaut checks a report against (handoff_mcp.schema_errors); a schema that relies on any
 # other one could pass a report Hibernaut cannot check.
 _SCHEMA_TYPES = ("object", "array", "string", "boolean")
+# enum is held to strings: the check compares with ==, under which 1 is true.
 _SCHEMA_KEYS = frozenset({"type", "enum", "required", "properties", "items", "pattern", "if", "then", "description",
                           "title"})
 # The interactive handoff names each turn with this argument beside the report's own fields.
@@ -94,6 +95,14 @@ def _check_schema(where: str, schema: object) -> None:
         raise ValueError(f"{where}: {', '.join(unknown)} cannot be checked (supported: {', '.join(sorted(_SCHEMA_KEYS))})")
     if "type" in node and node["type"] not in _SCHEMA_TYPES:
         raise ValueError(f"{where}.type must be one of {', '.join(_SCHEMA_TYPES)}")
+    enum = node.get("enum", [])
+    if not isinstance(enum, list) or not all(isinstance(v, str) for v in cast(list[object], enum)):
+        raise ValueError(f"{where}.enum must be a list of strings")
+    if "pattern" in node:
+        try:
+            re.compile(str(node["pattern"]))
+        except re.error as exc:
+            raise ValueError(f"{where}.pattern is not a regular expression ({exc})") from None
     for key, sub in cast(dict[str, Any], node.get("properties", {})).items():
         _check_schema(f"{where}.properties.{key}", sub)
     for key in ("items", "if", "then"):
@@ -133,13 +142,14 @@ def parse_role_spec(name: str, raw: Mapping[str, Any], *, base_dir: Path, where:
         if checkout != "readonly":
             # Writing needs a task worktree, its lease and a delivery: only the built-in sde has them.
             raise ValueError(f"{where}.checkout: a role declared in [roles] works read-only in the project's checkout")
-        if writes := [t for t in tools if t in WRITE_TOOLS or (t.startswith("Bash") and t not in READ_ONLY_BASH)]:
-            raise ValueError(f"{where}.tools: {', '.join(writes)} can change the checkout of a read-only role; "
-                             f"the shell commands it may name are {', '.join(READ_ONLY_BASH)}")
+        if others := [t for t in tools if t not in DATA_ROLE_TOOLS]:
+            raise ValueError(f"{where}.tools: {', '.join(others)} can change the checkout of a read-only role; "
+                             f"it may name {', '.join(DATA_ROLE_TOOLS)}")
     report = _report(where, raw["report"], base_dir)
     if not builtin:
         _check_schema(f"{where}.report", report)
-        if taken := [f for f in _RESERVED_FIELDS if f in report.get("properties", {})]:
+        named = (*report.get("properties", {}), *report.get("required", []))
+        if taken := [f for f in _RESERVED_FIELDS if f in named]:
             raise ValueError(f"{where}.report: the field {', '.join(taken)} is reserved for the interactive handoff")
     return RoleSpec(
         name=name, description=description.strip(), instructions=instructions, tools=tools, denied_tools=denied,

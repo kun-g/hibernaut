@@ -157,7 +157,7 @@ skills = ["builtin:steward"]    # 可省略，默认即此项
 # [roles.doc-checker]
 # description = "读项目文档，报告与代码对不上的地方"
 # instructions = ["roles/doc-checker/SKILL.md"]       # 相对本文件所在目录
-# tools = ["Read", "Grep", "Glob", "Bash(git log:*)"]
+# tools = ["Read", "Grep", "Glob"]                     # 只能是这三个；每个工具的档位也算进启动
 # report = "roles/doc-checker/report.schema.json"      # JSON Schema（type = object），也可写内联表
 # launch_tool = "doc_checker.launch"                    # 默认 <角色名>.launch；没在权限表里写档位时，每次启动找人批
 # interactive = false
@@ -167,7 +167,7 @@ skills = ["builtin:steward"]    # 可省略，默认即此项
 # executor = "claude-code"
 #
 # [projects.hibernaut.permissions.roles.doc-checker]
-# allow = ["doc_checker.launch"]
+# allow = ["doc_checker.launch", "Read", "Grep", "Glob"]
 
 [executors.cursor-agent]
 command = "cursor-agent"

@@ -33,7 +33,7 @@ def test_a_role_declared_as_data_gets_the_generic_executor_and_built_in_roles_ke
     assert type(executor(cfg, "steward")) is StewardExecutor
     spec = cfg.role_specs["tester"]
     assert (spec.builtin, spec.launch_tool, spec.tools, spec.interactive) == (
-        False, "tester.launch", ("Read", "Grep", "Bash(git log:*)"), False)
+        False, "tester.launch", ("Read", "Grep", "Glob"), False)
     assert cfg.roles["tester-1"].profile.skills == ((root / "roles" / "SKILL.md").resolve(),)
     # Data roles read the checkout and never take a worktree lease.
     assert "tester-1" in cfg.workspace_free and "sde" not in cfg.workspace_free
@@ -56,7 +56,7 @@ def test_the_role_s_permission_table_tiers_its_launch_tool(root: Path) -> None:
 @pytest.mark.parametrize(("role", "error"), [
     ({"instructions": ["roles/SKILL.md"], "report": "roles/report.json", "tools": ["Edit"]}, "can change the checkout"),
     ({"instructions": ["roles/SKILL.md"], "report": "roles/report.json", "tools": ["Bash"]}, "can change the checkout"),
-    ({"instructions": ["roles/SKILL.md"], "report": "roles/report.json", "tools": ["Bash(npm run fmt:*)"]},
+    ({"instructions": ["roles/SKILL.md"], "report": "roles/report.json", "tools": ["Bash(git log:*)"]},
      "can change the checkout"),
     ({"instructions": ["roles/SKILL.md"], "report": {"type": "object", "properties": {"n": {"type": "number"}}}},
      "type must be one of"),
@@ -64,6 +64,11 @@ def test_the_role_s_permission_table_tiers_its_launch_tool(root: Path) -> None:
      "minLength cannot be checked"),
     ({"instructions": ["roles/SKILL.md"], "report": {"type": "object", "properties": {"turn": {"type": "string"}}}},
      "turn is reserved"),
+    ({"instructions": ["roles/SKILL.md"], "report": {"type": "object", "required": ["turn"]}}, "turn is reserved"),
+    ({"instructions": ["roles/SKILL.md"], "report": {"type": "object", "properties": {"b": {"enum": [True]}}}},
+     "enum must be a list of strings"),
+    ({"instructions": ["roles/SKILL.md"], "report": {"type": "object", "properties": {"s": {"pattern": "("}}}},
+     "not a regular expression"),
     ({"instructions": ["roles/SKILL.md"], "report": "roles/report.json", "checkout": "worktree"}, "read-only"),
     ({"instructions": ["roles/missing.md"], "report": "roles/report.json"}, "no file at"),
     ({"instructions": ["roles/SKILL.md"]}, "report is required"),
