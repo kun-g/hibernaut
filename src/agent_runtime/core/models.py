@@ -13,6 +13,8 @@ TimerKind: TypeAlias = Literal["follow_up", "schedule"]
 TimerStatus: TypeAlias = Literal["pending", "done", "cancelled"]
 OutboxStatus: TypeAlias = Literal["pending", "sent", "failed"]
 PermissionAction: TypeAlias = Literal["allow", "block", "defer"]
+# Who a deferred call goes to first: a person, or the dispatcher (Steward) that may settle it before a person does.
+PermissionAsk: TypeAlias = Literal["person", "steward"]
 NewEventPolicy: TypeAlias = Literal["defer", "fold", "interrupt"]
 # How an Emit ended, as the executor states it; channels never infer it from the message text.
 EmitStatus: TypeAlias = Literal["done", "failed", "stopped", "refused"]
@@ -386,6 +388,8 @@ class PermissionDecision:
     reason: str = ""
     # An authorizer can bind a deferred tool call to a Suspend carrying this request ID.
     request_id: str | None = None
+    # Only for "defer". An executor without a dispatcher path treats "steward" as "person".
+    ask: PermissionAsk = "person"
 
 
 @dataclass(frozen=True, slots=True)

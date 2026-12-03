@@ -149,9 +149,11 @@ _PHASES = ("develop", "review", "deliver")
 _DELIVERY_RETRY_MINUTES = (1, 5, 15)
 # How often a task whose writable node is away (offline, no free slot) tries it again; nobody is asked meanwhile.
 NODE_RETRY_SECONDS = 300
-# Stages whose approval the dispatcher handles first; a permission a person grants (a launch, a delivery gate) and a
-# missing terminal are always asked of a person.
+# Stages whose approval the dispatcher handles first; a permission (a launch, a delivery gate) goes to a person unless
+# the permission table says "steward", and a missing terminal always does.
 _TRIAGED = ("needs_input", "delivery_pending", "review_pending", "no_reviewer", "incomplete")
+# A deferred launch or node tool call: the dispatcher handles it first only when the permission table says "steward".
+_PERMISSION_STAGES = ("launch_pending", "tool_pending")
 # Stuck approvals a dispatcher may settle without a person before the next one goes to a person.
 _MAX_TRIAGE = 2
 # Sources whose events carry no task of their own (the GitHub webhook keeps a comment's payload as GitHub sent it).
@@ -344,6 +346,8 @@ class _State:
     reason: str = ""
     decision: dict[str, str] = field(default_factory=_no_reply)
     question_escalated: bool = False
+    # Who the pending launch or tool call goes to first ("steward" or "person"); "" in older checkpoints.
+    ask: str = ""
     # What dispatchers did with this task's stuck approvals since a person last decided, and how many they settled.
     triage_log: list[str] = field(default_factory=_no_history)
     triaged: int = 0
@@ -453,14 +457,23 @@ def escalation(checkpoint: str | None) -> dict[str, Any] | None:
             "title": _first_line(state.title or state.requirements), "why": _first_line(state.reason)}
 
 
+def _permission(state: _State) -> bool:
+    # Waiting on a permission: a launch, a tool call on a node, or a delivery gate (open PR, merge).
+    return state.stage in _PERMISSION_STAGES or (state.stage == "delivery_pending" and bool(state.delivery_approval))
+
+
 def _for_dispatcher(state: _State) -> bool:
-    # A permission a person grants stays with a person, whatever the dispatcher did before.
-    return state.stage in _TRIAGED and not (state.stage == "delivery_pending" and state.delivery_approval)
+    # A permission stays with a person unless the permission table sends it to the dispatcher first, whatever the
+    # dispatcher did before.
+    if _permission(state):
+        return state.ask == "steward"
+    return state.stage in _TRIAGED
 
 
 def _escalated(state: _State) -> bool:
-    return _for_dispatcher(state) and (
-        state.question_escalated or (state.stage != "needs_input" and state.triaged >= _MAX_TRIAGE))
+    # A question or a permission is one decision each; a stuck step comes back and is counted.
+    once = state.stage == "needs_input" or _permission(state)
+    return _for_dispatcher(state) and (state.question_escalated or (not once and state.triaged >= _MAX_TRIAGE))
 
 
 class _Progress:
@@ -776,7 +789,7 @@ class SDEExecutor:
             ) for e in events):
                 answer = True, ""
             advice = None
-            if answer is None and state.stage in _TRIAGED:
+            if answer is None and (state.stage in _TRIAGED or _for_dispatcher(state)):
                 advice = next((e for e in events if e.source == ADVICE_SOURCE
                                and e.payload.get("approval_request_id") == pending_id), None)
                 if advice is not None:
@@ -811,7 +824,9 @@ class SDEExecutor:
                     state.question_escalated = True
                     return self._suspend(session_id, native, state)
                 if state.stage != "needs_input":
-                    state.triaged += 1
+                    # A permission is one decision, so it does not count toward escalating a stuck step.
+                    if not _permission(state):
+                        state.triaged += 1
                     steer = comment if action == "answer" else ""
                     comment = ""
             else:
@@ -855,6 +870,7 @@ class SDEExecutor:
                     answer_text = "\n\n".join(p for p in (approval, reply) if p)
                     prompt = f"## Answer from a person\n{answer_text or '(approved without comment)'}"
             elif state.stage == "tool_pending":
+                # A dispatcher only ever approves: with its advice there is no person's answer, and the call is granted.
                 answers = [e for e in events if e.payload.get("approval_request_id") == pending_id
                            and e.source not in (ADVICE_SOURCE, PR_WAKE_SOURCE) and not is_timed_resume(e)]
                 prompt = self._tool_answer(state, pending_id or "", answers, native, caps)
@@ -1217,6 +1233,7 @@ class SDEExecutor:
                         return self._stopped(session_id, native, state, f"launch blocked: {decision.reason}")
                     if decision.action == "defer":
                         state.stage, state.reason, state.pending_prompt = "launch_pending", decision.reason, prompt
+                        state.ask = decision.ask
                         return self._suspend(session_id, native, state)
                 approved_launch = False
                 state.pending_prompt = ""
@@ -1230,7 +1247,9 @@ class SDEExecutor:
                     return self._suspend(session_id, native, state)
                 except ToolDeferred as deferred:
                     state.stage, state.reason, state.pending_prompt = "tool_pending", deferred.reason, prompt
-                    state.runner_id = deferred.runner_id
+                    # The node runs only the developer's own tools, which the table leaves to the CLI's allowed list
+                    # (runner.sde.bash = "defer" asks a person): none goes to the dispatcher.
+                    state.runner_id, state.ask = deferred.runner_id, "person"
                     state.tool_defer = {"tool_name": deferred.tool_name, "args": deferred.call_args,
                                         "reason": deferred.reason,
                                         "grants": [{"request_id": g.request_id, "key": g.key} for g in deferred.grants]}
@@ -1679,6 +1698,7 @@ class SDEExecutor:
                 reason += (f"\nHanded back to the developer {state.handbacks} time(s) already (limit {limit}); "
                            "a person decides now.")
             state.stage, state.reason, state.delivery_approval = "delivery_pending", reason, record.approval
+            state.ask = record.approval_ask
             return self._suspend(session_id, native, state)
         state.delivery_approval = ""
         exit_note = await self._exit_terminal(session_id, native, state, record)

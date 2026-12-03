@@ -1182,6 +1182,28 @@ def _permissions(link: RunnerLinkConfig) -> AutoModePermissionAdapter:
     )
 
 
+def permission_scope(config: HibernautConfig) -> Callable[[str, str | None], AutoModePermissionAdapter]:
+    # (inbox_id, agent_id) -> the gate of that Run: the defaults with [runner]'s lists, then the project's table, then
+    # the table of the agent's role in it. An inbox of no project, or a project without a table, gets the defaults.
+    base = _permissions(config.runner)
+    router = ProjectRouter(config.projects.values())
+    built: dict[tuple[str, str], AutoModePermissionAdapter] = {}
+
+    def scoped(inbox_id: str, agent_id: str | None = None) -> AutoModePermissionAdapter:
+        project = router.resolve(inbox_id)
+        table = project.permissions if project is not None else None
+        if project is None or table is None:
+            return base
+        agent = config.agents.get(agent_id) if agent_id else None
+        role = agent.role if agent is not None and agent.role and agent.role in table.roles else ""
+        key = (project.name, role)
+        if key not in built:
+            built[key] = base.with_tables(table, *((table.roles[role],) if role else ()))
+        return built[key]
+
+    return scoped
+
+
 def build_daemon_from_config(
     config: HibernautConfig,
     *,
@@ -1208,6 +1230,7 @@ def build_daemon_from_config(
     # Every inbox -> project lookup goes through the router, so pattern-matched inboxes get their project's settings
     # and an inbox matching two projects raises AmbiguousProjectMatch instead of picking one.
     router = ProjectRouter(config.projects.values())
+    gate = permission_scope(config)
     inbox_checkout_map = router.inbox_map(lambda p: p.checkout)
     entrances = group_entrances(config)
 
@@ -1333,7 +1356,7 @@ def build_daemon_from_config(
     channel_at = channel_path(config.runtime.db_path) if not demo else None
     if memory_access is None and channel_at is not None:
         memory_access = MemoryAccess(grants=SQLiteMemoryGrantStore(daemon.db), sessions=daemon.sessions, path=channel_at)
-        memory_access.activate(daemon.partitions.memory_for, _permissions(config.runner))
+        memory_access.activate(daemon.partitions.memory_for, gate)
     daemon.memory_access = memory_access
 
     attempts = AttemptNotes(store=SQLiteAttemptStore(daemon.db), memory_for=daemon.partitions.memory_for)
@@ -1906,7 +1929,8 @@ def build_daemon_from_config(
                 inbox=daemon.inbox,
                 timers=daemon.timers,
                 memory=daemon.partitions.memory_for(inbox_id),
-                permissions=_permissions(config.runner),
+                permissions=gate(inbox_id, None),
+                agent_permissions=lambda agent: gate(inbox_id, agent),
                 outbox=daemon.outbox,
                 executors=executors,
                 project_default_executor=project.default_agent if project is not None else None,
@@ -2302,7 +2326,7 @@ async def serve_configured(
                 if replacement.forward_targets is not None:
                     replacement.forward_targets.activate(candidate)
                 if replacement.memory_access is not None:
-                    replacement.memory_access.activate(replacement.partitions.memory_for, _permissions(candidate.runner))
+                    replacement.memory_access.activate(replacement.partitions.memory_for, permission_scope(candidate))
                 replacement.timers.reconcile(candidate.timers)
                 previous = generation
                 # Apply the new caps only after activation succeeds; retired Runs stay counted in shared_limiter.

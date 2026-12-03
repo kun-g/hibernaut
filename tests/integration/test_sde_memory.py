@@ -117,7 +117,7 @@ def test_every_call_passes_the_permission_gate_first(world: World, action: Any) 
 
     gate, opened = Gate(), Mock(side_effect=world.registry.memory_for)
     gate.asked = []
-    world.access.activate(opened, gate)
+    world.access.activate(opened, lambda _inbox, _agent: gate)
 
     async def scenario() -> None:
         async with world.access.serving(), world.session("sess-alpha") as session:
@@ -239,9 +239,9 @@ def test_failures_inside_the_runtime_are_answers(world: World) -> None:
 
     async def scenario() -> None:
         async with world.access.serving(), world.session("sess-alpha") as session:
-            world.access.activate(broken, world.permissions)
+            world.access.activate(broken, lambda _inbox, _agent: world.permissions)
             assert "disk I/O error" in await session.refused("memory_read", uri="notes/tried.md")
-            world.access.activate(world.registry.memory_for, world.permissions)
+            world.access.activate(world.registry.memory_for, lambda _inbox, _agent: world.permissions)
             assert "alpha" in await session.read("notes/tried.md")
             # Whatever the client sends, the process answers or ignores it and goes on.
             assert session.proc.stdin is not None
