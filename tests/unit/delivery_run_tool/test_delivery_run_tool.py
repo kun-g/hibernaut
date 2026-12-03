@@ -123,3 +123,17 @@ def test_open_pr_pushes_the_checked_commit_and_nothing_once_the_branch_moved(cas
     with pytest.raises(_Problem, match=r"the branch moved .* while the checks ran; nothing was pushed"):
         case.delivery._push(case.request, record, exact=True)  # pyright: ignore[reportPrivateUsage]
     assert len([c for c in case.git.call_args_list if c.args[1] == "push"]) == 1
+
+
+def test_open_pr_pushes_nothing_the_passed_review_has_not_seen(case: Case) -> None:
+    record = DeliveryRecord(branch="hb/t", head_sha=HEAD, base_sha=BASE)
+    seen: list[str] = []
+
+    def vet(base: str) -> str:
+        seen.append(base)
+        return "calc.py differ from what the review passed"
+
+    with pytest.raises(_Problem, match=r"changes the passed review has not seen \(calc.py"):
+        case.delivery._push(case.request, record, exact=True, vet=vet)  # pyright: ignore[reportPrivateUsage]
+    assert seen == [BASE]
+    assert [c for c in case.git.call_args_list if c.args[1] == "push"] == []

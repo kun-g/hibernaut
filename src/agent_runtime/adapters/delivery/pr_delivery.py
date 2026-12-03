@@ -753,11 +753,13 @@ class PRDelivery:
     def open_pr(
         self, req: DeliveryRequest, rec: DeliveryRecord, *, permissions: PermissionPort,
         approved: frozenset[str] = frozenset(), is_interrupted: Callable[[], bool] = _never, exact: bool = False,
+        vet: Callable[[str], str] | None = None,
     ) -> bool:
         # Merges the latest base in, sets the version, runs the checks, pushes without force, opens or reuses the PR
         # and confirms GitHub reports the pushed head. Gate: the permission table's tier for delivery.open_pr. False
         # when the gate stops it; rec says why. exact: push the commit the checks ran on, refusing when the branch
-        # moved meanwhile (a developer session can commit while the checks run).
+        # moved meanwhile (a developer session can commit while the checks run). vet(base_sha): what that commit has
+        # beyond the passed review, "" when nothing; anything stops the push.
         if req.change_kind not in BUMP_FOR_KIND:
             raise _Problem(f"unknown change kind {req.change_kind!r} (expected {', '.join(CHANGE_KINDS)})",
                            "准备交付时无法识别改动类型")
@@ -777,7 +779,7 @@ class PRDelivery:
         else:
             rec.wait_id, rec.base_moves = "", 0
             self._prepare(req, rec, is_interrupted)
-            self._push(req, rec, exact=exact)
+            self._push(req, rec, exact=exact, vet=vet)
             self._open_pr(req, rec)
         self._confirm(req, rec)
         return True
@@ -871,6 +873,7 @@ class PRDelivery:
         approved: frozenset[str] = frozenset(),
         is_interrupted: Callable[[], bool] = _never,
         should_detach: Callable[[], bool] = _never,
+        vet: Callable[[str], str] | None = None,
     ) -> tuple[ToolStatus, DeliveryWaiting | None]:
         # One delivery tool called by the developer session (driver "agent"), with deliver()'s bookkeeping: the record
         # is loaded and saved around the call, a problem is recorded on it, and a wait comes back instead of blocking.
@@ -902,7 +905,7 @@ class PRDelivery:
                 rec.comment = ""
                 rec.attempts += 1
                 if not self.open_pr(req, rec, permissions=permissions, approved=approved, is_interrupted=stop,
-                                    exact=True):
+                                    exact=True, vet=vet):
                     status = "held"
                 else:
                     self._post_comment(req, rec, should_detach)
@@ -1215,11 +1218,18 @@ class PRDelivery:
 
     # --- push and PR ---
 
-    def _push(self, req: DeliveryRequest, rec: DeliveryRecord, *, exact: bool = False) -> None:
+    def _push(
+        self, req: DeliveryRequest, rec: DeliveryRecord, *, exact: bool = False,
+        vet: Callable[[str], str] | None = None,
+    ) -> None:
         cfg, cwd = self._config, req.workdir
         if exact and self._local_head(req) != rec.head_sha:
             raise _Problem(f"the branch moved from {rec.head_sha[:12]} while the checks ran; nothing was pushed",
                            "检查运行期间分支有了新提交，未推送")
+        unseen = vet(rec.base_sha) if vet is not None else ""
+        if unseen:
+            raise _Problem(f"the branch has changes the passed review has not seen ({unseen}); nothing was pushed",
+                           "分支上有评审没看过的改动，未推送")
         listed = self._git(cwd, "ls-remote", cfg.remote, f"refs/heads/{rec.branch}").stdout.split()
         if (listed[0] if listed else "") != rec.head_sha:
             # Never forced: a branch that gained commits elsewhere is reported instead of overwritten.

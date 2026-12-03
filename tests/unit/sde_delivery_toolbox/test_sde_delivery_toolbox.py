@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import threading
 from pathlib import Path
@@ -53,6 +54,37 @@ def test_a_call_whose_connection_went_holds_the_turn_open_until_it_is_done() -> 
         return list(box.calls)
 
     assert asyncio.run(turn()) == ["merge: merged"]
+
+
+def test_a_cancel_while_draining_still_waits_for_the_call() -> None:
+    entered, release = threading.Event(), threading.Event()
+
+    def slow(*_: Any, **__: Any) -> tuple[str, None]:
+        entered.set()
+        release.wait(5)
+        return "merged", None
+
+    delivery = Mock()
+    delivery.run_tool.side_effect = slow
+    box = toolbox(delivery)
+
+    async def turn() -> None:
+        async with box.serve("sess-drain-2"):
+            answer = asyncio.ensure_future(box._answer(request("merge")))  # pyright: ignore[reportPrivateUsage]
+            await asyncio.to_thread(entered.wait, 5)
+            answer.cancel()
+
+    async def main() -> list[str]:
+        task = asyncio.ensure_future(turn())
+        await asyncio.to_thread(entered.wait, 5)
+        await asyncio.sleep(0.05)
+        task.cancel()  # the worker stops the turn while it drains
+        threading.Timer(0.2, release.set).start()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        return list(box.calls)
+
+    assert asyncio.run(main()) == ["merge: merged"]
 
 
 def test_a_wait_counts_only_while_it_is_the_last_answer() -> None:

@@ -895,7 +895,8 @@ class SDEExecutor:
                 if revoked:
                     granted -= {state.delivery_approval}
                 return await self._finish(session_id, native, state, caps, review=state.review_status,
-                                          note=state.review_note, approved=granted, progress=progress)
+                                          note=state.review_note, approved=granted, progress=progress,
+                                          by_person=state.stage == "delivery_pending" and advice is None)
             if state.stage == "needs_input":
                 reply = "\n\n".join(p for p in (comment, followups) if p)
                 if advice:
@@ -1695,12 +1696,15 @@ class SDEExecutor:
         note: str = "",
         approved: frozenset[str] = frozenset(),
         progress: _Progress | None = None,
+        by_person: bool = False,
     ) -> RunOutcome:
+        # by_person: a person approved going on from delivery_pending.
         state.review_status, state.review_note = review, note
         if self._delivery is None:
             return self._deliver(session_id, native, state)
         if self._agent_delivery:
-            return await self._agent_deliver(session_id, native, state, caps, approved=approved, progress=progress)
+            return await self._agent_deliver(session_id, native, state, caps, approved=approved, progress=progress,
+                                             by_person=by_person)
         return await self._code_deliver(session_id, native, state, caps, approved=approved, progress=progress)
 
     async def _code_deliver(
@@ -1787,6 +1791,7 @@ class SDEExecutor:
         *,
         approved: frozenset[str] = frozenset(),
         progress: _Progress | None = None,
+        by_person: bool = False,
     ) -> RunOutcome:
         delivery = self._delivery
         assert delivery is not None
@@ -1796,7 +1801,7 @@ class SDEExecutor:
             # The tools would refuse to publish it: the change is reviewed first. Approved by a person, it goes to
             # review whatever the hand-back count.
             return await self._delivery_fix(session_id, native, state, caps, self._kept_report(state), *left,
-                                            progress, counted=entry != "delivery_pending")
+                                            progress, counted=not by_person)
         decision = caps.permissions.check(_SPEC.launch_tool, {**self._launch_args(), "workdir": state.workdir})
         if decision.action == "block":
             return self._stopped(session_id, native, state, f"launch blocked: {decision.reason}")
@@ -1915,6 +1920,15 @@ class SDEExecutor:
         # The developer changed the branch in its delivery turn (a CI failure or conflict it fixed): the change is
         # its report's, and it is reviewed before any tool publishes it.
         assert self._delivery is not None
+        if record.state == "merged":
+            # No tool publishes anything after the merge: what came after it is named for a person, not lost.
+            note = (f"Not delivered: the developer changed the branch after PR #{record.pr_number} merged "
+                    f"({unfinished or changed}); a local branch past the merged head is kept when the worktree goes")
+            await asyncio.to_thread(self._delivery.add_history, self._work_key(state), note)
+            record = await asyncio.to_thread(self._delivery.record, self._work_key(state))
+            record.notes.append(note)
+            exit_note = await self._exit_terminal(session_id, native, state, record)
+            return self._deliver(session_id, native, state, record, exit_note=exit_note)
         state.summary, state.test_evidence = report["summary"], report["test_evidence"]
         state.change_kind = report["change_kind"] or state.change_kind
         state.change_rationale = report["change_rationale"] or state.change_rationale
@@ -1964,7 +1978,12 @@ class SDEExecutor:
             # the other side brought (a conflict resolved to this side), which the review must see.
             if tree == reviewed_tree and plain_descendant(workdir, reviewed_head, head):
                 return ""
-            if base_sha and self._delivered_snapshot(state, base_sha) == now:
+            # From the newest base the branch holds, not the one the PR was last prepared on: a merge of a newer base
+            # resolved to the reviewed tree dropped that base's changes.
+            cfg = self._delivery.config if self._delivery is not None else None
+            refs = [r for r in (base_sha, f"refs/remotes/{cfg.remote}/{cfg.base_branch}" if cfg else "") if r]
+            newest = newest_base(workdir, now, refs) if refs else ""
+            if newest and self._delivered_snapshot(state, newest) == now:
                 return ""
             paths = changed_paths(workdir, reviewed_tree, tree)
         except (ReviewAborted, ValueError, OSError) as exc:

@@ -118,8 +118,21 @@ class DeliveryToolbox:
         finally:
             # A call keeps running in its thread when its connection goes (the turn was stopped or the session
             # died): the turn is over only once that call is, so nothing else delivers this task beside it.
-            if self._inflight:
-                await asyncio.gather(*self._inflight, return_exceptions=True)
+            await self._drain()
+
+    async def _drain(self) -> None:
+        if not self._inflight:
+            return
+        calls = asyncio.gather(*self._inflight, return_exceptions=True)
+        cancelled = False
+        while not calls.done():
+            try:
+                await asyncio.shield(calls)
+            except asyncio.CancelledError:
+                # A cancel while draining still waits for the calls, then goes on.
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def _answer(self, line: bytes) -> dict[str, Any]:
         item = request_of(line)
@@ -150,14 +163,14 @@ class DeliveryToolbox:
             base = self._delivery.record(self._request.work_key).base_sha
             changed = self._unreviewed(base)
             if changed:
-                self.refused = changed
+                self.refused, self.waiting = changed, None
                 self.calls.append(f"{name}: refused, unreviewed changes")
                 return (f"{name} refused: the branch has changes since the passed review ({changed}). Commit your "
                         "fix and report done: Hibernaut reviews the change, then gives you a delivery turn again.", True)
         try:
             status, wait = self._delivery.run_tool(
                 name, self._request, permissions=self._permissions, approved=self._approved,
-                is_interrupted=self._is_interrupted, should_detach=self._should_detach,
+                is_interrupted=self._is_interrupted, should_detach=self._should_detach, vet=self._unreviewed,
             )
         except (DeliveryInterrupted, DeliveryDetached) as exc:
             self.stopped = exc

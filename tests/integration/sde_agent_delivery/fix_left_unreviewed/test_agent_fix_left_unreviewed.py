@@ -1,7 +1,8 @@
 # Whatever ends a delivery turn, a change the passed review has not seen is reviewed before anything publishes it:
 # a turn that fails after committing a fix does not fall back to the code order with it, and a person who approves
-# going on past the hand-back limit sends the change to review rather than back to the same limit.
-from agent_runtime.core.models import Emit, Suspend
+# going on past the hand-back limit sends the change to review rather than back to the same limit (a dispatcher's
+# retry does not), and a change after the merge is named in the receipt instead of passing as delivered.
+from agent_runtime.core.models import ADVICE_SOURCE, Emit, Event, Suspend
 from tests.support.pr_delivery import git
 from tests.support.sde_agent_delivery import MERGE, OPEN, WAIT, AgentDeliveryCase, deliver
 from tests.support.sde_delivery import PASS, dev, event
@@ -39,3 +40,28 @@ class TestAgentFixLeftUnreviewed(AgentDeliveryCase):
         self.assertIn("Delivery: merged", merged.messages[0])
         self.assertEqual(len(self.calls("reviewer")), 2)
         self.assertEqual(git(self.bare, "show", "main:calc.py"), "x = 2")
+
+    async def test_a_dispatcher_retry_does_not_lift_the_hand_back_limit(self):
+        self.set_plan(sde=[dev({"calc.py": "x = 1\n"}), deliver(OPEN, WAIT, files=FIX, commit="fix")],
+                      reviewer=[PASS, PASS])
+        executor = self.executor(delivery=self.agent_delivery(max_handbacks=0))
+        pending = await self.start(executor)
+        assert isinstance(pending, Suspend), pending
+        advice = Event(inbox_id="proj:x", source=ADVICE_SOURCE, external_id="advice-1", correlation_key="task:1",
+                       payload={"approval_request_id": pending.request_id, "action": "retry", "comment": "go on"})
+        again = await executor.execute([advice], self.resume(pending), self.caps)
+        assert isinstance(again, Suspend), again
+        self.assertIn("(limit 0); a person decides now", again.prompt)
+        self.assertEqual(len(self.calls("reviewer")), 1)
+        self.assertEqual(self.gh_calls("merge"), [])
+
+    async def test_a_change_after_the_merge_is_named_not_delivered(self):
+        self.set_plan(sde=[dev({"calc.py": "x = 1\n"}), deliver(OPEN, WAIT, MERGE, files=FIX, commit="late")],
+                      reviewer=[PASS])
+        outcome = await self.start(self.executor(delivery=self.agent_delivery()))
+        assert isinstance(outcome, Emit), outcome
+        text = outcome.messages[0]
+        self.assertIn("Delivery: merged", text)
+        self.assertIn("Not delivered: the developer changed the branch after PR #1 merged (calc.py", text)
+        self.assertEqual(git(self.bare, "show", "main:calc.py"), "x = 1")
+        self.assertEqual(len(self.calls("reviewer")), 1)
