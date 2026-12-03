@@ -41,14 +41,12 @@ class SQLiteDeliveryStore:
                 out.append((str(row["work_key"]), cast(dict[str, Any], data)))
         return out
 
-    def merged_as(self, sha: str) -> str | None:
-        # The work_key of the one delivery whose PR was merged as this commit; None for none or more than one.
+    def merged_as(self, sha: str) -> list[str]:
+        # The work_keys of the deliveries whose PR was merged as this commit.
         if not sha:
-            return None
-        rows = self._db.fetchall(
-            "SELECT work_key FROM deliveries WHERE state = 'merged' AND merge_sha = ? LIMIT 2", (sha,)
-        )
-        return str(rows[0]["work_key"]) if len(rows) == 1 else None
+            return []
+        rows = self._db.fetchall("SELECT work_key FROM deliveries WHERE state = 'merged' AND merge_sha = ?", (sha,))
+        return [str(row["work_key"]) for row in rows]
 
     def pr_wait(self, repo: str, number: int, branch: str, head: str) -> dict[str, Any] | None:
         rows = self._db.fetchall(

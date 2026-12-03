@@ -1181,12 +1181,14 @@ def failed_runs(ledger: RunLedger | None, inbox: SQLiteInboxAdapter, since: str)
     firsts = inbox.first_events([run.session_id for run, _kind in runs])
     found: list[FailedRun] = []
     for run, kind in runs:
-        first = next((own[e] for e in run.event_ids if e in own), None) or firsts.get(run.session_id)
-        payload = first.payload if first is not None else {}
-        title = next((v.strip() for k in ("title", "subject") if isinstance(v := payload.get(k), str) and v.strip()),
-                     run.correlation_key or run.session_id)
-        request = next((v.strip() for k in ("text", "body", "requirements")
-                        if isinstance(v := payload.get(k), str) and v.strip()), "")
+        # Every event the Run took: a later one may correct an earlier one.
+        events = [own[e] for e in run.event_ids if e in own] or [
+            first for first in (firsts.get(run.session_id),) if first is not None]
+        title = next((v.strip() for event in events for k in ("title", "subject")
+                      if isinstance(v := event.payload.get(k), str) and v.strip()), run.correlation_key or run.session_id)
+        request = "\n\n".join(found_text for event in events if (found_text := next(
+            (v.strip() for k in ("text", "body", "requirements")
+             if isinstance(v := event.payload.get(k), str) and v.strip()), "")))
         found.append(FailedRun(
             run_id=run.run_id, inbox_id=run.inbox_id, session_id=run.session_id,
             key=run.correlation_key or run.work_key or run.session_id, error_kind=kind,

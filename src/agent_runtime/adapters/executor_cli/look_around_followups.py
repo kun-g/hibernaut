@@ -151,13 +151,22 @@ class LookAroundFollowups:
                 _log.exception("Look-around follow-ups failed for %s", project.name)
                 found.notes.append(f"{project.name} 的跟进：检查出错（{exc}），没有处理")
                 continue
-            settled = 0
+            # Sent and suggested count apart: suggestions waiting on the table never crowd out what may go.
+            counts = {"sent": 0, "suggested": 0}
+            skipped: list[Followup] = []
             for followup in followups:
-                if settled >= _MAX_PER_PROJECT:
-                    found.notes.append(f"{project.name}：{FOLLOWUP_KINDS[followup.kind]}「{followup.title}」等这轮"
-                                       f"没处理，一轮最多派出或建议 {_MAX_PER_PROJECT} 件，下次巡视接着看")
-                    break
-                settled += self._settle(project, followup, found)
+                try:
+                    if self._settle(project, followup, found, counts):
+                        skipped.append(followup)
+                except Exception as exc:  # noqa: BLE001
+                    # What went out before this one is kept and reported; this one is tried again next round.
+                    _log.exception("Look-around could not settle %s", followup.instance)
+                    found.notes.append(f"{project.name} {FOLLOWUP_KINDS[followup.kind]}「{followup.title}」：出错（{exc}），"
+                                       "下次巡视再试")
+            if skipped:
+                found.notes.append(f"{project.name}：{FOLLOWUP_KINDS[skipped[0].kind]}「{skipped[0].title}」等 "
+                                   f"{len(skipped)} 件这轮没处理，一轮最多派出 {_MAX_PER_PROJECT} 件、建议 "
+                                   f"{_MAX_PER_PROJECT} 件，下次巡视接着看")
         return found
 
     def _find(self, project: FollowupProject, since: str, failed: list[FailedRun], notes: list[str]) -> list[Followup]:
@@ -169,23 +178,27 @@ class LookAroundFollowups:
         found += [_retry(run) for run in failed if project.owns(run.inbox_id)]
         return found
 
-    def _settle(self, project: FollowupProject, followup: Followup, found: FollowupRound) -> int:
-        # 1 when it was sent out or suggested, 0 when it is in hand already or blocked.
+    def _settle(self, project: FollowupProject, followup: Followup, found: FollowupRound, counts: dict[str, int]) -> bool:
+        # True when it was left for the next round because this round's share of sent or suggested ones is used up.
         if self._sent(FOLLOWUP_SOURCE, followup.instance):
-            return 0
+            return False
         key = self._task_key(project, followup)
         if key is None:
-            return 0
+            return False
         decision = project.gate.check(followup_tool(followup.kind), {"project": project.name, "ref": followup.ref})
         if decision.action == "block":
-            return 0
+            return False
+        bucket = "sent" if decision.action == "allow" else "suggested"
+        if counts[bucket] >= _MAX_PER_PROJECT:
+            return True
+        counts[bucket] += 1
         if decision.action != "allow":
             found.suggestions.append((
                 f"{project.name} {FOLLOWUP_KINDS[followup.kind]}：{followup.title}",
                 f"{followup.detail.splitlines()[0]}\n原任务 {followup.origin}；{followup.ref}。权限表把 "
                 f"{followup_tool(followup.kind)} 设为 allow 后，巡视会自己派。",
             ))
-            return 1
+            return False
         result = self._call("hibernaut_ingest_event", {
             "inbox_id": project.main_inbox, "source": FOLLOWUP_SOURCE, "external_id": followup.instance,
             "correlation_key": key,
@@ -196,11 +209,10 @@ class LookAroundFollowups:
                 "look_around": {"kind": followup.kind, "origin": followup.origin, "ref": followup.ref},
             },
         })
-        if result.get("duplicate"):
-            return 0
-        found.dispatched.append(Dispatched(followup.kind, followup.title, str(result.get("inbox_id") or ""),
-                                           followup.origin, followup.ref))
-        return 1
+        if not result.get("duplicate"):
+            found.dispatched.append(Dispatched(followup.kind, followup.title, str(result.get("inbox_id") or ""),
+                                               followup.origin, followup.ref))
+        return False
 
     def _task_key(self, project: FollowupProject, followup: Followup) -> str | None:
         # The key it goes under; None while the work is in hand. An open task it follows up gets it when it is idle
@@ -214,8 +226,10 @@ class LookAroundFollowups:
             if any(s.status != "active" for s in origin) or not task.correlation_key:
                 return None
             return None if self._queued(task.correlation_key) else task.correlation_key
+        # Work queued under the task's own key (a person sent it again, and it has not started) is in hand too.
         key = f"{FOLLOWUP_SOURCE}:{followup.kind}:{followup.origin}"
-        return None if self._queued(key) or self._open_task(project.name, key) else key
+        held = any(self._queued(k) or self._open_task(project.name, k) for k in (key, followup.origin))
+        return None if held else key
 
     def _origin_sessions(self, project: FollowupProject, followup: Followup) -> list[SessionRef]:
         # The open sessions of the task it follows up, in the project's task inboxes: a Steward at an entrance may
@@ -269,7 +283,9 @@ class LookAroundFollowups:
             names = "、".join(str(r.get("workflowName") or "") for r in on_it)
             links = "\n".join(str(r.get("url") or "") for r in on_it)
             title = f"{project.base_branch} 上 {names} 失败（{sha[:12]}）"
-            merged = self._deliveries.merged_as(sha)
+            # The same commit may be on a fork and its upstream: only a merge into this repository counts.
+            merged = next((k for k in self._deliveries.merged_as(sha)
+                           if _in_repo(str((self._deliveries.get(k) or {}).get("pr_url") or ""), project.repo)), None)
             if merged is None:
                 # Not a commit Hibernaut merged: someone else's, so only a person hears of it.
                 notes.append(f"{project.repo} {title}：不是 Hibernaut 合并的提交，不派\n{links}")

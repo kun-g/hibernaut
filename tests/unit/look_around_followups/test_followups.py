@@ -181,7 +181,63 @@ def test_a_round_sends_at_most_five_per_project():
     found = world.followups().run()
 
     assert len(found.dispatched) == 5
-    assert any("一轮最多派出或建议 5 件" in note for note in found.notes)
+    assert any("2 件这轮没处理" in note for note in found.notes)
+    # The next round takes the rest.
+    assert len(world.followups().run().dispatched) == 2
+
+
+def test_suggestions_waiting_on_the_table_never_crowd_out_what_may_go():
+    # Codex review: five persistent conflict suggestions used up the round before an allowed review.
+    world = World({"review": "allow"})
+    for n in range(6):
+        world.open_pr(f"proj:x:c{n}/k{n}", 30 + n)
+    world.merged("proj:x:a/k", 11)
+
+    for _round in range(2):
+        found = world.followups().run()
+        assert len(found.suggestions) == 5
+    assert len(world.ingested) == 1 and world.ingested[0]["external_id"] == f"review:{pr_url(11)}"
+
+
+def test_a_commit_merged_by_hibernaut_in_another_repository_is_not_this_ones():
+    # A fork and its upstream share commits: the delivery merged it upstream, not here.
+    world = World({"ci": "allow"})
+    world.deliveries.save("proj:up:t/k", {"state": "merged", "pr_url": "https://github.com/up/x/pull/3",
+                                         "merge_sha": "abc123"})
+    world.ci("abc123")
+
+    found = world.followups().run()
+
+    assert found.dispatched == [] and "不是 Hibernaut 合并的提交" in found.notes[0]
+
+
+def test_work_queued_under_the_tasks_own_key_is_in_hand():
+    world = World({"review": "allow"})
+    origin = arrange(world, "review")
+    world.call("hibernaut_ingest_event", {"inbox_id": MAIN, "source": "sb:feishu", "external_id": "m1",
+                                          "payload": {"text": "再做一次"}, "correlation_key": origin})
+    world.ingested.clear()
+
+    assert world.followups().run().dispatched == [] and world.ingested == []
+
+
+def test_one_that_cannot_be_sent_keeps_what_went_before_it(monkeypatch):
+    world = World({"review": "allow"})
+    world.merged("proj:x:t1/k1", 21)
+    world.merged("proj:x:t2/k2", 22)
+    calls = world.call
+
+    def flaky(tool, args):
+        if world.ingested:
+            raise RuntimeError("database is locked")
+        return calls(tool, args)
+
+    world.call = flaky
+    found = world.followups().run()
+
+    assert len(found.dispatched) == 1 and any("database is locked" in note for note in found.notes)
+    world.call = calls
+    assert len(world.followups().run().dispatched) == 1
 
 
 def test_the_morning_report_lists_what_it_sent(tmp_path):

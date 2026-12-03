@@ -48,17 +48,19 @@ def test_a_retry_carries_what_the_failed_run_itself_was_asked(tmp_path):
                                   payload={"text": "上周的事"}))
     asked, _ = inbox.append(Event(inbox_id="proj:x", source="sb:feishu", external_id="m2",
                                   payload={"title": "导出", "text": "订单页加导出"}))
+    corrected, _ = inbox.append(Event(inbox_id="proj:x", source="sb:feishu", external_id="m3",
+                                      payload={"text": "只导出本月的"}))
     inbox.bind_session([first.event_id], "s1")
-    inbox.bind_session([asked.event_id], "s1")
+    inbox.bind_session([asked.event_id, corrected.event_id], "s1")
     ledger = RunLedger(tmp_path / "ledger.db")
     try:
         record = run("run_502", "s1", "2026-12-03T02:00:00+00:00", kind="unknown",
                      summary="[steward] failed: API Error: 502 Codex: EOF")
-        ledger.store.append_run(replace(record, event_ids=(asked.event_id,), correlation_key="feishu:thread:om_1"))
+        ledger.store.append_run(replace(record, event_ids=(asked.event_id, corrected.event_id), correlation_key="feishu:thread:om_1"))
 
         [retry] = failed_runs(ledger, inbox, "2026-12-01T00:00:00+00:00")
 
         assert (retry.title, retry.request, retry.key, retry.error_kind) == (
-            "导出", "订单页加导出", "feishu:thread:om_1", "network")
+            "导出", "订单页加导出\n\n只导出本月的", "feishu:thread:om_1", "network")
     finally:
         ledger.close()
