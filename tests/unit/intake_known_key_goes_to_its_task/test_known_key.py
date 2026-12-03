@@ -1,5 +1,5 @@
 # An event from outside whose key names an open task goes straight to that task's inbox, with no Steward in between.
-from agent_runtime.core.models import Emit
+from agent_runtime.core.models import Emit, SessionRef
 from tests.support.inbox_forwarding import MAIN, SDE
 from tests.support.one_task_per_inbox import ISSUE, TASK, OneTaskCase
 
@@ -51,3 +51,37 @@ class KnownKeyTests(OneTaskCase):
         self.open_task()
         self.open_task(f"{SDE}:issue-42-again")
         self.assertEqual(self.send(key=ISSUE).inbox_id, MAIN)
+
+    async def test_it_is_marked_as_more_of_that_task(self) -> None:
+        self.open_task()
+        self.send(key=ISSUE)
+        [event] = self.queued(TASK)
+        self.assertEqual(event.payload["for_task"], ISSUE)
+
+    async def test_a_review_names_the_task_by_its_worktree_too(self) -> None:
+        self.sessions.save(SessionRef(session_id="dev", inbox_id=TASK, executor_id="sde", correlation_key="task-7",
+                                      status="active", work_key="wt-7"))
+        self.assertEqual(self.send(key="review:wt-7", review_of="wt-7").inbox_id, TASK)
+
+    async def test_a_close_request_by_key_closes_the_task_where_it_is(self) -> None:
+        self.open_task()
+        self.assertEqual(self.send(key=ISSUE, action="close_session").inbox_id, TASK)
+
+    async def test_an_event_sent_again_goes_where_it_went_first(self) -> None:
+        first = self.send(key=ISSUE)
+        self.assertEqual(first.inbox_id, MAIN)
+        self.open_task()
+        again = self.handler.ingest(inbox_id=MAIN, source="switchboard:github", external_id="x1",
+                                    payload={"text": "event 1"}, correlation_key=ISSUE)
+        self.assertEqual((again.inbox_id, again.duplicate), (MAIN, True))
+        self.assertEqual(self.queued(TASK), [])
+
+    async def test_an_event_of_a_task_that_ended_before_it_ran_goes_to_the_steward(self) -> None:
+        session = self.open_task(SDE, "task-old")
+        self.send(key="task-old", text="one more thing")
+        self.sessions.close_session(session.session_id)
+        await self.run_inbox(SDE)
+        self.assertEqual(self.agents["sde"].runs, [])
+        [moved] = self.queued(MAIN)
+        self.assertEqual((moved.payload["text"], moved.payload["requested_inbox"]), ("one more thing", SDE))
+        self.assertNotIn("for_task", moved.payload)

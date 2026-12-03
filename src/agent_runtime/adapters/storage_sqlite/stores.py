@@ -146,6 +146,13 @@ class SQLiteInboxAdapter:
         )
         return [self._row_to_event(row) for row in rows]
 
+    def inbox_of(self, source: str, external_id: str) -> str | None:
+        row = self._db.fetchone(
+            "SELECT inbox_id FROM event_inbox WHERE source = ? AND external_id = ? ORDER BY seq ASC LIMIT 1",
+            (source, external_id),
+        )
+        return str(row["inbox_id"]) if row is not None else None
+
     def first_events(self, session_ids: Collection[str]) -> dict[str, Event]:
         found: dict[str, Event] = {}
         ids = list(dict.fromkeys(session_ids))
@@ -787,15 +794,18 @@ class SQLiteSessionStoreAdapter:
         inbox_id: str | None = None,
         status: str | None = None,
         parent_session_id: str | None = None,
-        correlation_key: str | None = None,
     ) -> list[SessionRef]:
         clauses: list[str] = []
         params: list[Any] = []
-        for column, value in (("inbox_id", inbox_id), ("status", status), ("parent_session_id", parent_session_id),
-                              ("correlation_key", correlation_key)):
-            if value:
-                clauses.append(f"{column} = ?")
-                params.append(value)
+        if inbox_id:
+            clauses.append("inbox_id = ?")
+            params.append(inbox_id)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if parent_session_id:
+            clauses.append("parent_session_id = ?")
+            params.append(parent_session_id)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = self._db.fetchall(
             f"""

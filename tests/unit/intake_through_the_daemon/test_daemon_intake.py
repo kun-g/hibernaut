@@ -65,3 +65,20 @@ class DaemonIntakeTests(unittest.TestCase):
         self.assertNotIn("requested_inbox", event.payload)
         self.assertEqual(json.dumps(event.payload, sort_keys=True),
                          json.dumps({"text": "build it", "agent_id": "sde"}, sort_keys=True))
+
+    def test_a_main_inbox_bound_to_a_group_takes_no_other_chat_s_message_by_triage(self) -> None:
+        raw = tomllib.loads(CONFIG.format(root=self.root, repo=self.root / "checkout", command=fake_command(self.root)))
+        raw["feishu_groups"] = [{"chat_id": "oc_group", "inbox_id": "proj:x", "members": ["ou_kun"],
+                                 "approvers": ["ou_kun"]}]
+        daemon = build_daemon_from_config(parse_config(raw))
+        self.addCleanup(daemon.close)
+
+        def send(external_id: str, chat: str, actor: str) -> str:
+            return daemon.handler.ingest(
+                inbox_id="proj:x:sde", source="sb:feishu", external_id=external_id, correlation_key=f"t-{external_id}",
+                payload={"text": "hi", "actor": actor, "metadata": {"chat_id": chat, "chat_type": "group"}},
+            ).inbox_id
+
+        self.assertEqual(send("1", "oc_elsewhere", "ou_stranger"), "proj:x:sde")
+        self.assertEqual(send("2", "oc_group", "ou_stranger"), "proj:x:sde")
+        self.assertEqual(send("3", "oc_group", "ou_kun"), "proj:x")

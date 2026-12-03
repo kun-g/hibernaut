@@ -474,6 +474,7 @@ class SQLiteDatabase:
             """
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox_session ON event_inbox (session_id, seq)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox_external ON event_inbox (source, external_id, seq)")
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_sessions_parent

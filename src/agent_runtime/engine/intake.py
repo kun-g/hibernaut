@@ -4,7 +4,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from typing import cast
 
-from agent_runtime.core.models import Event, InboxRoute, SessionRef, is_session_close
+from agent_runtime.core.models import FORWARD_SOURCE, Event, InboxRoute, SessionRef, is_session_close
 from agent_runtime.core.ports import InboxPort, SessionStorePort
 from agent_runtime.engine.handler import decides
 
@@ -12,8 +12,10 @@ from agent_runtime.engine.handler import decides
 # Steward reads as a hint.
 REQUESTED_INBOX_KEY = "requested_inbox"
 REQUESTED_AGENT_KEY = "requested_agent"
+# The key of the open task an event from outside was sent straight to.
+FOR_TASK_KEY = "for_task"
 # Payload keys a caller cannot set itself: only Hibernaut says where an event was meant to go.
-INTAKE_KEYS = (REQUESTED_INBOX_KEY, REQUESTED_AGENT_KEY)
+INTAKE_KEYS = (REQUESTED_INBOX_KEY, REQUESTED_AGENT_KEY, FOR_TASK_KEY)
 _OPEN = ("active", "suspended")
 _SUMMARY_CHARS = 200
 
@@ -80,9 +82,10 @@ def open_tasks(
         route = routes(inbox_id)
         return task_inbox(route) and route is not None and route.project == project
 
+    # A key names a task by its own key, or by its worktree's, which is what a review names.
     found: list[SessionRef] = [
-        s for status in _OPEN for s in sessions.list_sessions(status=status, correlation_key=key)
-        if s.correlation_key and ours(s.inbox_id)
+        s for status in _OPEN for s in sessions.list_sessions(status=status)
+        if s.correlation_key and ours(s.inbox_id) and key in (None, s.correlation_key, s.work_key)
     ]
     firsts = inbox.first_events([s.session_id for s in found])
     tasks: list[OpenTask] = []
@@ -113,25 +116,49 @@ def _keys(event: Event) -> Iterable[str]:
 def admit(event: Event, *, routes: Routes, sessions: SessionStorePort, inbox: InboxPort) -> Event:
     # Where an event from outside is queued. An event of a project goes to the inbox of the open task its key names, with
     # no Steward in between; any other goes to an entrance, its main inbox unless it came to a project group's inbox.
-    # What names a session, decides a request or closes one is about that state, and stays where it was sent.
-    if event.session_id or decides(event.payload) or is_session_close(event):
+    # What names a session or decides a request is about that state, and stays where it was sent.
+    if decides(event.payload):
         return event
+    if event.session_id:
+        if sessions.get(event.session_id) is not None:
+            return event
+        # A session that never was: the event is new work, and a role's queue does not get it by naming one.
+        event = replace(event, session_id=None)
     route = routes(event.inbox_id)
     if route is None or not route.main_inbox:
+        return event
+    earlier = inbox.inbox_of(event.source, event.external_id)
+    if earlier is not None and (found := routes(earlier)) is not None and found.project == route.project:
+        # Sent again: it goes where it went the first time, which drops it as a duplicate.
+        return replace(event, inbox_id=earlier)
+    if route.entrance and event.inbox_id != route.main_inbox:
+        # A project group's inbox: its people reach other agents only through its Steward.
         return event
     for key in _keys(event):
         places = {task.inbox_id for task in open_tasks(project=route.project, routes=routes, sessions=sessions,
                                                         inbox=inbox, key=key)}
         if len(places) == 1:
-            return replace(event, inbox_id=places.pop())
+            return replace(event, inbox_id=places.pop(), payload={**event.payload, FOR_TASK_KEY: key})
         if places:
             # Several tasks share the key: the Steward tells which one this is.
             break
-    if route.entrance:
+    if route.entrance or is_session_close(event):
         return event
-    payload = {k: v for k, v in event.payload.items() if k not in ("agent_id", "executor_id")}
+    return to_entrance(event, route.main_inbox)
+
+
+def adds_to_task(event: Event) -> bool:
+    # Sent as more of an open task: by the Steward with continues, or by intake for the task its key named.
+    if event.source == FORWARD_SOURCE:
+        return event.payload.get("supplement") is True
+    return bool(event.payload.get(FOR_TASK_KEY))
+
+
+def to_entrance(event: Event, main_inbox: str) -> Event:
+    # The event at the main inbox, where it was meant to go and whom it named kept as a hint for the Steward.
+    payload = {k: v for k, v in event.payload.items() if k not in ("agent_id", "executor_id", FOR_TASK_KEY)}
     payload[REQUESTED_INBOX_KEY] = event.inbox_id
     agent = _agent(event)
     if agent is not None:
         payload[REQUESTED_AGENT_KEY] = agent
-    return replace(event, inbox_id=route.main_inbox, payload=payload)
+    return replace(event, inbox_id=main_inbox, payload=payload)

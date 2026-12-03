@@ -17,13 +17,14 @@ Inbox 是串行队列：同一个 `inbox_id` 一次只跑一件，不同 `inbox_
 
 ## 入口与分诊
 
-外部来的事件（飞书、GitHub、Taskboard、Drive、`POST /events`、MCP `hibernaut_ingest_event`）进 Event Inbox 前由代码先定落点，只看主 Inbox 默认 agent 是 `steward` 的项目；没有 Steward 的项目照旧投到发件方写的 Inbox。
+外部来的事件（飞书、GitHub、Taskboard、Drive、`POST /events`、MCP `hibernaut_ingest_event`）进 Event Inbox 前由代码先定落点，只看主 Inbox 默认 agent 是 `steward` 的项目；没有 Steward 的项目照旧投到发件方写的 Inbox（启动和热加载时 stderr 列出这些项目）。
 
-1. **认得的直接投**：事件的键（`review_of`，其次 `correlation_key`：同一个 Issue、PR、飞书话题、之前派活的任务键）正好对上本项目一件还开着的任务（任务 Inbox 里 `active`/`suspended` 的会话，或已投进去还没开始的事件），直接投到那件任务的 Inbox，不经 Steward；正在跑的并进它的会话。对上两件以上的交给 Steward。
-2. **认不得的交 Steward**：投到项目主 Inbox。发件方写的是别的项目 Inbox 的，也改投主 Inbox：原来的 `inbox_id` 写进 `payload.requested_inbox`，点名的 agent 移出 `agent_id`/`executor_id`、写进 `requested_agent`，只作提示；Steward 照不照做都写一句理由。这两个键只有 Hibernaut 能写，发件方带了会被去掉。
-3. 项目群绑定的 Inbox（见「项目群」）是另一个入口，同样的规则，事件不改投主 Inbox。
-4. 不动的：带 `session_id` 的、审批回复、关闭会话的请求，以及开着的 `[runner_pilot]` 的 Inbox。
-5. Steward 的提示里有「Open tasks」：本项目所有还没结束的任务，每件一行（Inbox、键、agent、状态、标题与第一句话）。它对每件事件三选一：
+1. **认得的直接投**：事件的键（`review_of`，其次 `correlation_key`：同一个 Issue、PR、飞书话题、之前派活的任务键）正好对上本项目一件还开着的任务（任务 Inbox 里 `active`/`suspended` 的会话，键或 worktree 键相同，或已投进去还没开始的事件），直接投到那件任务的 Inbox，不经 Steward，payload 里加 `for_task`；正在跑的并进它的会话。对上两件以上的交给 Steward。按键关闭会话的请求（如 GitHub 关了 Issue）同样投到那件任务。投过去后任务在它开始前就结束了，它改投主 Inbox 当新活。
+2. **认不得的交 Steward**：投到项目主 Inbox。发件方写的是别的项目 Inbox 的，也改投主 Inbox：原来的 `inbox_id` 写进 `payload.requested_inbox`，点名的 agent 移出 `agent_id`/`executor_id`、写进 `requested_agent`，只作提示；Steward 照不照做都写一句理由。这两个键和 `for_task` 只有 Hibernaut 能写，发件方带了会被去掉。
+3. 项目群绑定的 Inbox（见「项目群」）是另一个入口：发到它的事件留在它，也不按键直投（群里的话只经它的 Steward 到别的 agent，项目群需求 C2）。主 Inbox 绑了群时，别的聊天、名单外的人的飞书消息不会经改投进主 Inbox，留在发件方写的 Inbox。
+4. 不动的：审批回复、带 `session_id` 且会话存在的事件，以及开着的 `[runner_pilot]` 的 Inbox。会话不存在的 `session_id` 被去掉，按新活分诊。
+5. 同一来源、同一 `external_id` 再发一次（重投），投到第一次的落点，按去重丢弃。
+6. Steward 的提示里有「Open tasks」：本项目所有还没结束的任务，每件一行（Inbox、键、agent、状态、标题与第一句话）。它对每件事件三选一：
    - **补充**：转投那件任务的 Inbox，`continues` 填任务键；还没开始的同批处理，正在跑或挂起的进原会话。任务已结束则被拒，按新任务另开 Inbox。
    - **新任务**：开新的 `proj:<p>:<role>:<slug>`。
    - **自己答**。
@@ -32,7 +33,8 @@ Inbox 是串行队列：同一个 `inbox_id` 一次只跑一件，不同 `inbox_
 
 ## 一件任务一个 Inbox
 
-- 新任务开自己的 `proj:<p>:<role>:<slug>`，哪怕和别的活改同一批文件。转投时由代码检查：目标是三段的固定角色队列，或已有别的任务（开着的会话、排着的事件）的 Inbox，都拒绝，并说明要新开 Inbox 或带 `continues` 补充。
+- 新任务开自己的 `proj:<p>:<role>:<slug>`，哪怕和别的活改同一批文件。转投时由代码检查：目标是三段的固定角色队列，或已有别的任务（开着的会话、排着的事件、本轮已转去的另一件）的 Inbox，都拒绝，并说明要新开 Inbox 或带 `continues` 补充。Run 收尾入队前再查一次：期间被另一个 Steward 占了的，这件不发，原对话收到 `forward_refused`。
+- 没有键的新任务以转投事件的 `external_id` 作键，所以照样能被认出、被补充。
 - **同一件任务的后续**（返工、追问、评审意见）带 `continues` 回到原来的 Inbox 和会话。
 - 每个任务 Inbox 有自己的会话与 `hb-*` worktree。
 - Inbox 多了不会多跑：总并发仍受本机槽位 `[runner.local] max_concurrent`（派给 Relay 节点的 Run 不占）与 `[projects.*]`、`[agents.*]`、`[executors.*]` 的 `max_concurrency` 限制，超出的排队等。

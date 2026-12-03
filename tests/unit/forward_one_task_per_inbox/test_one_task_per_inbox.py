@@ -1,6 +1,9 @@
 # A new task goes to an inbox of its own, proj:<p>:<role>:<slug>; the code refuses it anywhere else in the project.
-from agent_runtime.core.models import Event, ForwardRefused
-from tests.support.inbox_forwarding import SDE
+from collections.abc import Sequence
+
+from agent_runtime.core.models import Event, ForwardRefused, RunOutcome, SessionRef, Silent
+from agent_runtime.core.ports import RunCapabilities
+from tests.support.inbox_forwarding import MAIN, SDE
 from tests.support.one_task_per_inbox import ISSUE, TASK, OneTaskCase
 
 
@@ -43,3 +46,50 @@ class OneTaskPerInboxTests(OneTaskCase):
         self.assertEqual([e.payload["text"] for e in events], ["one more thing", "and this"])
         assert ran_in is not None
         self.assertEqual(ran_in.session_id, old.session_id)
+
+    async def test_one_run_cannot_put_two_tasks_in_one_inbox(self) -> None:
+        found: list[Event | ForwardRefused] = []
+
+        def script(_e: Sequence[Event], _s: SessionRef | None, caps: RunCapabilities) -> RunOutcome:
+            for text in ("first", "second"):
+                try:
+                    found.append(caps.forward_to_inbox(f"{SDE}:issue-7", text, target_agent="sde"))
+                except ForwardRefused as exc:
+                    found.append(exc)
+            return Silent()
+
+        self.agents["steward"].script = script
+        self.send(key="feishu:1")
+        await self.run_inbox(MAIN)
+        self.assertIsInstance(found[0], Event)
+        self.assertIsInstance(found[1], ForwardRefused)
+        self.assertEqual([e.payload["text"] for e in self.queued(f"{SDE}:issue-7")], ["first"])
+
+    async def test_an_inbox_taken_by_another_run_meanwhile_is_not_given_a_second_task(self) -> None:
+        def script(_e: Sequence[Event], _s: SessionRef | None, caps: RunCapabilities) -> RunOutcome:
+            caps.forward_to_inbox(f"{SDE}:issue-7", "from the main inbox", target_agent="sde")
+            # The group's Steward finished first, with a task of its own for the same inbox.
+            self.inbox.append(Event(inbox_id=f"{SDE}:issue-7", source="agent:forward", external_id="other",
+                                    correlation_key="group-key", payload={"text": "from the group"}))
+            return Silent()
+
+        self.agents["steward"].script = script
+        self.send(key="feishu:1", reply_channel="feishu", reply_target="oc_1")
+        await self.run_inbox(MAIN)
+        self.assertEqual([e.payload["text"] for e in self.queued(f"{SDE}:issue-7")], ["from the group"])
+        [notice] = self.sent("forward_refused")
+        self.assertIn("meanwhile", notice.content)
+
+    async def test_a_task_sent_with_no_key_gets_one_and_can_be_added_to(self) -> None:
+        def script(_e: Sequence[Event], _s: SessionRef | None, caps: RunCapabilities) -> RunOutcome:
+            caps.forward_to_inbox(f"{SDE}:issue-8", "build it", target_agent="sde")
+            return Silent()
+
+        self.agents["steward"].script = script
+        self.send()
+        await self.run_inbox(MAIN)
+        [queued] = self.queued(f"{SDE}:issue-8")
+        assert queued.correlation_key is not None
+        added = await self.steward_forwards(target_inbox=f"{SDE}:issue-8", text="and this",
+                                            continues=queued.correlation_key)
+        self.assertIsInstance(added, Event)

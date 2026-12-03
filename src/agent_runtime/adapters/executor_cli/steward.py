@@ -81,7 +81,6 @@ STEWARD_SCHEMA: dict[str, Any] = {
 }
 
 _MAX_SUGGESTIONS = 5
-_MAX_OPEN_TASKS = 40
 _SUGGESTION_SCHEMA = {"type": "object", "required": ["suggestions"], "properties": {
     "suggestions": {"type": "array", "maxItems": _MAX_SUGGESTIONS, "items": {
         "type": "object", "required": ["title", "detail"], "properties": {
@@ -713,11 +712,9 @@ def open_tasks_prompt(tasks: Sequence[OpenTask]) -> str:
     rows = [
         f"- `{t.inbox_id}`, key `{t.key}`, {t.agent_id or 'default agent'}, {t.status}, updated {t.updated_at}: "
         f"{t.title or '(no title)'}{f' — {t.summary}' if t.summary else ''}"
-        for t in tasks[:_MAX_OPEN_TASKS]
+        for t in tasks
     ]
-    more = [f"({len(tasks) - _MAX_OPEN_TASKS} older ones are left out; list_sessions shows them)"] if (
-        len(tasks) > _MAX_OPEN_TASKS) else []
-    return "\n".join([head, *rows, *more])
+    return "\n".join([head, *rows])
 
 
 def _returns_note(events: Sequence[Event], session: SessionRef | None) -> str:

@@ -36,7 +36,11 @@ from agent_runtime.adapters.channels import (
 )
 from agent_runtime.adapters.channels.channels import webhook_request_handler
 from agent_runtime.adapters.channels.ingress import GroupEntrances, event_origin_for
-from agent_runtime.adapters.channels.switchboard_bridge import SwitchboardChannelAdapter, SwitchboardInboundBridge
+from agent_runtime.adapters.channels.switchboard_bridge import (
+    SWITCHBOARD_SOURCE_PREFIX,
+    SwitchboardChannelAdapter,
+    SwitchboardInboundBridge,
+)
 from agent_runtime.adapters.channels.switchboard_relay import SwitchboardBus, SwitchboardRelayLink
 from agent_runtime.adapters.collaboration_bridge import (
     ChiefOfStaffInboxSink,
@@ -2005,6 +2009,9 @@ def build_daemon_from_config(
         return role is not None and role.role == STEWARD_ROLE
 
     triaged = frozenset(p.inbox_id for p in config.projects.values() if _triaged(p))
+    for untriaged in sorted(p.name for p in config.projects.values() if p.inbox_id not in triaged):
+        print(f"[intake] project {untriaged!r}: no Steward at its main inbox, so events from outside are queued "
+              "where they are sent", file=sys.stderr, flush=True)
 
     def _intake_route(inbox_id: str) -> InboxRoute | None:
         # The pilot inbox takes its checks as they are sent, whatever project it is in.
@@ -2013,10 +2020,17 @@ def build_daemon_from_config(
         route = in_project_route(inbox_id)
         return route if route is not None and route.main_inbox in triaged else None
 
+    def _admit(event: Event) -> Event:
+        placed = admit(event, routes=_intake_route, sessions=daemon.sessions, inbox=daemon.inbox)
+        if (placed.inbox_id != event.inbox_id and placed.inbox_id in grouped
+                and placed.source.strip().lower() == f"{SWITCHBOARD_SOURCE_PREFIX}feishu"
+                and entrances.admits(placed) is None):
+            # A group's inbox takes no other chat's messages, nor its own unlisted people's: not by triage either.
+            return event
+        return placed
+
     # Events from outside go to an entrance of their project, or straight to the open task their key names.
-    daemon.handler.triage(
-        lambda event: admit(event, routes=_intake_route, sessions=daemon.sessions, inbox=daemon.inbox), INTAKE_KEYS
-    )
+    daemon.handler.triage(_admit, INTAKE_KEYS)
     # Another host cannot speak for a group's people, nor put anything else into the inbox their group is bound to.
     daemon.handler.keep_local(
         lambda inbox_id: inbox_id in grouped

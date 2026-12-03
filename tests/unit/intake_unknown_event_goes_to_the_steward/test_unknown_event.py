@@ -55,3 +55,13 @@ class UnknownEventTests(OneTaskCase):
         [queued] = self.inbox.all_events()
         self.assertIsInstance(queued, Event)
         self.assertEqual((result.inbox_id, queued.inbox_id, result.event_id), (MAIN, MAIN, queued.event_id))
+
+    async def test_a_project_group_s_people_reach_a_task_only_through_its_steward(self) -> None:
+        self.open_task(key="feishu:thread:om_3")
+        self.assertEqual(self.send(GROUP, key="feishu:thread:om_3").inbox_id, GROUP)
+
+    async def test_naming_a_session_that_never_was_does_not_open_a_role_s_queue(self) -> None:
+        result = self.send(SDE, key="k", session_id="sess_made_up")
+        self.assertEqual(result.inbox_id, MAIN)
+        [event] = self.queued(MAIN)
+        self.assertIsNone(event.session_id)

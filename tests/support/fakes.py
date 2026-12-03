@@ -73,6 +73,10 @@ class InMemoryInbox:
             and (correlation_key is None or evt.correlation_key == correlation_key)
         ]
 
+    def inbox_of(self, source: str, external_id: str) -> str | None:
+        return next((evt.inbox_id for evt in self._events
+                     if evt.source == source and evt.external_id == external_id), None)
+
     def first_events(self, session_ids: Collection[str]) -> dict[str, Event]:
         found: dict[str, Event] = {}
         for evt in self._events:
@@ -359,7 +363,6 @@ class InMemorySessionStore:
         inbox_id: str | None = None,
         status: SessionStatus | None = None,
         parent_session_id: str | None = None,
-        correlation_key: str | None = None,
     ) -> list[SessionRef]:
         rows = [
             s
@@ -367,7 +370,6 @@ class InMemorySessionStore:
             if (not inbox_id or s.inbox_id == inbox_id)
             and (not status or s.status == status)
             and (not parent_session_id or s.parent_session_id == parent_session_id)
-            and (not correlation_key or s.correlation_key == correlation_key)
         ]
         rows.sort(key=lambda s: s.updated_at, reverse=True)
         return rows

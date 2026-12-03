@@ -73,6 +73,7 @@ from agent_runtime.core.ports import (
     TimerPort,
 )
 from agent_runtime.engine.closing import close_session
+from agent_runtime.engine.intake import adds_to_task, task_inbox, to_entrance
 from agent_runtime.engine.forwarding import (
     EventOrigin,
     ForwardStage,
@@ -588,6 +589,10 @@ class AgentWorker:
                             )
                             continue
 
+                        if session_ref is None and self._outlived(inbox_id, batch):
+                            completed_or_failed_ids.update(batch_ids)
+                            continue
+
                         try:
                             selected_executor = self._select_executor(inbox_id, batch, session_ref)
                         except AgentNotAllowed as exc:
@@ -915,6 +920,19 @@ class AgentWorker:
     def _named_session(self, event: Event) -> SessionRef | None:
         sid = event.payload.get("session_id") or event.session_id
         return self._sessions.get(sid) if isinstance(sid, str) and sid else None
+
+    def _outlived(self, inbox_id: str, batch: Sequence[Event]) -> bool:
+        # More of a task that ended before it ran: it is new work, so it goes to the main inbox for the Steward.
+        route = self._route(inbox_id)
+        if not task_inbox(route) or not all(adds_to_task(evt) for evt in batch):
+            return False
+        assert route is not None
+        for evt in batch:
+            self._queue_event(replace(to_entrance(evt, route.main_inbox), event_id=new_id("evt"),
+                                      external_id=f"outlived:{evt.event_id}", session_id=None, status="pending",
+                                      seq=None))
+        self._inbox.mark_done([evt.event_id for evt in batch])
+        return True
 
     def _belongs_elsewhere(self, inbox_id: str, event: Event) -> bool:
         # An event naming a session of another inbox, whose lease this worker does not hold. Settled here: only

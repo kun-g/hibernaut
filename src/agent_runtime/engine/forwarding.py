@@ -703,10 +703,21 @@ class ForwardStage:
                 continue
             try:
                 self._check_inbox("target_inbox", evt.inbox_id, self._crosses(evt.inbox_id))
+                self._check_still_free(evt)
             except ForwardRefused as exc:
                 self.staged.remove(evt)
                 dropped.append((evt, str(exc)))
         return dropped
+
+    def _check_still_free(self, evt: Event) -> None:
+        # A new task's inbox may have been taken since this Run checked it, by another Run opening the same one.
+        route = self.routes(evt.inbox_id) if self.routes is not None else None
+        if not task_inbox(route) or evt.payload.get("supplement") or self._crosses(evt.inbox_id):
+            return
+        held = self._held(evt.inbox_id, evt.correlation_key, besides=evt)
+        if held is not None:
+            raise ForwardRefused(f"'{evt.inbox_id}' was given task '{held}' meanwhile: send this again, to an inbox "
+                                 "of its own")
 
     def from_person(self) -> bool:
         events = self.events()
@@ -747,20 +758,29 @@ class ForwardStage:
             evt.inbox_id == target and evt.correlation_key == key for evt in (*self.queued(target), *self.staged)
         )
 
+    def _held(self, target: str, key: str | None, besides: Event | None = None) -> str | None:
+        # Another task the inbox holds: an open session, or work queued or staged there, under another key.
+        held = (s.correlation_key or s.session_id for status in ("active", "suspended")
+                for s in self.sessions.list_sessions(inbox_id=target, status=status) if s.correlation_key != key)
+        waiting = (evt.correlation_key or evt.external_id for evt in (*self.queued(target), *self.staged)
+                   if evt.inbox_id == target and evt is not besides and evt.correlation_key != key)
+        return next(held, None) or next(waiting, None)
+
     def _check_new_task(self, target: str, key: str | None) -> None:
         # One task per inbox: new work opens an inbox of its own; what belongs to the task an inbox holds goes back there.
         route = self.routes(target) if self.routes is not None else None
-        if not task_inbox(route) or (key is not None and self._holds(target, key)):
+        if not task_inbox(route):
+            return
+        # The key it is queued under: a second piece of this Run for the same inbox gets one of its own.
+        key = self._distinct(target, key)
+        if key is not None and self._holds(target, key):
             return
         if role_queue(target, route):
             raise ForwardRefused(
                 f"'{target}' is a role's standing queue and takes no new task: open an inbox of its own for it, "
                 f"'{target}:<slug>', or add to an open task there with continues"
             )
-        held = next((s.correlation_key or s.session_id for status in ("active", "suspended")
-                     for s in self.sessions.list_sessions(inbox_id=target, status=status)), None) or next(
-            (evt.correlation_key or evt.external_id for evt in (*self.queued(target), *self.staged)
-             if evt.inbox_id == target), None)
+        held = self._held(target, key)
         if held is not None:
             raise ForwardRefused(
                 f"'{target}' holds task '{held}' already: open an inbox of its own for new work, or add to that task "
@@ -868,6 +888,9 @@ class ForwardStage:
             task = spec.task_key if spec is not None else None
             waiting = task
             key = added or self._key(target, agent, task or root)
+            if key is None and target != self.inbox_id and task_inbox(self.routes(target) if self.routes else None):
+                # A task with no key of its own could be neither found nor added to: it is known by its first event.
+                key = external_id
         if passing and spec is not None:
             waiting = spec.return_key
         if target == self.inbox_id and self.work_key:
