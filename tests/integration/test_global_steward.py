@@ -522,6 +522,19 @@ class EndToEndTests(ChatCase):
         self.assertEqual([e.inbox_id for e in self.events("agent:development_question")], [ASH])
         self.assertIn("沿用现有目录", self.launches()[-1]["prompt"])
 
+    async def test_an_operator_task_without_a_dispatcher_asks_the_project_steward_first(self) -> None:
+        # Posted straight to a task inbox (as Ash's dispatches and tests are): no forward chain, no question_to.
+        daemon = self.open()
+        self.set_plan([{"output": {"action": "answer", "category": "派单范围内", "message": "沿用现有目录。"}}],
+                      [{"output": {"status": "needs_input", "decision": DECISION, "question": "沿用现有目录吗？",
+                                   "summary": "", "test_evidence": "", "change_kind": "fix", "change_rationale": "x"}}, WORK])
+        daemon.handler.ingest(inbox_id="proj:b:sde", source="webhook", external_id="direct-task",
+                              correlation_key="direct-task", payload={"text": "读取文件"})
+        await self.drain()
+        self.assertEqual([e.inbox_id for e in self.events("agent:development_question")], ["proj:b"])
+        self.assertIn("沿用现有目录", self.launches()[-1]["prompt"])
+        self.assertEqual(self.messages("approval_request"), [])
+
     async def test_an_approval_of_the_project_goes_where_approvals_go(self) -> None:
         task = "升级文件读取权限"
         self.set_plan([{"calls": [forward("proj:a", task)]}, {"output": {"action": "escalate", "category": "改需求", "message": "已查到原需求只允许读取指定目录。", "recommendation": "拒绝"}}], [{"output": {

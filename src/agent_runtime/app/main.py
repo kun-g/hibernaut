@@ -175,7 +175,7 @@ from agent_runtime.app.ops_tools import DokployProxyClient, DokployTools
 from agent_runtime.app.release_tools import ReleaseTagTools
 from agent_runtime.app.repo_tools import DriveSources, RepoCreator
 from agent_runtime.app.system_tools import RuntimeStatus, SystemToolbox
-from agent_runtime.core.models import Event, InboxBinding, InboxRoute, NewEventPolicy
+from agent_runtime.core.models import Event, InboxBinding, InboxRoute, NewEventPolicy, SessionRef
 from agent_runtime.core.ports import ChannelPort, ExecutorPort, OutboxPort, RunCapabilities
 from agent_runtime.engine import (
     AgentWorker,
@@ -184,7 +184,7 @@ from agent_runtime.engine import (
     RunReport,
     TimerScheduler,
 )
-from agent_runtime.engine.worker import ExecutorFailed
+from agent_runtime.engine.worker import ExecutorFailed, dispatcher_question
 from agent_runtime.adapters.executor_cli.role_skills import canonical_role
 from agent_runtime.adapters.executor_cli.sde import SDE_ROLE
 from agent_runtime.adapters.ledger_bridge import RunLedger
@@ -1490,9 +1490,48 @@ def build_daemon_from_config(
             assert daemon.mcp_server is not None
             return daemon.mcp_server.call_tool(name, args)
 
+        def _consult(session: SessionRef, brief: str, question: str) -> tuple[str, str] | None:
+            # The consultation a new stuck approval gets (AgentWorker._dispatcher_question), for one that never had it.
+            request = session.pending_request_id or ""
+            spec = session.forward
+            # Whatever the routes say now, one already asked stays with whoever has it.
+            before = daemon.inbox.consultation(request)
+            if before is not None and before[0] == "open":
+                return before[1], "queued"
+            if before is not None:
+                if daemon.outbox.approval_card(request) is None:
+                    # Consulted when it suspended, so it never had a card: the person gets one where the task answers.
+                    daemon.outbox.enqueue(session.inbox_id, f"[sde] 派活方处理过，仍卡着：{question}\n批准或拒绝。", {
+                        "kind": "approval_request", "outcome_kind": "suspend", "request_id": request,
+                        "approval_request_id": request, "session_id": session.session_id,
+                        **({"correlation_key": session.correlation_key} if session.correlation_key else {}),
+                        **({key: value for key, value in (("reply_channel", spec.reply_channel),
+                                                          ("reply_target", spec.reply_target)) if value}
+                           if spec else {}),
+                    })
+                return before[1], "answered"
+            parents = list(spec.question_parents) if spec else []
+            if spec is not None and spec.forwarded_from and not parents:
+                # Forwarded before question_parents were kept: which session dispatched it is not known for sure.
+                return None
+            asked = dispatcher_question(
+                session.inbox_id, session.executor_id or "",
+                {"request": session.pending_request_id, "asker": session.session_id, "brief": brief,
+                 "question": question, "findings": "", "parents": parents},
+                sessions=daemon.sessions, permissions=gate(session.inbox_id, session.executor_id), routes=_route,
+                named=spec.question_inbox if spec else None, fallback=True,
+            )
+            if asked is None:
+                return None
+            _, duplicate = daemon.inbox.append(asked)
+            if not duplicate:
+                daemon.pool.wake(asked.inbox_id)
+            return asked.inbox_id, "sent"
+
         look_around_triage = LookAroundTriage(
             workspaces=daemon.workspaces, deliveries=deliveries, sessions=daemon.sessions,
             target_for=lambda record: _sweep_target(record), activity=usage.activity, call=_operator_tool,
+            consult=_consult, card=daemon.outbox.approval_card,
         )
         report_at = config.collaboration.look_around_report_at
         look_around_report = (
@@ -1815,7 +1854,7 @@ def build_daemon_from_config(
                 return None
             # The pilot inbox offers its own executor and no other, whatever binding covers it when the route is off.
             if project is not None:
-                route = project.route(inbox_id)
+                route = project.route(inbox_id, config.runtime.default_agent)
             else:
                 bound = config.runtime.workdir_binding(inbox_id)
                 route = replace(bound.route(), forward_to=targets.allowed(inbox_id, bound.forward_to)) if (
