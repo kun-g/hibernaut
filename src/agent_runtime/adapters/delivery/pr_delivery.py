@@ -704,14 +704,6 @@ class PRDelivery:
     ) -> bool:
         # True once this attempt passed the open_pr gate; rec.state then says whether a PR is open or merged.
         cfg = self._config
-        if req.change_kind not in BUMP_FOR_KIND:
-            raise _Problem(f"unknown change kind {req.change_kind!r} (expected {', '.join(CHANGE_KINDS)})",
-                           "准备交付时无法识别改动类型")
-        rec.change_kind, rec.bump = req.change_kind, BUMP_FOR_KIND[req.change_kind]
-        if not cfg.open_pr:
-            rec.notes.append("not pushed: this project does not authorize opening pull requests "
-                             "(delivery.open_pr = false)")
-            return False
         if not self.open_pr(req, rec, permissions=permissions, approved=approved, is_interrupted=is_interrupted):
             return False
         if rec.state != "pr_open":
@@ -731,6 +723,14 @@ class PRDelivery:
         # Merges the latest base in, sets the version, runs the checks, pushes without force, opens or reuses the PR
         # and confirms GitHub reports the pushed head. Gate: the permission table's tier for delivery.open_pr. False
         # when the gate stops it; rec says why.
+        if req.change_kind not in BUMP_FOR_KIND:
+            raise _Problem(f"unknown change kind {req.change_kind!r} (expected {', '.join(CHANGE_KINDS)})",
+                           "准备交付时无法识别改动类型")
+        rec.change_kind, rec.bump = req.change_kind, BUMP_FOR_KIND[req.change_kind]
+        if not self._config.open_pr:
+            rec.notes.append("not pushed: this project does not authorize opening pull requests "
+                             "(delivery.open_pr = false)")
+            return False
         if not self._gate(OPEN_PR_TOOL, req, rec, permissions, approved):
             return False
         if rec.pushed_sha and self._merged_elsewhere(req, rec):
@@ -753,6 +753,17 @@ class PRDelivery:
         # Waits for the CI of the PR's head: "passed" (recorded in ci_passed_sha, which merge requires) or "stale"
         # (the PR must be brought up to its base first). A failure goes back to the developer, a wait that needs a
         # GitHub event raises DeliveryWaiting, a timeout is a problem to approve.
+        # A pass counts only for the head GitHub was confirmed to show (open_pr's last step).
+        if not rec.head_sha or rec.verified_sha != rec.head_sha:
+            rec.ci_passed_sha = ""
+            raise _Problem(f"PR #{rec.pr_number} is not confirmed at {rec.head_sha[:12] or '(no head)'}; open_pr first",
+                           "等待 CI 前，PR 的提交还没有核对")
+        return self._ci(req, rec, is_interrupted)
+
+    def _ci(self, req: DeliveryRequest, rec: DeliveryRecord, is_interrupted: Callable[[], bool]) -> CIResult:
+        # wait_ci without its precondition, for the delivery's own loop, which confirms the head right before. A pass
+        # counts only until the next wait: a later failure on the same head withdraws it.
+        rec.ci_passed_sha = ""
         ci = self._wait_for_ci(req, rec, req.workdir, is_interrupted)
         if ci == "passed":
             rec.ci_passed_sha = rec.head_sha
@@ -767,12 +778,19 @@ class PRDelivery:
         # decision. "held": a gate stopped it (rec says which); "moved": the base moved or conflicts, so the PR must
         # be brought up to date (open_pr) and its CI waited for again.
         cfg, cwd = self._config, req.workdir
+        if not cfg.auto_merge:
+            self._hold(rec, "other", "this project does not authorize merging (delivery.auto_merge = false)")
+            return "held"
         if not self._merge_gates(req, rec, permissions, approved):
             return "held"
-        if not rec.head_sha or rec.ci_passed_sha != rec.head_sha:
+        if not rec.head_sha or rec.ci_passed_sha != rec.head_sha or rec.verified_sha != rec.head_sha:
             self._hold(rec, "ci", f"merging needs CI passed on the PR head {rec.head_sha[:12] or '(none)'}")
             return "held"
-        if rec.wait_id and rec.review_decision in ("REVIEW_REQUIRED", "CHANGES_REQUESTED"):
+        if rec.review_decision in ("REVIEW_REQUIRED", "CHANGES_REQUESTED"):
+            if not rec.wait_id:
+                # Nothing would wake a wait for GitHub's review: stop here instead of asking GitHub to merge.
+                self._hold(rec, "other", f"PR #{rec.pr_number} review: {rec.review_decision}")
+                return "held"
             remaining = self._deadline(req, rec) - self._clock()
             reason = f"PR #{rec.pr_number} review: {rec.review_decision}"
             if remaining <= 0:
@@ -1254,7 +1272,7 @@ class PRDelivery:
         if not self._merge_gates(req, rec, permissions, approved):
             return
         while rec.base_moves < _MAX_MAIN_MOVES:
-            if self.wait_ci(req, rec, is_interrupted=is_interrupted) == "passed":
+            if self._ci(req, rec, is_interrupted) == "passed":
                 if self.merge(req, rec, permissions=permissions, approved=approved) != "moved":
                     return
             else:

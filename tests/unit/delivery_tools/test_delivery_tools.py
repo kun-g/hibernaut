@@ -1,6 +1,6 @@
 # The delivery steps as tools (open_pr, wait_ci, merge): each holds its own gates, so a call out of order or without
-# the grant does nothing. merge needs a passing review, CI passed on the PR head and the permission table's tier;
-# open_pr needs its tier.
+# the grant does nothing. merge needs the project's grant, a passing review, CI passed on the confirmed PR head and the
+# permission table's tier; open_pr needs the project's grant and its tier.
 from __future__ import annotations
 
 import contextlib
@@ -29,6 +29,8 @@ class Tools:
     git: Mock
     record: DeliveryRecord
     request: DeliveryRequest
+    # What gh pr checks reports.
+    checks: list[dict[str, str]]
 
     def merge(self, gate: PermissionPort, *, review: str = "pass", approved: frozenset[str] = frozenset()) -> str:
         return self.delivery.merge(dataclasses.replace(self.request, review=review), self.record, permissions=gate,
@@ -49,18 +51,20 @@ def gate(tier: str | None, tool: str = "delivery.merge") -> PermissionPort:
 
 
 @pytest.fixture
-def tools() -> Tools:
-    delivery = PRDelivery(DeliveryConfig(repo="o/demo", open_pr=True, auto_merge=True), Mock(), env={})
-    record = DeliveryRecord(state="pr_open", branch="hb/t", head_sha=HEAD, pushed_sha=HEAD, base_sha=BASE,
-                            pr_number=7, pr_url="https://github.example/o/demo/pull/7")
-    request = DeliveryRequest(work_key="task:t", workdir=Path("repo"), title="t", summary="s", test_evidence="e",
+def tools(request: pytest.FixtureRequest) -> Any:
+    grants = getattr(request, "param", {"open_pr": True, "auto_merge": True})
+    delivery = PRDelivery(DeliveryConfig(repo="o/demo", **grants), Mock(), env={})
+    record = DeliveryRecord(state="pr_open", branch="hb/t", head_sha=HEAD, pushed_sha=HEAD, verified_sha=HEAD,
+                            base_sha=BASE, pr_number=7, pr_url="https://github.example/o/demo/pull/7")
+    checks = [{"name": "gates", "bucket": "pass"}]
+    req = DeliveryRequest(work_key="task:t", workdir=Path("repo"), title="t", summary="s", test_evidence="e",
                               change_kind="fix", rationale="r", review="pass")
 
     def gh(_cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
         if args[:2] == ("pr", "view"):
             return subprocess.CompletedProcess([], 0, json.dumps({"state": "MERGED", "mergeCommit": {"oid": "c" * 40}}), "")
         if args[:2] == ("pr", "checks"):
-            return subprocess.CompletedProcess([], 0, json.dumps([{"name": "gates", "bucket": "pass"}]), "")
+            return subprocess.CompletedProcess([], 0, json.dumps(checks), "")
         return subprocess.CompletedProcess([], 0, "", "")
 
     with (patch.object(delivery, "_gh", side_effect=gh) as gh_mock,
@@ -68,7 +72,7 @@ def tools() -> Tools:
           patch.object(delivery, "_conflicting", return_value=False),
           patch.object(delivery, "_fetch_base", return_value=BASE),
           patch.object(delivery, "_repo_lock", return_value=contextlib.nullcontext())):
-        yield Tools(delivery, gh_mock, git_mock, record, request)
+        yield Tools(delivery, gh_mock, git_mock, record, req, checks)
 
 
 def test_merge_refuses_without_a_passing_review(tools: Tools) -> None:
@@ -115,3 +119,36 @@ def test_open_pr_is_held_by_its_tier_before_anything_is_pushed(tools: Tools) -> 
     assert "delivery.open_pr blocked" in tools.record.notes[-1]
     tools.git.assert_not_called()
     assert tools.gh.call_args_list == []
+
+
+@pytest.mark.parametrize("tools", [{"open_pr": False, "auto_merge": False}], indirect=True)
+def test_a_project_that_grants_neither_step_gets_neither_from_a_direct_call(tools: Tools) -> None:
+    assert not tools.delivery.open_pr(tools.request, tools.record, permissions=gate("allow", "delivery.open_pr"))
+    assert "delivery.open_pr = false" in tools.record.notes[-1]
+    tools.record.ci_passed_sha = HEAD
+    assert tools.merge(gate("allow")) == "held"
+    assert "delivery.auto_merge = false" in tools.record.merge_hold_detail
+    assert tools.gh.call_args_list == [] and tools.record.state == "pr_open"
+
+
+def test_a_pass_counts_only_until_a_later_failure_and_only_for_the_confirmed_head(tools: Tools) -> None:
+    assert tools.delivery.wait_ci(tools.request, tools.record) == "passed"
+    tools.checks[:] = [{"name": "gates", "bucket": "fail", "link": "https://github.example/run/1"}]
+    with (patch.object(tools.delivery, "_rerun", return_value=False),
+          patch.object(tools.delivery, "_ci_failure", return_value={"kind": "ci"}),
+          pytest.raises(Exception, match="CI failed")):
+        tools.delivery.wait_ci(tools.request, tools.record)
+    assert tools.record.ci_passed_sha == ""
+    assert tools.merge(gate("allow")) == "held" and tools.merge_calls() == []
+    # A head the PR was never confirmed at gets no CI credit.
+    tools.checks[:] = [{"name": "gates", "bucket": "pass"}]
+    tools.record.head_sha = "e" * 40
+    with pytest.raises(Exception, match="not confirmed"):
+        tools.delivery.wait_ci(tools.request, tools.record)
+    assert tools.record.ci_passed_sha == ""
+
+
+def test_a_github_review_hold_without_a_wait_stops_before_merging(tools: Tools) -> None:
+    tools.record.ci_passed_sha, tools.record.review_decision = HEAD, "CHANGES_REQUESTED"
+    assert tools.merge(gate("allow")) == "held"
+    assert "CHANGES_REQUESTED" in tools.record.merge_hold_detail and tools.merge_calls() == []
