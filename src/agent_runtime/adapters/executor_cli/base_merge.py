@@ -65,6 +65,16 @@ def _full_name(workdir: Path, ref: str) -> str:
     return _run(workdir, "rev-parse", "--symbolic-full-name", "--verify", "--quiet", ref).stdout.decode().strip()
 
 
+def plain_descendant(workdir: Path, ancestor: str, head: str) -> bool:
+    # head is ancestor or follows it through commits that merge nothing in.
+    if ancestor == head:
+        return True
+    if _run(workdir, "merge-base", "--is-ancestor", ancestor, head).returncode != 0:
+        return False
+    merges = _run(workdir, "rev-list", "--merges", "-n", "1", f"{ancestor}..{head}")
+    return merges.returncode == 0 and not merges.stdout.strip()
+
+
 def changed_paths(workdir: Path, before: str, after: str) -> list[str]:
     # Both names of a renamed file count as changed.
     return git_paths(workdir, "diff", "--name-only", "--no-relative", "--no-renames", "-z", before, after)

@@ -28,6 +28,12 @@ BUMP_FOR_KIND: dict[str, Bump] = {"breaking": "major", "feature": "minor", "fix"
 MERGE_METHODS = (("squash", "squashMergeAllowed"), ("merge", "mergeCommitAllowed"), ("rebase", "rebaseMergeAllowed"))
 IssueLink = Literal["closes", "refs", "none"]
 ISSUE_LINKS: tuple[IssueLink, ...] = ("closes", "refs", "none")
+# Who calls the delivery tools: Hibernaut's code in its fixed order, or the developer session itself ("" = the sde
+# role's default, role.toml delivery).
+Driver = Literal["code", "agent"]
+DRIVERS: tuple[Driver, ...] = ("code", "agent")
+DELIVERY_TOOLS = ("open_pr", "wait_ci", "merge")
+ToolStatus = Literal["done", "held", "waiting", "passed", "stale", "moved", "merged", "problem"]
 _ISSUE_SOURCES = frozenset({"github:issue_poll", "github:issues", "github:issue_comment"})
 _REPO = r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+"
 _ISSUE_KEY = re.compile(rf"github:(?P<repo>{_REPO})#(?P<number>[1-9][0-9]*)")
@@ -105,6 +111,8 @@ class DeliveryConfig:
     delete_branch: bool = True
     # How a PR for a task from a GitHub Issue names that issue: closes it on merge, only refers to it, or neither.
     issue_link: IssueLink = "refs"
+    # Who calls open_pr, wait_ci and merge; "" leaves it to the sde role (role.toml delivery).
+    driver: Driver | Literal[""] = ""
 
 
 _DELIVERY_KEYS = frozenset(f.name for f in dataclasses.fields(DeliveryConfig)) - {"repo", "version_file"}
@@ -170,6 +178,9 @@ def parse_delivery(where: str, raw: object, *, repo: str) -> DeliveryConfig:
     issue_link = item.get("issue_link", d.issue_link)
     if not isinstance(issue_link, str) or issue_link not in ISSUE_LINKS:
         raise ValueError(f"{where}: issue_link must be one of {', '.join(ISSUE_LINKS)}, got {issue_link!r}")
+    driver = item.get("driver", d.driver)
+    if driver != d.driver and driver not in DRIVERS:
+        raise ValueError(f"{where}: driver must be one of {', '.join(DRIVERS)}, got {driver!r}")
     return DeliveryConfig(
         repo=repo,
         open_pr=open_pr,
@@ -188,6 +199,7 @@ def parse_delivery(where: str, raw: object, *, repo: str) -> DeliveryConfig:
         max_handbacks=_count(where, item, "max_handbacks", d.max_handbacks),
         delete_branch=_flag(where, item, "delete_branch", d.delete_branch),
         issue_link=issue_link,
+        driver=driver,
     )
 
 
@@ -613,6 +625,11 @@ class PRDelivery:
     def record(self, work_key: str) -> DeliveryRecord:
         return DeliveryRecord.from_dict(self._store.get(work_key))
 
+    def add_history(self, work_key: str, line: str) -> None:
+        rec = self.record(work_key)
+        rec.history.append(line)
+        self._store.save(work_key, rec.to_dict())
+
     def record_session(self, work_key: str, *, session_id: str, native_session_id: str, terminal: str) -> None:
         rec = self.record(work_key)
         rec.session_id, rec.native_session_id, rec.terminal = session_id, native_session_id, terminal
@@ -638,7 +655,8 @@ class PRDelivery:
             gaps.append("the required checks have not passed on the pushed commit")
         return gaps
 
-    def instructions(self) -> str:
+    def instructions(self, *, agent: bool = False) -> str:
+        # agent: the developer session calls the delivery tools itself (driver "agent").
         cfg = self._config
         version = (
             f" and sets the version in {cfg.version_file} from your change_kind; do not edit the version yourself"
@@ -649,10 +667,26 @@ class PRDelivery:
                     "a pull request. Report change_kind and change_rationale for the whole change.")
         merge = ("merges it after the independent review and CI pass" if cfg.auto_merge
                  else "leaves merging to a person")
+        if agent:
+            merging = ("wait_ci waits for CI on the PR head and merge merges it" if cfg.auto_merge
+                       else "this project leaves merging to a person, so you only open the PR")
+            how = (
+                f"## Delivery\nAfter you report done and the review passes, Hibernaut gives you a delivery turn with "
+                f"the hibernaut_delivery tools: open_pr merges the latest {cfg.remote}/{cfg.base_branch} into this "
+                f"branch{version}, runs the repository checks, pushes the branch and opens the pull request; "
+                f"{merging}. Each tool holds its own gates (the passed review, CI on the current head, the "
+                "permission table) and says what stopped it. Until then commit your work; never push, open or merge "
+                "a pull request another way.\n"
+            )
+        else:
+            how = (
+                f"## Delivery\nAfter you report done (and the review passes), Hibernaut merges the latest "
+                f"{cfg.remote}/{cfg.base_branch} into this branch{version}, runs the repository checks, pushes the "
+                f"branch, opens the pull request and {merge}. Commit your work; do not push, open a pull request or "
+                "merge.\n"
+            )
         return (
-            f"## Delivery\nAfter you report done (and the review passes), Hibernaut merges the latest "
-            f"{cfg.remote}/{cfg.base_branch} into this branch{version}, runs the repository checks, pushes the branch, "
-            f"opens the pull request and {merge}. Commit your work; do not push, open a pull request or merge.\n"
+            how +
             "When the task asks you to report back on the pull request (for example the new head and the result), "
             "put that comment in pr_comment instead of the summary: Hibernaut posts it on the pull request once "
             "for each pushed head, after pushing, with the delivery's gh account, replacing {head_sha}, {pr_url}, "
@@ -729,11 +763,14 @@ class PRDelivery:
 
     def open_pr(
         self, req: DeliveryRequest, rec: DeliveryRecord, *, permissions: PermissionPort,
-        approved: frozenset[str] = frozenset(), is_interrupted: Callable[[], bool] = _never,
+        approved: frozenset[str] = frozenset(), is_interrupted: Callable[[], bool] = _never, exact: bool = False,
+        vet: Callable[[str, str], str] | None = None,
     ) -> bool:
         # Merges the latest base in, sets the version, runs the checks, pushes without force, opens or reuses the PR
         # and confirms GitHub reports the pushed head. Gate: the permission table's tier for delivery.open_pr. False
-        # when the gate stops it; rec says why.
+        # when the gate stops it; rec says why. exact: push the commit the checks ran on, refusing when the branch
+        # moved meanwhile (a developer session can commit while the checks run). vet(base_sha, commit): what it has
+        # beyond the passed review, "" when nothing; anything stops the push.
         if req.change_kind not in BUMP_FOR_KIND:
             raise _Problem(f"unknown change kind {req.change_kind!r} (expected {', '.join(CHANGE_KINDS)})",
                            "准备交付时无法识别改动类型")
@@ -753,7 +790,7 @@ class PRDelivery:
         else:
             rec.wait_id, rec.base_moves = "", 0
             self._prepare(req, rec, is_interrupted)
-            self._push(req, rec)
+            self._push(req, rec, exact=exact, vet=vet)
             self._open_pr(req, rec)
         self._confirm(req, rec)
         return True
@@ -837,6 +874,101 @@ class PRDelivery:
             rec.verified_sha = rec.pushed_sha
             rec.history.append(f"PR #{rec.pr_number} merged as {rec.merge_sha[:12]}")
             return "merged"
+
+    def run_tool(
+        self,
+        name: str,
+        req: DeliveryRequest,
+        *,
+        permissions: PermissionPort,
+        approved: frozenset[str] = frozenset(),
+        is_interrupted: Callable[[], bool] = _never,
+        should_detach: Callable[[], bool] = _never,
+        vet: Callable[[str, str], str] | None = None,
+    ) -> tuple[ToolStatus, DeliveryWaiting | None]:
+        # One delivery tool called by the developer session (driver "agent"), with deliver()'s bookkeeping: the record
+        # is loaded and saved around the call, a problem is recorded on it, and a wait comes back instead of blocking.
+        # The gates are the tools' own; wait_ci also passes the merge gates first, as the code order asks for the
+        # merge approval before waiting for CI.
+        if name not in DELIVERY_TOOLS:
+            raise ValueError(f"unknown delivery tool {name!r} (expected {', '.join(DELIVERY_TOOLS)})")
+        rec = self.record(req.work_key)
+        if rec.state == "abandoned":
+            rec = DeliveryRecord(history=rec.history)
+
+        def stop() -> bool:
+            if should_detach():
+                raise DeliveryDetached("delivery stopped at a checkpoint: the process is stopping")
+            return is_interrupted()
+
+        rec.notes, rec.problem, rec.approval, rec.handback = [], "", "", {}
+        rec.merge_hold, rec.merge_hold_detail = "", ""
+        rec.problem_summary, rec.transient = "", False
+        status: ToolStatus = "done"
+        already = rec.state == "merged"
+        try:
+            # A stop that came before the call holds even for a step (merge) that never looks at it.
+            self._checkpoint(stop)
+            if already:
+                rec.notes.append("already merged; nothing to do")
+                status = "merged"
+            elif name == "open_pr":
+                rec.comment = ""
+                rec.attempts += 1
+                if not self.open_pr(req, rec, permissions=permissions, approved=approved, is_interrupted=stop,
+                                    exact=True, vet=vet):
+                    status = "held"
+                else:
+                    self._post_comment(req, rec, should_detach)
+                    status = "merged" if rec.state == "merged" else "done"
+            elif name == "wait_ci":
+                if not self._config.auto_merge:
+                    self._hold(rec, "other", "this project does not authorize merging (delivery.auto_merge = false), "
+                                             "so there is no CI to wait for")
+                    status = "held"
+                elif not self._merge_gates(req, rec, permissions, approved):
+                    status = "held"
+                elif self._ahead_of_pr(req, rec):
+                    status = "moved"
+                else:
+                    if rec.state == "pr_open" and rec.head_sha and rec.verified_sha == rec.head_sha:
+                        # GitHub must still show the head, and the wait be registered for this session.
+                        self._confirm(req, rec)
+                    status = self.wait_ci(req, rec, is_interrupted=stop)
+            elif self._ahead_of_pr(req, rec):
+                status = "moved"
+            else:
+                status = self.merge(req, rec, permissions=permissions, approved=approved)
+            if status == "merged" and not already:
+                self._delete_remote_branch(req, rec)
+            if status in ("merged", "held"):
+                # Nothing waits any more: a later PR event must not wake this session.
+                rec.wait_id = ""
+        except DeliveryWaiting as wait:
+            return "waiting", wait
+        except _Problem as exc:
+            rec.wait_id = ""
+            rec.problem, rec.problem_summary = str(exc), exc.summary
+            rec.transient = isinstance(exc, _TransientRemoteError)
+            if isinstance(exc, _Handback):
+                rec.handback = exc.detail
+            status = "problem"
+        finally:
+            self._store.save(req.work_key, rec.to_dict())
+        return status, None
+
+    def _local_head(self, req: DeliveryRequest) -> str:
+        return self._git(req.workdir, "rev-parse", "HEAD").stdout.strip()
+
+    def _ahead_of_pr(self, req: DeliveryRequest, rec: DeliveryRecord) -> bool:
+        # The branch gained commits after the PR was pushed: CI and a merge of the PR would be for the older head.
+        if rec.state != "pr_open" or not rec.head_sha:
+            return False
+        head = self._local_head(req)
+        if head == rec.head_sha:
+            return False
+        rec.notes.append(f"the branch is at {head[:12]}, past the PR head {rec.head_sha[:12]}; open_pr publishes it")
+        return True
 
     def outcome(self, rec: DeliveryRecord) -> DeliveryOutcome:
         # What the Outbox shows a person: an authorized merge that did not happen always names a reason.
@@ -1120,12 +1252,23 @@ class PRDelivery:
 
     # --- push and PR ---
 
-    def _push(self, req: DeliveryRequest, rec: DeliveryRecord) -> None:
+    def _push(
+        self, req: DeliveryRequest, rec: DeliveryRecord, *, exact: bool = False,
+        vet: Callable[[str, str], str] | None = None,
+    ) -> None:
         cfg, cwd = self._config, req.workdir
+        if exact and self._local_head(req) != rec.head_sha:
+            raise _Problem(f"the branch moved from {rec.head_sha[:12]} while the checks ran; nothing was pushed",
+                           "检查运行期间分支有了新提交，未推送")
+        unseen = vet(rec.base_sha, rec.head_sha) if vet is not None else ""
+        if unseen:
+            raise _Problem(f"the branch has changes the passed review has not seen ({unseen}); nothing was pushed",
+                           "分支上有评审没看过的改动，未推送")
         listed = self._git(cwd, "ls-remote", cfg.remote, f"refs/heads/{rec.branch}").stdout.split()
         if (listed[0] if listed else "") != rec.head_sha:
             # Never forced: a branch that gained commits elsewhere is reported instead of overwritten.
-            proc = self._git(cwd, "push", "--quiet", cfg.remote, f"HEAD:refs/heads/{rec.branch}", check=False)
+            source = rec.head_sha if exact else "HEAD"
+            proc = self._git(cwd, "push", "--quiet", cfg.remote, f"{source}:refs/heads/{rec.branch}", check=False)
             if proc.returncode != 0:
                 raise _remote_problem(f"push of {rec.branch} to {cfg.remote} was rejected", proc)
         rec.pushed_sha = rec.head_sha
