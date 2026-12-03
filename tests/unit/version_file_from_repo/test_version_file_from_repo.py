@@ -30,6 +30,7 @@ def write(root: Path, files: dict[str, str]) -> Path:
     ({"pyproject.toml": '[project]\nversion = "1.2.3"\n'}, ""),
     ({"pyproject.toml": "not toml ["}, ""),
     ({"go.mod": "module x\n"}, ""),
+    ({"pyproject.toml": SRC_LAYOUT.replace("pkg.__version__", "pkg.VERSION"), "src/pkg/__init__.py": ""}, ""),
     ({"pyproject.toml": SRC_LAYOUT.replace('"src"', '"../out"'), "src/pkg/__init__.py": ""}, ""),
 ])
 def test_the_version_file_is_where_the_projects_pyproject_says(tmp_path: Path, files: dict[str, str],
@@ -40,6 +41,14 @@ def test_the_version_file_is_where_the_projects_pyproject_says(tmp_path: Path, f
 def test_the_loaded_project_reads_it_from_its_checkout(tmp_path: Path) -> None:
     checkout = write(tmp_path, {"pyproject.toml": SRC_LAYOUT, "src/pkg/__init__.py": '__version__ = "1.2.3"\n'})
     cfg = parse_config({"projects": {"p": {"repo": "o/r", "checkout": str(checkout), "delivery": {"open_pr": True}}}})
+    delivery = cfg.projects["p"].delivery
+    assert delivery is not None and delivery.version_file == "src/pkg/__init__.py"
+
+
+def test_a_checkout_under_home_is_read_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    write(tmp_path, {"repo/pyproject.toml": SRC_LAYOUT, "repo/src/pkg/__init__.py": '__version__ = "1.2.3"\n'})
+    cfg = parse_config({"projects": {"p": {"repo": "o/r", "checkout": "~/repo", "delivery": {"open_pr": True}}}})
     delivery = cfg.projects["p"].delivery
     assert delivery is not None and delivery.version_file == "src/pkg/__init__.py"
 

@@ -2062,7 +2062,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
         )
         checkout = _project_checkout(str(name), item, repo)
         if delivery is not None:
-            delivery = dataclasses.replace(delivery, version_file=version_file_of(Path(checkout)))
+            delivery = dataclasses.replace(delivery, version_file=version_file_of(Path(checkout).expanduser()))
         release = parse_release(f"projects.{name}.release", item["release"]) if "release" in item else None
         if release is not None and delivery is None:
             raise ValueError(f"projects.{name}.release needs [projects.{name}.delivery]: its git_command and "

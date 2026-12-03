@@ -205,7 +205,8 @@ def version_file_of(checkout: Path) -> str:
     st = cast(dict[str, Any], setuptools)
     version: object = st.get("dynamic", {}).get("version") if isinstance(st.get("dynamic"), dict) else None
     attr = cast(dict[str, Any], version).get("attr") if isinstance(version, dict) else None
-    if not isinstance(attr, str) or "." not in attr:
+    # The bump rewrites a `__version__ = "X.Y.Z"` line, so another attribute name is not a version file it can bump.
+    if not isinstance(attr, str) or not attr.endswith(".__version__"):
         return ""
     module = PurePosixPath(*attr.rsplit(".", 1)[0].split("."))
     find: object = st.get("packages", {}).get("find", {}) if isinstance(st.get("packages"), dict) else {}
