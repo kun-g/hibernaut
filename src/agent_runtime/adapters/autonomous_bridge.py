@@ -12,7 +12,7 @@ from agent_runtime.adapters.autonomous_protocol import (
     deserialize_outcome,
     pack_envelope,
 )
-from agent_runtime.adapters.executor_cli.process import task_reply_route, task_work_key
+from agent_runtime.adapters.executor_cli.process import target_events, task_reply_route, task_work_key
 from agent_runtime.adapters.runner_bridge import (
     Grant,
     ToolPolicy,
@@ -47,6 +47,7 @@ from runner.registry import AffinityBusyError, NoEligibleRunnerError, NodeAffini
 from runner.transport.relay_hub import RunnerConnectionLostError, RunnerRelayHub
 
 _DEFAULT_NAMESPACE = "hb"
+HANDOVER_SOURCE = "hb:handover"
 _DEFAULT_NODE_WAIT_RETRY_SECONDS = 300
 
 
@@ -87,6 +88,31 @@ def _answers(events: Sequence[Event], request_id: str | None) -> list[Event]:
 class PreviousOwner(Protocol):
     def owns_checkpoint(self, checkpoint: str | None) -> bool: ...
     def previous_owner(self, session: SessionRef, thin: Any) -> ExecutorPort: ...
+    # What a node needs to know about a finished task this host's session ran: where its work was.
+    def handover(self, session: SessionRef) -> str: ...
+
+
+def _brings_a_task(events: Sequence[Event]) -> bool:
+    # The note goes only with a message that has something to do: added to a bare comment it would start a task.
+    return any(isinstance(e.payload.get(k), str) and str(e.payload.get(k)).strip()
+               for e in target_events(events) for k in ("requirements", "text", "title", "body"))
+
+
+def _handover_event(events: Sequence[Event], session: SessionRef, executor_id: str, details: str) -> Event:
+    lines = [
+        "## Moved from the control host",
+        f"This task began in a {executor_id} session on the control host"
+        + (f" (CLI session {session.executor_session_id})" if session.executor_session_id else "")
+        + f". {executor_id} now runs only on runner nodes, so the task goes on here in a new session: the earlier "
+        "conversation did not come along. If the message refers to something you cannot see, say so in your reply "
+        "rather than guess.",
+    ]
+    if details:
+        lines.append(details)
+    first = events[0]
+    return Event(inbox_id=first.inbox_id, source=HANDOVER_SOURCE, external_id=f"handover:{session.session_id}",
+                 payload={"text": "\n\n".join(lines)}, session_id=session.session_id,
+                 correlation_key=first.correlation_key)
 
 
 class AutonomousRunnerBridge:
@@ -155,11 +181,25 @@ class AutonomousRunnerBridge:
                 checkpoint = None
                 session = replace(session, executor_id=self._executor_id, executor_session_id=None,
                                   checkpoint=None, pending_request_id=None, status="active")
+        handover: Event | None = None
+        moved = False
         if session and checkpoint is None and (session.checkpoint or session.executor_session_id):
             native = session.executor_session_id or ""
             if not session.checkpoint and native.startswith("autonomous:"):
                 session = replace(session, executor_session_id=native.removeprefix("autonomous:"))
+            elif not session.checkpoint and not session.pending_request_id and session.status != "suspended":
+                # A finished task this host ran before the executor moved to nodes: the host no longer runs it, so
+                # the next message goes on in a new session on a node, told what the old one left behind.
+                if _brings_a_task(events):
+                    details = self._legacy.handover(session) if self._legacy is not None else ""
+                    handover = _handover_event(events, session, self._executor_id, details)
+                # A no-op event (a bare comment) leaves the host's ID in place, so the handover still comes with
+                # the first message that brings work.
+                moved = handover is not None
+                session = replace(session, executor_session_id=None, status="active")
             elif self._legacy is not None:
+                # A task suspended mid-way keeps its owner, which knows what the open request and stage mean: delivery
+                # and decisions stay on this host, development turns of a writable node go back to it.
                 return await self._legacy.previous_owner(session, self._thin).execute(events, session, caps)
             elif self._local is not None:
                 return await self._local.execute(events, session, caps)
@@ -183,7 +223,8 @@ class AutonomousRunnerBridge:
             inner_checkpoint = session.checkpoint
             pending_req_id = session.pending_request_id
 
-        forward_events = list(events)
+        # Appended: the task's own first event still names its work_key and route.
+        forward_events = [*events, handover] if handover is not None else list(events)
         answering_defer = checkpoint and checkpoint.deferred_key and _answers(events, pending_req_id)
         if checkpoint and checkpoint.pending_events and (checkpoint.waiting_node or answering_defer):
             # The worker settled the input batch on Suspend. A node-wait wake only retries that batch.
@@ -250,7 +291,8 @@ class AutonomousRunnerBridge:
                 return checkpoint.deferred_id, checkpoint.deferred_key
             return None, None
 
-        def wait_for_node(owner: str | None, unconfirmed: str | None = None) -> Suspend:
+        def wait_for_node(owner: str | None, unconfirmed: str | None = None, *, offline: Sequence[str] = (),
+                          busy: Sequence[str] = ()) -> Suspend:
             deferred_id, key = deferred_call()
             wait_cp = AutonomousCheckpoint(
                 work_key=work_key,
@@ -263,13 +305,16 @@ class AutonomousRunnerBridge:
                 notice_route=notice_route,
                 waiting_node=True,
                 pending_events=tuple(forward_events),
+                offline_nodes=tuple(offline),
+                busy_nodes=tuple(busy),
             )
             return Suspend(
                 request_id=new_id(NODE_RECEIPT_REQUEST if unconfirmed else "node_wait"),
                 prompt="",
                 session_checkpoint=wait_cp.dump(),
                 session_id=session.session_id if session is not None else None,
-                executor_session_id=_tag_runner_suffix(inner_exec_sid, owner) if owner else inner_exec_sid,
+                executor_session_id=(_tag_runner_suffix(inner_exec_sid, owner) if owner else inner_exec_sid)
+                or ("" if moved else None),
                 resume_after_seconds=self._node_wait_retry,
             )
 
@@ -291,12 +336,19 @@ class AutonomousRunnerBridge:
         except (NodeAffinityOfflineError, AffinityBusyError, NoEligibleRunnerError, RunnerConnectionLostError) as exc:
             # Node offline or busy: wait via timer without firing an approval card or counting as failure.
             wait_runner = pinned_runner
+            offline: tuple[str, ...] = ()
+            busy: tuple[str, ...] = ()
             if isinstance(exc, NodeAffinityOfflineError):
                 wait_runner = exc.runner_id
+                offline = () if exc.online else (exc.runner_id,)
+                busy = (exc.runner_id,) if exc.busy else ()
             elif isinstance(exc, RunnerConnectionLostError):
                 wait_runner = exc.runner_id
                 uncertain = exc.run_id
-            return wait_for_node(wait_runner, uncertain)
+                offline = (exc.runner_id,) if exc.runner_id else ()
+            else:
+                offline, busy = exc.offline, exc.busy
+            return wait_for_node(wait_runner, uncertain, offline=offline, busy=busy)
 
         if interrupted or (res.status == "interrupted" and not uncertain):
             raise RunCancelled(res.error_summary or "autonomous run interrupted", telemetry=run_telemetry(res))
@@ -305,7 +357,8 @@ class AutonomousRunnerBridge:
             reason = (res.error_summary or "").partition(":")[0]
             if reason in ("workspace_busy", "slots_full"):
                 # The node refused before starting. Keep the approval and retry it on its owner.
-                return wait_for_node(res.runner_id if reason == "workspace_busy" else pinned_runner)
+                return wait_for_node(res.runner_id if reason == "workspace_busy" else pinned_runner,
+                                     busy=(res.runner_id,) if res.runner_id else ())
 
         so = res.structured_output
         if res.status != "succeeded" or not isinstance(so, Mapping) or AUTONOMOUS_OUTCOME_KEY not in so:
@@ -340,12 +393,18 @@ class AutonomousRunnerBridge:
             return replace(
                 outcome,
                 session_checkpoint=wrapped_cp.dump(),
-                executor_session_id=_tag_runner_suffix(outcome.executor_session_id, res.runner_id),
+                executor_session_id=_tag_runner_suffix(outcome.executor_session_id, res.runner_id) or ("" if moved else None),
                 telemetry=outcome.telemetry or RunTelemetry(runner_id=res.runner_id),
             )
 
         native = _tag_runner_suffix(outcome.executor_session_id, res.runner_id)
-        owned_native = f"autonomous:{native}" if native else None
+        if not native and checkpoint is not None and checkpoint.runner_id:
+            # A resumed node turn may end without an ID; the stored one (unprefixed while suspended) is the node's.
+            native = _tag_runner_suffix(checkpoint.inner_executor_session_id, checkpoint.runner_id)
+        # After a move "" records that nodes own the session even without a continuation, so the host's old CLI
+        # session ID is not kept in its place (the worker keeps the stored one when given None).
+        owned_native = (f"autonomous:{native}" if native
+                        else ("" if moved or checkpoint is not None else None))
         if isinstance(outcome, Emit):
             should_reclaim = outcome.close_session or (
                 outcome.delivery is not None and outcome.delivery.state in ("merged", "abandoned")

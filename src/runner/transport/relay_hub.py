@@ -133,6 +133,10 @@ class RunnerRelayHub:
         self._token = shared_token
         self._affinity = affinity
         self._registry = registry or NodeRegistry()
+        for caps in affinity.known_nodes():
+            # A node taken off [runner.nodes] could not connect again: it is no one to wait for.
+            if not self._nodes or caps.runner_id in self._nodes:
+                self._registry.remember(caps)
         self._router = RunnerRouter(self._registry, self._affinity)
         self._path = path
         self._auth_timeout = auth_timeout_seconds
@@ -178,6 +182,7 @@ class RunnerRelayHub:
         epoch = self._registry.next_epoch(caps.runner_id)
         self._local_daemons[caps.runner_id] = (epoch, daemon)
         self._registry.register(caps.runner_id, epoch, caps)
+        self._affinity.remember_node(caps)
         self._reconcile(caps, daemon.worktrees.list_ready_work_keys())
         if self.on_node_online is not None:
             self.on_node_online(caps.runner_id)
@@ -642,6 +647,7 @@ class RunnerRelayHub:
             )
             self._conns[runner_id] = conn
             self._registry.register(runner_id, epoch, caps)
+            self._affinity.remember_node(caps)
             ready_keys = hello.get("ready_work_keys")
             if isinstance(ready_keys, list):
                 self._reconcile(caps, cast(list[Mapping[str, str]], ready_keys))
