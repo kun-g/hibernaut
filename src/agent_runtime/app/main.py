@@ -175,7 +175,7 @@ from agent_runtime.app.ops_tools import DokployProxyClient, DokployTools
 from agent_runtime.app.release_tools import ReleaseTagTools
 from agent_runtime.app.repo_tools import DriveSources, RepoCreator
 from agent_runtime.app.system_tools import RuntimeStatus, SystemToolbox
-from agent_runtime.core.models import Event, InboxBinding, InboxRoute, NewEventPolicy
+from agent_runtime.core.models import Event, InboxBinding, InboxRoute, NewEventPolicy, SessionRef
 from agent_runtime.core.ports import ChannelPort, ExecutorPort, OutboxPort, RunCapabilities
 from agent_runtime.engine import (
     AgentWorker,
@@ -184,7 +184,7 @@ from agent_runtime.engine import (
     RunReport,
     TimerScheduler,
 )
-from agent_runtime.engine.worker import ExecutorFailed
+from agent_runtime.engine.worker import ExecutorFailed, dispatcher_question
 from agent_runtime.adapters.executor_cli.role_skills import canonical_role
 from agent_runtime.adapters.executor_cli.sde import SDE_ROLE
 from agent_runtime.adapters.ledger_bridge import RunLedger
@@ -1467,9 +1467,27 @@ def build_daemon_from_config(
             assert daemon.mcp_server is not None
             return daemon.mcp_server.call_tool(name, args)
 
+        def _consult(session: SessionRef, brief: str, question: str) -> tuple[str, bool] | None:
+            # The consultation a new stuck approval gets (AgentWorker._dispatcher_question), for one that never had it.
+            spec = session.forward
+            asked = dispatcher_question(
+                session.inbox_id, session.executor_id or "",
+                {"request": session.pending_request_id, "asker": session.session_id, "brief": brief,
+                 "question": question, "findings": "", "parents": list(spec.question_parents) if spec else []},
+                sessions=daemon.sessions, permissions=_permissions(config.runner), routes=_route,
+                named=spec.question_inbox if spec else None, fallback=True,
+            )
+            if asked is None:
+                return None
+            _, duplicate = daemon.inbox.append(asked)
+            if not duplicate:
+                daemon.pool.wake(asked.inbox_id)
+            return asked.inbox_id, duplicate
+
         look_around_triage = LookAroundTriage(
             workspaces=daemon.workspaces, deliveries=deliveries, sessions=daemon.sessions,
             target_for=lambda record: _sweep_target(record), activity=usage.activity, call=_operator_tool,
+            consult=_consult, card=daemon.outbox.approval_card,
         )
         report_at = config.collaboration.look_around_report_at
         look_around_report = (

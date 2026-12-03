@@ -178,7 +178,14 @@ class ProjectConfig:
 
     def route(self, inbox_id: str) -> InboxRoute:
         bound = next((b.binding for b in (*self.expert_bindings, *self.inbox_bindings) if b.rule.matches(inbox_id)), None)
-        return InboxRoute(project=self.name, binding=bound, has_bindings=bool(self.inbox_bindings))
+        return InboxRoute(project=self.name, binding=bound, has_bindings=bool(self.inbox_bindings),
+                          steward_inbox=self.inbox_id if self._steward_answers_main() else "")
+
+    def _steward_answers_main(self) -> bool:
+        main = next((b.binding for b in (*self.expert_bindings, *self.inbox_bindings) if b.rule.matches(self.inbox_id)),
+                    None)
+        name = main.default_agent if main is not None else self.default_agent
+        return any(a.name == name and a.role == STEWARD_ROLE for a in self.agents)
 
     @property
     def executor(self) -> str | None:

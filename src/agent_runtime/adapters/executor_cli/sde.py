@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from agent_runtime.adapters.autonomous_protocol import AutonomousCheckpoint
 from agent_runtime.adapters.delivery import (
     CHANGE_KINDS,
     DeliveryDetached,
@@ -443,14 +444,31 @@ def suspended_stage(checkpoint: str | None) -> tuple[str, str] | None:
     return (state.stage, state.reason) if state is not None else None
 
 
+def _developer_state(checkpoint: str | None) -> _State | None:
+    # A task on an autonomous node keeps the developer's checkpoint inside the node's wrapper.
+    wrapped = AutonomousCheckpoint.load(checkpoint)
+    return _State.load(wrapped.inner_checkpoint if wrapped is not None else checkpoint)
+
+
 def escalation(checkpoint: str | None) -> dict[str, Any] | None:
     # What a person is asked about an SDE approval a dispatcher escalated (or could not settle); None otherwise.
-    state = _State.load(checkpoint)
+    state = _developer_state(checkpoint)
     if state is None or not _escalated(state):
         return None
     recommendation = state.decision.get("recommendation", "") if state.stage == "needs_input" else state.recommendation
     return {"recommendation": recommendation, "urgent": state.urgent, "tried": list(state.triage_log),
             "title": _first_line(state.title or state.requirements), "why": _first_line(state.reason)}
+
+
+def unattended(checkpoint: str | None) -> dict[str, str] | None:
+    # An approval a dispatcher may settle that no dispatcher has taken up yet: one suspended before stuck approvals
+    # went to dispatchers (12-02), or one whose task had none to go to. The look-around hands it over.
+    state = _developer_state(checkpoint)
+    if state is None or not _for_dispatcher(state) or _escalated(state) or state.reason.startswith(WAIT_IDLE):
+        return None
+    recommendation = state.decision.get("recommendation", "") if state.stage == "needs_input" else ""
+    return {"brief": state.requirements, "title": _first_line(state.title or state.requirements),
+            "why": _first_line(state.reason), "recommendation": recommendation}
 
 
 def _for_dispatcher(state: _State) -> bool:

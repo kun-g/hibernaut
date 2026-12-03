@@ -5,12 +5,13 @@ import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
 from agent_runtime.adapters.delivery import DeliveryRecord
 from agent_runtime.adapters.executor_cli.reclaim_sweep import SweepTarget
-from agent_runtime.adapters.executor_cli.sde import escalation
+from agent_runtime.adapters.executor_cli.sde import escalation, unattended
 from agent_runtime.adapters.executor_cli.worktree import CommandRunner, _default_runner  # pyright: ignore[reportPrivateUsage]
 from agent_runtime.adapters.storage_sqlite.deliveries import SQLiteDeliveryStore
 from agent_runtime.adapters.storage_sqlite.workspaces import SQLiteWorkspaceStore, WorkspaceRecord
@@ -106,6 +107,12 @@ class LookAroundTriage:
         # (MCP tool name, arguments) -> its structured result.
         call: Callable[[str, dict[str, Any]], dict[str, Any]],
         runner: CommandRunner = _default_runner,
+        # (suspended session, brief, question) -> the dispatcher inbox the approval was queued to, and whether it
+        # was there already; None when the task has no dispatcher. Without it approvals are only reported escalated.
+        consult: Callable[[SessionRef, str, str], tuple[str, bool] | None] | None = None,
+        # request id -> the approval card a person was shown.
+        card: Callable[[str], str | None] = lambda _request: None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._workspaces = workspaces
         self._deliveries = deliveries
@@ -114,6 +121,9 @@ class LookAroundTriage:
         self._activity = activity
         self._call = call
         self._runner = runner
+        self._consult = consult
+        self._card = card
+        self._clock = clock
 
     def run(self) -> TriageResult:
         found = _Round()
@@ -125,6 +135,7 @@ class LookAroundTriage:
                 _log.exception("Look-around triage failed for %s", record.work_key)
                 found.notes.append(f"{Path(record.workdir).name}：检查出错（{exc}），没有处理")
         found.decisions += self._escalated()
+        self._unattended(found)
         found.notes += self._waiting_on_nodes()
         return TriageResult(tuple(found.handled), tuple(found.decisions), tuple(found.notes))
 
@@ -153,6 +164,38 @@ class LookAroundTriage:
             asked.append(ForDecision(f"{found['title'] or session.work_key}（审批 {session.pending_request_id}）",
                                      f"{tried[:300]}（在审批卡上批准或拒绝）", found["recommendation"] or "见审批卡"))
         return asked
+
+    def _unattended(self, found: _Round) -> None:
+        # Approvals a person was shown that no dispatcher has taken up (issue #210 only routed new ones): each goes
+        # to its dispatcher now, through the same consultation a new one gets; one with none is the person's.
+        if self._consult is None:
+            return
+        for session in self._sessions.list_sessions(status="suspended"):
+            request = session.pending_request_id
+            waiting = unattended(session.checkpoint) if request else None
+            if request is None or waiting is None:
+                continue
+            task = f"{waiting['title'] or session.work_key}（审批 {request}，等了 {self._age(session.updated_at)}）"
+            try:
+                sent = self._consult(session, waiting["brief"], self._card(request) or waiting["why"])
+            except Exception as exc:  # noqa: BLE001
+                _log.exception("Look-around could not hand %s to a dispatcher", request)
+                found.notes.append(f"{task}：交给派活方时出错（{exc}），没有处理")
+                continue
+            if sent is None:
+                found.decisions.append(ForDecision(task, f"没有派活方接得住：{waiting['why'][:300]}（在审批卡上批准或拒绝）",
+                                                   waiting["recommendation"] or "见审批卡"))
+            elif sent[1]:
+                found.notes.append(f"{task}：已在 {sent[0]} 排队，等派活方处理")
+            else:
+                found.notes.append(f"{task}：没经过派活方，已交给 {sent[0]} 处理")
+
+    def _age(self, updated_at: str) -> str:
+        try:
+            seconds = (self._clock() - datetime.fromisoformat(updated_at)).total_seconds()
+        except ValueError:
+            return "不知多久"
+        return f"{seconds / 86400:.0f} 天" if seconds >= 86400 else f"{max(seconds, 0) / 3600:.0f} 小时"
 
     def _triage(self, record: WorkspaceRecord, found: _Round) -> None:
         target = self._target_for(record)

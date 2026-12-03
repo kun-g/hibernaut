@@ -540,6 +540,15 @@ class SQLiteOutboxAdapter:
             for row in rows
         ]
 
+    def approval_card(self, request_id: str) -> str | None:
+        # The latest approval card a person was shown for this request.
+        row = self._db.fetchone(
+            "SELECT content FROM outbox WHERE json_extract(metadata_json, '$.kind') = 'approval_request' "
+            "AND json_extract(metadata_json, '$.approval_request_id') = ? ORDER BY seq DESC LIMIT 1",
+            (request_id,),
+        )
+        return None if row is None else str(row["content"])
+
     def mark_sent(self, message_id: str) -> None:
         with self._db.transaction() as conn:
             conn.execute(
