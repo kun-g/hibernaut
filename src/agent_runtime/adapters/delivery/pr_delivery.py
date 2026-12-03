@@ -1003,6 +1003,16 @@ class PRDelivery:
              "commits": commits},
         )
 
+    def _version_path(self, cwd: Path) -> Path:
+        # The task's worktree is the agent's to shape: a version file that is a link, or leads out of the worktree,
+        # would have the bump write somewhere else.
+        vf = self._config.version_file
+        path = cwd / vf
+        if path.is_symlink() or not path.resolve().is_relative_to(cwd.resolve()):
+            raise _Problem(f"{vf} in the worktree is a link or lies outside it; the version is not set through it",
+                           "设置交付版本时版本文件不是工作区里的普通文件")
+        return path
+
     def _resolve_version_conflict(self, cwd: Path) -> bool:
         # Only the version line conflicts (another PR set it first): keep the base's side of the conflicting hunks
         # and every other edit; the bump below is recomputed from the base's version.
@@ -1019,7 +1029,7 @@ class PRDelivery:
             merged = self._git(cwd, "merge-file", "-p", "--theirs", *stages, check=False)
             if merged.returncode != 0:
                 return False
-        (cwd / vf).write_text(merged.stdout, encoding="utf-8")
+        self._version_path(cwd).write_text(merged.stdout, encoding="utf-8")
         self._git(cwd, "add", "--", vf)
         self._git(cwd, "commit", "--no-edit", "--quiet")
         return True
@@ -1051,7 +1061,7 @@ class PRDelivery:
         bump = BUMP_FOR_KIND[req.change_kind]
         base_version = self._version_at(cwd, base_sha)
         target = bump_version(base_version, bump)
-        path = cwd / cfg.version_file
+        path = self._version_path(cwd)
         try:
             text = path.read_text(encoding="utf-8")
         except OSError as exc:
