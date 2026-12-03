@@ -18,13 +18,17 @@ class TestAgentDeliveryGates(AgentDeliveryCase):
         self.assertIn("Delivery: pr_open - PR created", outcome.messages[0])
         self.assertEqual(self.gh_calls("merge"), [])
 
-    async def test_merge_before_ci_passed_on_the_head_is_held(self):
+    async def test_merge_before_ci_passed_on_the_head_is_held_and_the_code_order_finishes(self):
         self.set_plan(sde=[dev({"calc.py": "x = 1\n"}), deliver(OPEN, MERGE)], reviewer=[PASS])
         outcome = await self.start(self.executor(delivery=self.agent_delivery()))
         assert isinstance(outcome, Emit), outcome
         self.assertEqual(self.results(), ["done", "held"])
         self.assertIn("ci: merging needs CI passed on the PR head", self.answers()[1][1]["held_by"])
-        self.assertEqual(self.gh_calls("merge"), [])
+        # The tool held; the turn ended short of the merge, so the code order waited for CI and merged.
+        text = outcome.messages[0]
+        self.assertIn("History: the developer ended the delivery turn before the merge; continued in code order", text)
+        self.assertIn("Delivery: merged", text)
+        self.assertEqual(len(self.gh_calls("merge")), 1)
 
     async def test_a_person_tier_suspends_and_the_approval_lets_the_next_turn_merge(self):
         self.caps.permissions = InMemoryPermission({MERGE_TOOL: PermissionDecision("defer", "merging needs a person")})

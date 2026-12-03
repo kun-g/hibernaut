@@ -43,6 +43,7 @@ from agent_runtime.adapters.executor_cli.base_merge import (
     SinceReview,
     changed_paths,
     newest_base,
+    plain_descendant,
     regular_file,
     with_upstream,
     without_base,
@@ -396,7 +397,11 @@ class _State:
     delivery_token: str = ""
 
     def fields(self) -> dict[str, Any]:
-        return {f: getattr(self, f) for f in self.__slots__}
+        out = {f: getattr(self, f) for f in self.__slots__}
+        if not self.delivery_token:
+            # Left out unless used, so a checkpoint of the code order still loads in a version without the field.
+            del out["delivery_token"]
+        return out
 
     def dump(self) -> str:
         return json.dumps({_CHECKPOINT_KEY: self.fields()}, ensure_ascii=False)
@@ -616,11 +621,9 @@ class SDEExecutor:
         self._terminal = terminal
         # None: the task ends with local commits. Otherwise Hibernaut's delivery step publishes the change.
         self._delivery = delivery
-        # The developer session calls the delivery tools itself (driver "agent"); not for work on a runner node, whose
-        # session cannot reach this host's tools.
-        self._agent_delivery = (
-            delivery is not None and delivery.config.open_pr and remote is None
-            and (delivery.config.driver or _SPEC.delivery) == "agent"
+        # The developer session calls the delivery tools itself (driver "agent"); see _agent_delivery.
+        self._agent_driver = (
+            delivery is not None and delivery.config.open_pr and (delivery.config.driver or _SPEC.delivery) == "agent"
         )
         # Reports live exchanges with this task's developer (an independent reviewer); they keep its terminal open.
         self._live_peers = live_peers
@@ -638,6 +641,12 @@ class SDEExecutor:
     @property
     def profile(self) -> ClaudeCodeProfile:
         return self._profile
+
+    @property
+    def _agent_delivery(self) -> bool:
+        # Not for work on a runner node (previous_owner may attach one later): its session cannot reach this host's
+        # tools.
+        return self._agent_driver and self._remote is None
 
     def owns_checkpoint(self, checkpoint: str | None) -> bool:
         return suspended_stage(checkpoint) is not None
@@ -1782,6 +1791,12 @@ class SDEExecutor:
         delivery = self._delivery
         assert delivery is not None
         entry = state.stage
+        left = await self._left_unreviewed(state)
+        if left is not None:
+            # The tools would refuse to publish it: the change is reviewed first. Approved by a person, it goes to
+            # review whatever the hand-back count.
+            return await self._delivery_fix(session_id, native, state, caps, self._kept_report(state), *left,
+                                            progress, counted=entry != "delivery_pending")
         decision = caps.permissions.check(_SPEC.launch_tool, {**self._launch_args(), "workdir": state.workdir})
         if decision.action == "block":
             return self._stopped(session_id, native, state, f"launch blocked: {decision.reason}")
@@ -1806,6 +1821,13 @@ class SDEExecutor:
         except ClaudeCodeError as exc:
             if toolbox.stopped is not None:
                 raise toolbox.stopped from exc
+            left = await self._left_unreviewed(state)
+            if left is not None:
+                # The code order publishes HEAD: what the failed turn left is reviewed first.
+                await asyncio.to_thread(delivery.add_history, self._work_key(state),
+                                        f"the delivery turn failed ({exc}); what it left is reviewed first")
+                return await self._delivery_fix(session_id, native, state, caps, self._kept_report(state), *left,
+                                                progress)
             # The tools record every step, so the code order continues from wherever the turn left the delivery.
             return await self._code_instead(session_id, native, state, caps, approved, progress,
                                             f"the delivery turn failed ({exc}); delivered in code order")
@@ -1820,13 +1842,10 @@ class SDEExecutor:
             state.decision = report["decision"]
             state.question_escalated = False
             return self._suspend(session_id, native, state)
+        left = await self._left_unreviewed(state)
+        if left is not None:
+            return await self._delivery_fix(session_id, native, state, caps, report, *left, progress)
         record = await asyncio.to_thread(delivery.record, work_key)
-        unfinished, check = await asyncio.to_thread(self._unfinished, state)
-        dirty = bool(check is not None and check.changes)
-        changed = "" if dirty else await asyncio.to_thread(self._unreviewed, state, record.base_sha)
-        if dirty or changed:
-            return await self._delivery_fix(session_id, native, state, caps, report, record,
-                                            unfinished if dirty else "", changed, progress)
         if toolbox.waiting is not None and record.state != "merged":
             wait = toolbox.waiting
             state.stage, state.reason = "delivery_wait", str(wait)
@@ -1839,6 +1858,12 @@ class SDEExecutor:
             # other way to publish.
             return await self._code_instead(session_id, native, state, caps, approved, progress,
                                             "the developer made no delivery call; delivered in code order")
+        if (delivery.config.auto_merge and record.state == "pr_open" and not record.problem
+                and record.merge_hold in ("", "ci")):
+            # The turn ended short of a merge with no gate or wait to show for it: the code order takes it on.
+            return await self._code_instead(session_id, native, state, caps, approved, progress,
+                                            "the developer ended the delivery turn before the merge; continued in "
+                                            "code order")
         if self._attempts is not None:
             await asyncio.to_thread(self._attempts.delivered, session_id, record.pr_url, record.pushed_sha)
         if record.problem:
@@ -1866,9 +1891,26 @@ class SDEExecutor:
         await asyncio.to_thread(self._delivery.add_history, self._work_key(state), why)
         return await self._code_deliver(session_id, native, state, caps, approved=approved, progress=progress)
 
+    async def _left_unreviewed(self, state: _State) -> tuple[DeliveryRecord, str, str] | None:
+        # The delivery record, the unfinished-work note (uncommitted changes) and what the passed review has not seen,
+        # or None when the branch holds only reviewed work.
+        assert self._delivery is not None
+        record = await asyncio.to_thread(self._delivery.record, self._work_key(state))
+        unfinished, check = await asyncio.to_thread(self._unfinished, state)
+        if check is not None and check.changes:
+            return record, unfinished, ""
+        changed = await asyncio.to_thread(self._unreviewed, state, record.base_sha)
+        return (record, "", changed) if changed else None
+
+    @staticmethod
+    def _kept_report(state: _State) -> dict[str, Any]:
+        # A turn with no usable report: the task's own report stands for the change.
+        return {"summary": state.summary, "test_evidence": state.test_evidence, "change_kind": "",
+                "change_rationale": "", "pr_comment": ""}
+
     async def _delivery_fix(
         self, session_id: str, native: str | None, state: _State, caps: RunCapabilities, report: Mapping[str, Any],
-        record: DeliveryRecord, unfinished: str, changed: str, progress: _Progress | None,
+        record: DeliveryRecord, unfinished: str, changed: str, progress: _Progress | None, *, counted: bool = True,
     ) -> RunOutcome:
         # The developer changed the branch in its delivery turn (a CI failure or conflict it fixed): the change is
         # its report's, and it is reviewed before any tool publishes it.
@@ -1879,7 +1921,7 @@ class SDEExecutor:
         state.pr_comment = report.get("pr_comment", "") or state.pr_comment
         state.code_change = True
         limit = self._delivery.config.max_handbacks
-        if state.handbacks >= limit:
+        if counted and state.handbacks >= limit:
             state.stage, state.delivery_approval, state.delivery_granted = "delivery_pending", "", []
             state.reason = (f"the developer changed the branch during delivery again ({unfinished or changed}); handed "
                             f"back to the developer {state.handbacks} time(s) already (limit {limit}); a person "
@@ -1916,8 +1958,13 @@ class SDEExecutor:
         workdir = Path(state.workdir)
         try:
             now = worktree_fingerprint(workdir)
-            reviewed_tree, tree = state.reviewed_snapshot.split(":", 1)[1], now.split(":", 1)[1]
-            if tree == reviewed_tree or (base_sha and self._delivered_snapshot(state, base_sha) == now):
+            reviewed_head, reviewed_tree = state.reviewed_snapshot.split(":", 1)
+            head, tree = now.split(":", 1)
+            # The same tree reached by plain commits is the reviewed work; reached by a merge it may have dropped what
+            # the other side brought (a conflict resolved to this side), which the review must see.
+            if tree == reviewed_tree and plain_descendant(workdir, reviewed_head, head):
+                return ""
+            if base_sha and self._delivered_snapshot(state, base_sha) == now:
                 return ""
             paths = changed_paths(workdir, reviewed_tree, tree)
         except (ReviewAborted, ValueError, OSError) as exc:

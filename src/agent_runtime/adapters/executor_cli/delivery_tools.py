@@ -39,7 +39,8 @@ _NEXT: dict[ToolStatus, str] = {
                "delivery turn; then call wait_ci again.",
     "passed": "CI passed on the PR head. Next: merge.",
     "stale": "The PR fell behind its base or conflicts with it, so CI cannot run. Next: open_pr, then wait_ci.",
-    "moved": "The base moved after CI passed. Next: open_pr, then wait_ci, then merge.",
+    "moved": "The base moved after CI passed, or the branch has commits the PR has not (see notes). Next: open_pr, "
+             "then wait_ci, then merge.",
     "merged": "Merged. The delivery is complete: end your turn and report done.",
     "problem": "See problem. A handback is yours to fix on this branch as your skill describes; anything else, end "
                "your turn and report.",
@@ -95,23 +96,30 @@ class DeliveryToolbox:
         self._unreviewed = unreviewed
         # "tool: status" per call, for the delivery history.
         self.calls: list[str] = []
-        # The last wait no later call got past.
+        # The wait the last call ended in; the request a PR update wakes is the one that call registered.
         self.waiting: DeliveryWaiting | None = None
         # open_pr or merge refused for unreviewed changes.
         self.refused = ""
         # A stop or detach raised inside a call; the SDE raises it again once the turn is over.
         self.stopped: DeliveryInterrupted | DeliveryDetached | None = None
         self._open_prs = 0
+        self._inflight: set[asyncio.Future[tuple[str, bool]]] = set()
 
     @contextlib.asynccontextmanager
     async def serve(self, session_id: str) -> AsyncGenerator[None]:
         path = socket_path(session_id)
         _private_dir(path.parent)
-        async with line_server(str(path), self._answer):
-            try:
-                yield
-            finally:
-                path.unlink(missing_ok=True)
+        try:
+            async with line_server(str(path), self._answer):
+                try:
+                    yield
+                finally:
+                    path.unlink(missing_ok=True)
+        finally:
+            # A call keeps running in its thread when its connection goes (the turn was stopped or the session
+            # died): the turn is over only once that call is, so nothing else delivers this task beside it.
+            if self._inflight:
+                await asyncio.gather(*self._inflight, return_exceptions=True)
 
     async def _answer(self, line: bytes) -> dict[str, Any]:
         item = request_of(line)
@@ -120,7 +128,10 @@ class DeliveryToolbox:
         token = item.get("token")
         if not isinstance(token, str) or not hmac.compare_digest(token.encode(), self._token.encode()):
             return {"text": "this session may not deliver this task", "error": True}
-        text, error = await asyncio.to_thread(self.call, item.get("name"))
+        call = asyncio.ensure_future(asyncio.to_thread(self.call, item.get("name")))
+        self._inflight.add(call)
+        call.add_done_callback(self._inflight.discard)
+        text, error = await asyncio.shield(call)
         return {"text": clip(text), "error": error}
 
     def call(self, name: object) -> tuple[str, bool]:
@@ -153,10 +164,7 @@ class DeliveryToolbox:
             self.calls.append(f"{name}: stopped")
             return f"Hibernaut stopped this delivery ({exc}); end your turn.", True
         self.calls.append(f"{name}: {status}")
-        if wait is not None:
-            self.waiting = wait
-        elif status in ("passed", "merged", "moved", "stale", "problem"):
-            self.waiting = None
+        self.waiting = wait
         rec = self._delivery.record(self._request.work_key)
         return _text(name, status, rec, wait), status == "problem"
 

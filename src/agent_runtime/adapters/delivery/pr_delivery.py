@@ -752,11 +752,12 @@ class PRDelivery:
 
     def open_pr(
         self, req: DeliveryRequest, rec: DeliveryRecord, *, permissions: PermissionPort,
-        approved: frozenset[str] = frozenset(), is_interrupted: Callable[[], bool] = _never,
+        approved: frozenset[str] = frozenset(), is_interrupted: Callable[[], bool] = _never, exact: bool = False,
     ) -> bool:
         # Merges the latest base in, sets the version, runs the checks, pushes without force, opens or reuses the PR
         # and confirms GitHub reports the pushed head. Gate: the permission table's tier for delivery.open_pr. False
-        # when the gate stops it; rec says why.
+        # when the gate stops it; rec says why. exact: push the commit the checks ran on, refusing when the branch
+        # moved meanwhile (a developer session can commit while the checks run).
         if req.change_kind not in BUMP_FOR_KIND:
             raise _Problem(f"unknown change kind {req.change_kind!r} (expected {', '.join(CHANGE_KINDS)})",
                            "准备交付时无法识别改动类型")
@@ -776,7 +777,7 @@ class PRDelivery:
         else:
             rec.wait_id, rec.base_moves = "", 0
             self._prepare(req, rec, is_interrupted)
-            self._push(req, rec)
+            self._push(req, rec, exact=exact)
             self._open_pr(req, rec)
         self._confirm(req, rec)
         return True
@@ -892,13 +893,16 @@ class PRDelivery:
         status: ToolStatus = "done"
         already = rec.state == "merged"
         try:
+            # A stop that came before the call holds even for a step (merge) that never looks at it.
+            self._checkpoint(stop)
             if already:
                 rec.notes.append("already merged; nothing to do")
                 status = "merged"
             elif name == "open_pr":
                 rec.comment = ""
                 rec.attempts += 1
-                if not self.open_pr(req, rec, permissions=permissions, approved=approved, is_interrupted=stop):
+                if not self.open_pr(req, rec, permissions=permissions, approved=approved, is_interrupted=stop,
+                                    exact=True):
                     status = "held"
                 else:
                     self._post_comment(req, rec, should_detach)
@@ -910,15 +914,22 @@ class PRDelivery:
                     status = "held"
                 elif not self._merge_gates(req, rec, permissions, approved):
                     status = "held"
+                elif self._ahead_of_pr(req, rec):
+                    status = "moved"
                 else:
                     if rec.state == "pr_open" and rec.head_sha and rec.verified_sha == rec.head_sha:
                         # GitHub must still show the head, and the wait be registered for this session.
                         self._confirm(req, rec)
                     status = self.wait_ci(req, rec, is_interrupted=stop)
+            elif self._ahead_of_pr(req, rec):
+                status = "moved"
             else:
                 status = self.merge(req, rec, permissions=permissions, approved=approved)
             if status == "merged" and not already:
                 self._delete_remote_branch(req, rec)
+            if status in ("merged", "held"):
+                # Nothing waits any more: a later PR event must not wake this session.
+                rec.wait_id = ""
         except DeliveryWaiting as wait:
             return "waiting", wait
         except _Problem as exc:
@@ -931,6 +942,19 @@ class PRDelivery:
         finally:
             self._store.save(req.work_key, rec.to_dict())
         return status, None
+
+    def _local_head(self, req: DeliveryRequest) -> str:
+        return self._git(req.workdir, "rev-parse", "HEAD").stdout.strip()
+
+    def _ahead_of_pr(self, req: DeliveryRequest, rec: DeliveryRecord) -> bool:
+        # The branch gained commits after the PR was pushed: CI and a merge of the PR would be for the older head.
+        if rec.state != "pr_open" or not rec.head_sha:
+            return False
+        head = self._local_head(req)
+        if head == rec.head_sha:
+            return False
+        rec.notes.append(f"the branch is at {head[:12]}, past the PR head {rec.head_sha[:12]}; open_pr publishes it")
+        return True
 
     def outcome(self, rec: DeliveryRecord) -> DeliveryOutcome:
         # What the Outbox shows a person: an authorized merge that did not happen always names a reason.
@@ -1191,12 +1215,16 @@ class PRDelivery:
 
     # --- push and PR ---
 
-    def _push(self, req: DeliveryRequest, rec: DeliveryRecord) -> None:
+    def _push(self, req: DeliveryRequest, rec: DeliveryRecord, *, exact: bool = False) -> None:
         cfg, cwd = self._config, req.workdir
+        if exact and self._local_head(req) != rec.head_sha:
+            raise _Problem(f"the branch moved from {rec.head_sha[:12]} while the checks ran; nothing was pushed",
+                           "检查运行期间分支有了新提交，未推送")
         listed = self._git(cwd, "ls-remote", cfg.remote, f"refs/heads/{rec.branch}").stdout.split()
         if (listed[0] if listed else "") != rec.head_sha:
             # Never forced: a branch that gained commits elsewhere is reported instead of overwritten.
-            proc = self._git(cwd, "push", "--quiet", cfg.remote, f"HEAD:refs/heads/{rec.branch}", check=False)
+            source = rec.head_sha if exact else "HEAD"
+            proc = self._git(cwd, "push", "--quiet", cfg.remote, f"{source}:refs/heads/{rec.branch}", check=False)
             if proc.returncode != 0:
                 raise _remote_problem(f"push of {rec.branch} to {cfg.remote} was rejected", proc)
         rec.pushed_sha = rec.head_sha
