@@ -100,6 +100,35 @@ class AutoModePermissionAdapter:
             "dump_env_secrets",
         }
     )
+    # Tools whose callers only run or refuse them: nothing waits for an answer, so a table may only allow or block them.
+    WAITLESS_TOOLS: frozenset[str] = frozenset(
+        {
+            "code_reviewer.launch",
+            "steward.launch",
+            "runner.protocol_check.launch",
+            "memory_search",
+            "memory_read",
+            "memory_propose_write",
+            "read_memory",
+            "write_memory",
+            "gitlab.request_merge",
+            "gitlab.merge_status",
+            # The Steward's own tools that a gate only lets through or turns into a tool error.
+            "list_sessions",
+            "list_events",
+            "git_read",
+            "read_file",
+            "search_files",
+            "list_files",
+            "check_projects",
+            "onboard_project",
+            "complete_project",
+            "runtime_status",
+            "create_repo",
+            "dokploy",
+            "release_tag",
+        }
+    )
     # Old tool name -> current name: a rule written for the old name applies to the new one.
     TOOL_ALIASES: ClassVar[dict[str, str]] = {"coder_reviewer.launch": "code_reviewer.launch"}
     DANGEROUS_SUBSTRINGS: tuple[str, ...] = (

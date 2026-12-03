@@ -99,6 +99,9 @@ def test_a_role_table_overrides_its_project_table_for_that_role_only() -> None:
     ({"roles": {"ops": {"allow": ["Bash"]}}}, "unknown keys: ops"),
     ({"roles": {"coder-reviewer": {}, "code-reviewer": {}}}, "names role 'code-reviewer' twice"),
     ({"allow": "Bash"}, r"permissions\.allow must be an array of tool names"),
+    # Their callers only run or refuse them: a wait would never be answered.
+    ({"person": ["memory_read"]}, "memory_read can only be allowed or blocked"),
+    ({"roles": {"sde": {"steward": ["coder_reviewer.launch"]}}}, "code_reviewer.launch can only be allowed or blocked"),
 ])
 def test_a_table_that_cannot_hold_is_refused_at_load(permissions: dict[str, Any], message: str) -> None:
     with pytest.raises(ValueError, match=message):
@@ -109,6 +112,11 @@ def test_a_table_cannot_lift_what_the_runner_section_blocks(tmp_path: Path) -> N
     raw = raw_config(tmp_path, {"enabled": True, "allow_tools": ["Bash"], "block_tools": ["WebFetch"]})
     raw["projects"]["hibernaut"]["permissions"] = {"allow": ["WebFetch"]}
     with pytest.raises(ValueError, match="WebFetch is blocked for every project"):
+        parse_config(raw)
+    # Under its old name too.
+    raw["runner"]["block_tools"] = ["coder_reviewer.launch"]
+    raw["projects"]["hibernaut"]["permissions"] = {"allow": ["code_reviewer.launch"]}
+    with pytest.raises(ValueError, match=r"code_reviewer\.launch is blocked for every project"):
         parse_config(raw)
 
 

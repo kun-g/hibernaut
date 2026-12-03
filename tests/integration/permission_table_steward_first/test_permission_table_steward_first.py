@@ -99,3 +99,44 @@ class TestStewardFirst(SDEDeliveryCase):
         asked = await self.first(self.executor(review=False, delivery=self.delivery()))
         self.assertIsNone(asked.question_brief)
         self.assertIn("sde.launch by the table", asked.prompt)
+
+    async def test_open_pr_and_merge_both_approved_by_the_dispatcher_deliver_once(self):
+        # Each approval of the attempt is kept: approving the merge does not ask about opening the PR again.
+        from agent_runtime.adapters.delivery import MERGE_TOOL
+
+        self.set_plan(sde=[dev({"calc.py": "x = 1\n"})])
+        self.caps.permissions = InMemoryPermission({
+            OPEN_PR_TOOL: PermissionDecision("defer", "open_pr by the table", ask="steward"),
+            MERGE_TOOL: PermissionDecision("defer", "merge by the table", ask="steward"),
+        })
+        executor = self.executor(review=False, delivery=self.delivery(auto_merge=True, require_review=False))
+        asked = await self.first(executor)
+        self.assertIn("delivery.open_pr needs approval", asked.prompt)
+        merge = await executor.execute([advice(asked, "retry", "可以开 PR。")], self.resume(asked), self.caps)
+        assert isinstance(merge, Suspend), merge
+        self.assertIn("delivery.merge needs approval", merge.prompt)
+        self.assertEqual(merge.question_brief, BRIEF)
+        done = await executor.execute([advice(merge, "retry", "可以合并。")], self.resume(merge), self.caps)
+        assert isinstance(done, Emit), done
+        self.assertIn("Delivery: merged", done.messages[0])
+
+    async def test_an_approval_the_table_took_back_meanwhile_goes_through_the_gate_again(self):
+        # The launch was left to the dispatcher; a reload made it a person's before its answer came.
+        self.set_plan(sde=[dev({"calc.py": "x = 1\n"})])
+        self.caps.permissions = gate(LAUNCH, "steward")
+        executor = self.executor(review=False, delivery=self.delivery())
+        asked = await self.first(executor)
+        self.caps.permissions = gate(LAUNCH, "person")
+        card = await executor.execute([advice(asked, "retry", "可以启动。")], self.resume(asked), self.caps)
+        assert isinstance(card, Suspend), card
+        self.assertEqual(self.calls(), [])
+        self.assertIsNone(card.question_brief)
+        self.assertIn("sde.launch by the table", card.prompt)
+        # Blocked meanwhile: the task stops without running.
+        self.caps.permissions = gate(LAUNCH, "steward")
+        asked = await self.first(executor)
+        self.caps.permissions = InMemoryPermission({LAUNCH: PermissionDecision("block", "no launches")})
+        stopped = await executor.execute([advice(asked, "retry", "可以启动。")], self.resume(asked), self.caps)
+        assert isinstance(stopped, Emit), stopped
+        self.assertIn("no launches", stopped.messages[0])
+        self.assertEqual(self.calls(), [])

@@ -1508,7 +1508,8 @@ def _parse_permissions(where: str, raw: object) -> PermissionTable:
 
 def _validate_permissions(projects: Mapping[str, ProjectConfig], runner: RunnerLinkConfig) -> None:
     # A project table decides between doing, asking and waiting; it never lifts a block of the code or [runner].
-    blocked = AutoModePermissionAdapter.DEFAULT_BLOCK_TOOLS | (runner.block_tools if runner.enabled else frozenset[str]())
+    blocked = {AutoModePermissionAdapter.canonical_tool(t) for t in AutoModePermissionAdapter.DEFAULT_BLOCK_TOOLS
+               | (runner.block_tools if runner.enabled else frozenset[str]())}
     for name, project in projects.items():
         table = project.permissions
         if table is None:
@@ -1518,6 +1519,11 @@ def _validate_permissions(projects: Mapping[str, ProjectConfig], runner: RunnerL
             lifted = sorted(t for t, tier in tiers.items() if tier != "block" and t in blocked)
             if lifted:
                 raise ValueError(f"{where}: {', '.join(lifted)} is blocked for every project and stays blocked")
+            waitless = sorted(t for t, tier in tiers.items()
+                              if tier in ("steward", "person") and t in AutoModePermissionAdapter.WAITLESS_TOOLS)
+            if waitless:
+                raise ValueError(f"{where}: {', '.join(waitless)} can only be allowed or blocked; its caller never "
+                                 "waits for an answer")
 
 
 class _Table:

@@ -372,6 +372,8 @@ class _State:
     review_note: str = ""
     # The permission tool a person was asked to approve for the delivery step.
     delivery_approval: str = ""
+    # Every permission tool approved for the delivery attempt that stopped (open PR and merge may both wait).
+    delivery_granted: list[str] = field(default_factory=_no_history)
     delivery_retries: int = 0
     delivery_wait_seconds: int = 0
     # The developer's claim that no repository change is needed; checked against the worktree, never trusted alone.
@@ -808,6 +810,9 @@ class SDEExecutor:
             # How the dispatcher gets a stuck approval going again: with what it tells the developer ("answer") or
             # by approving it as it stands ("retry"); it never declines one.
             steer = ""
+            # A permission the table no longer leaves to the dispatcher (changed while it looked): its approval does not
+            # count, and the gate decides again.
+            revoked = advice is not None and _permission(state) and not self._steward_may_grant(state, caps)
             if advice is not None:
                 action = str(advice.payload.get("action") or ("escalate" if advice.payload.get("escalate") else "answer"))
                 state.triage_log.append(_triage_line(action, comment))
@@ -857,8 +862,10 @@ class SDEExecutor:
                 state.handbacks = 0
                 state.delivery_retries = 0
             if state.stage in ("delivery_pending", "delivery_retry", "delivery_wait") and not followups:
-                # Only the delivery step is retried; an approved permission counts for this attempt.
-                granted = frozenset({state.delivery_approval}) - {""}
+                # Only the delivery step is retried; the permissions approved in this attempt count for it.
+                granted = frozenset({state.delivery_approval, *state.delivery_granted}) - {""}
+                if revoked:
+                    granted -= {state.delivery_approval}
                 return await self._finish(session_id, native, state, caps, review=state.review_status,
                                           note=state.review_note, approved=granted, progress=progress)
             if state.stage == "needs_input":
@@ -883,7 +890,7 @@ class SDEExecutor:
             elif state.stage in ("launch_pending", "terminal_pending"):
                 prompt = state.pending_prompt + (f"\n\n## Follow-up from a person\n{followups}" if followups else "")
                 # Approving a missing terminal only retries; the launch gate still runs.
-                approved_launch = state.stage == "launch_pending"
+                approved_launch = state.stage == "launch_pending" and not revoked
             elif state.stage == "incomplete":
                 state.nudged = True
                 reply = "\n\n".join(p for p in (comment, followups) if p)
@@ -945,6 +952,15 @@ class SDEExecutor:
             state.requirements = f"{state.requirements}\n\n## Follow-up from a person\n{text}"
         state.followups = []
         return text
+
+    def _steward_may_grant(self, state: _State, caps: RunCapabilities) -> bool:
+        if state.stage == "launch_pending":
+            decision = caps.permissions.check("sde.launch", {**self._launch_args(), "workdir": state.workdir})
+        elif state.stage == "delivery_pending" and state.delivery_approval:
+            decision = caps.permissions.check(state.delivery_approval, {})
+        else:
+            return False
+        return decision.action == "allow" or (decision.action == "defer" and decision.ask == "steward")
 
     def _launch_args(self) -> dict[str, Any]:
         p = self._profile
@@ -1677,6 +1693,7 @@ class SDEExecutor:
             state.stage, state.reason = "delivery_wait", str(wait)
             state.delivery_wait_seconds = math.ceil(wait.remaining)
             state.delivery_approval = next(iter(approved), "")
+            state.delivery_granted = sorted(approved)
             return self._suspend(session_id, native, state, request_id=wait.request_id)
         if self._attempts is not None:
             await asyncio.to_thread(self._attempts.delivered, session_id, record.pr_url, record.pushed_sha)
@@ -1698,9 +1715,9 @@ class SDEExecutor:
                 reason += (f"\nHanded back to the developer {state.handbacks} time(s) already (limit {limit}); "
                            "a person decides now.")
             state.stage, state.reason, state.delivery_approval = "delivery_pending", reason, record.approval
-            state.ask = record.approval_ask
+            state.ask, state.delivery_granted = record.approval_ask, sorted(approved)
             return self._suspend(session_id, native, state)
-        state.delivery_approval = ""
+        state.delivery_approval, state.delivery_granted = "", []
         exit_note = await self._exit_terminal(session_id, native, state, record)
         if record.state == "merged" and not record.problem and state.runner_id:
             exit_note = "\n".join(n for n in (exit_note, await self._reclaim_remote(state, record)) if n)
