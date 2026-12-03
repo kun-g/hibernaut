@@ -116,7 +116,7 @@ class NodeWorkspaceReclaimer:
             key = self._storage_key(req.project_key, req.owner_scope, req.work_key)
             if not self._store.note(owner_scope=req.owner_scope, project_key=req.project_key, runner_id=runner_id,
                                     work_key=key, routed_work_key=req.work_key):
-                raise AffinityBusyError(f"workspace {key!r} is still being reclaimed")
+                raise AffinityBusyError(f"workspace {key!r} is still being reclaimed", busy=(runner_id,))
 
     def finished(self, req: RunRequest) -> None:
         key = self._storage_key(req.project_key, req.owner_scope, req.work_key)

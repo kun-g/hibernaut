@@ -134,3 +134,21 @@ def test_a_node_taken_off_the_config_is_not_waited_for_after_a_restart(tmp_path)
     finally:
         asyncio.run(hub.stop())
         affinity.close()
+
+
+@pytest.mark.parametrize(("executors", "exclude", "online", "busy"), [
+    (["sde"], set(), False, False),
+    (["sde"], {"mbp-auto"}, True, True),
+    (["gpt"], set(), True, False),
+])
+def test_a_bound_workspace_names_its_node_as_it_is(tmp_path, executors, exclude, online, busy):
+    from runner.registry import NodeAffinityOfflineError
+    from tests.support.autonomous_runner import autonomous_request
+
+    router = _router(tmp_path, ("mbp-auto", online, executors))
+    req = autonomous_request()
+    router._affinity.bind(namespace=req.namespace, project_key=req.project_key, owner_scope=req.owner_scope,
+                          work_key=req.work_key, runner_id="mbp-auto")
+    with pytest.raises(NodeAffinityOfflineError) as caught:
+        router.select_node(req, exclude=exclude)
+    assert (caught.value.online, caught.value.busy) == (online, busy)

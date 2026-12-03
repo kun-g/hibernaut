@@ -12,7 +12,7 @@ from agent_runtime.adapters.autonomous_protocol import (
     deserialize_outcome,
     pack_envelope,
 )
-from agent_runtime.adapters.executor_cli.process import task_reply_route, task_work_key
+from agent_runtime.adapters.executor_cli.process import target_events, task_reply_route, task_work_key
 from agent_runtime.adapters.runner_bridge import (
     Grant,
     ToolPolicy,
@@ -90,6 +90,12 @@ class PreviousOwner(Protocol):
     def previous_owner(self, session: SessionRef, thin: Any) -> ExecutorPort: ...
     # What a node needs to know about a finished task this host's session ran: where its work was.
     def handover(self, session: SessionRef) -> str: ...
+
+
+def _brings_a_task(events: Sequence[Event]) -> bool:
+    # The note goes only with a message that has something to do: added to a bare comment it would start a task.
+    return any(isinstance(e.payload.get(k), str) and str(e.payload.get(k)).strip()
+               for e in target_events(events) for k in ("requirements", "text", "title", "body"))
 
 
 def _handover_event(events: Sequence[Event], session: SessionRef, executor_id: str, details: str) -> Event:
@@ -176,16 +182,19 @@ class AutonomousRunnerBridge:
                 session = replace(session, executor_id=self._executor_id, executor_session_id=None,
                                   checkpoint=None, pending_request_id=None, status="active")
         handover: Event | None = None
+        moved = False
         if session and checkpoint is None and (session.checkpoint or session.executor_session_id):
             native = session.executor_session_id or ""
             if not session.checkpoint and native.startswith("autonomous:"):
                 session = replace(session, executor_session_id=native.removeprefix("autonomous:"))
-            elif not session.checkpoint:
+            elif not session.checkpoint and not session.pending_request_id and session.status != "suspended":
                 # A finished task this host ran before the executor moved to nodes: the host no longer runs it, so
                 # the next message goes on in a new session on a node, told what the old one left behind.
-                details = self._legacy.handover(session) if self._legacy is not None else ""
-                handover = _handover_event(events, session, self._executor_id, details)
-                session = replace(session, executor_session_id=None, pending_request_id=None, status="active")
+                if _brings_a_task(events):
+                    details = self._legacy.handover(session) if self._legacy is not None else ""
+                    handover = _handover_event(events, session, self._executor_id, details)
+                moved = True
+                session = replace(session, executor_session_id=None, status="active")
             elif self._legacy is not None:
                 # A task suspended mid-way keeps its owner, which knows what the open request and stage mean: delivery
                 # and decisions stay on this host, development turns of a writable node go back to it.
@@ -302,7 +311,8 @@ class AutonomousRunnerBridge:
                 prompt="",
                 session_checkpoint=wait_cp.dump(),
                 session_id=session.session_id if session is not None else None,
-                executor_session_id=_tag_runner_suffix(inner_exec_sid, owner) if owner else inner_exec_sid,
+                executor_session_id=(_tag_runner_suffix(inner_exec_sid, owner) if owner else inner_exec_sid)
+                or ("" if moved else None),
                 resume_after_seconds=self._node_wait_retry,
             )
 
@@ -328,7 +338,8 @@ class AutonomousRunnerBridge:
             busy: tuple[str, ...] = ()
             if isinstance(exc, NodeAffinityOfflineError):
                 wait_runner = exc.runner_id
-                offline = (exc.runner_id,)
+                offline = () if exc.online else (exc.runner_id,)
+                busy = (exc.runner_id,) if exc.busy else ()
             elif isinstance(exc, RunnerConnectionLostError):
                 wait_runner = exc.runner_id
                 uncertain = exc.run_id
@@ -380,14 +391,14 @@ class AutonomousRunnerBridge:
             return replace(
                 outcome,
                 session_checkpoint=wrapped_cp.dump(),
-                executor_session_id=_tag_runner_suffix(outcome.executor_session_id, res.runner_id),
+                executor_session_id=_tag_runner_suffix(outcome.executor_session_id, res.runner_id) or ("" if moved else None),
                 telemetry=outcome.telemetry or RunTelemetry(runner_id=res.runner_id),
             )
 
         native = _tag_runner_suffix(outcome.executor_session_id, res.runner_id)
-        # After a handover "" records that nodes own the session even without a continuation, so the host's old
-        # CLI session ID is not kept in its place.
-        owned_native = f"autonomous:{native}" if native else ("" if handover is not None else None)
+        # After a move "" records that nodes own the session even without a continuation, so the host's old CLI
+        # session ID is not kept in its place (the worker keeps the stored one when given None).
+        owned_native = f"autonomous:{native}" if native else ("" if moved else None)
         if isinstance(outcome, Emit):
             should_reclaim = outcome.close_session or (
                 outcome.delivery is not None and outcome.delivery.state in ("merged", "abandoned")

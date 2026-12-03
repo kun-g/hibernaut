@@ -13,10 +13,14 @@ from runner.protocol import PINNED_RUNNER_KEY, RETURN_BUNDLE_KEY, RunRequest, Ru
 
 
 class NodeAffinityOfflineError(RuntimeError):
-    def __init__(self, runner_id: str, work_key: str) -> None:
+    def __init__(self, runner_id: str, work_key: str, *, online: bool = False, busy: bool = False) -> None:
         super().__init__(f"affinity runner {runner_id!r} for work_key {work_key!r} is offline")
         self.runner_id = runner_id
         self.work_key = work_key
+        # Also raised for a bound node that is online: one that just refused for lack of a slot (busy), or one that
+        # no longer serves the run at all (neither).
+        self.online = online
+        self.busy = busy
 
 
 class NoEligibleRunnerError(RuntimeError):
@@ -342,7 +346,9 @@ class RunnerRouter:
                 raise AffinityBusyError(f"affinity runner {bound!r} has no available slots", busy=(bound,))
             # 2A: Write tasks (and local-dependent readonly tasks) strictly wait for their affinity node.
             if not (req.readonly and req.remote_readonly_ok):
-                raise NodeAffinityOfflineError(bound, req.work_key)
+                online = rec is not None and rec.online
+                raise NodeAffinityOfflineError(bound, req.work_key, online=online,
+                                               busy=online and rec is not None and self._matches(rec, req))
 
         candidates = [
             rec

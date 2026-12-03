@@ -678,12 +678,20 @@ class SDEExecutor:
 
     def handover(self, session: SessionRef) -> str:
         work_key = session.work_key or session.correlation_key or ""
-        record = (self._worktrees.workspace_record(self._worktrees.workspace_key(session.inbox_id, work_key))
-                  if work_key else None)
-        if record is None:
-            return ""
-        return (f"Its work was in {record.workdir} on branch {record.branch} on the control host. That worktree stays "
-                "there: only what was pushed to the remote reaches you (look for the branch with git ls-remote).")
+        key = self._worktrees.workspace_key(session.inbox_id, work_key) if work_key else ""
+        record = self._worktrees.workspace_record(key) if key else None
+        lines: list[str] = []
+        if record is not None:
+            lines.append(f"Its work was in {record.workdir} on branch {record.branch} on the control host. That "
+                         "worktree stays there: only what was pushed to the remote reaches you (look for the branch "
+                         "with git ls-remote).")
+        delivery = self._delivery.record(key) if self._delivery is not None and key else None
+        if delivery is not None and delivery.state == "pr_open" and delivery.pr_url:
+            # A new session delivers from a branch of its own, so a change to this PR arrives as a new PR.
+            lines.append(f"Its PR {delivery.pr_url} (branch {delivery.branch}) was left open. If this message asks for "
+                         "changes to it, start from that branch (git fetch origin and check it out over your worktree's "
+                         "branch), and say in your report that your PR supersedes it.")
+        return "\n\n".join(lines)
 
     async def execute(
         self,
