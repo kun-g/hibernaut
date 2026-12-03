@@ -49,11 +49,9 @@ class TestSelectTests(unittest.TestCase):
         self.assertEqual(
             res.tests,
             (
-                "tests/integration/test_runner_pilot.py",
                 "tests/integration/test_runner_service.py",
                 "tests/integration/test_runner_stage1.py",
                 "tests/integration/test_runner_tool_gate.py",
-                "tests/unit/test_runner_pilot.py",
                 "tests/unit/test_runner_service.py",
                 "tests/unit/test_runner_stage1.py",
                 "tests/unit/test_runner_tool_gate.py",
@@ -61,13 +59,13 @@ class TestSelectTests(unittest.TestCase):
         )
 
     def test_runner_service_program_and_deploy_example_select_the_tests_that_start_it(self) -> None:
-        # The check program is run as a script; no test imports everything that starts it.
-        program = select_tests(["src/runner/protocol_check.py"])
+        # The node service is started as a module; no test imports everything that starts it.
+        program = select_tests(["src/runner/agent_service.py"])
         self.assertIn("tests/integration/test_runner_service.py", program.tests)
-        self.assertIn("tests/integration/test_runner_pilot.py", program.tests)
-        self.assertEqual(select_tests(["deploy/runner/runner.example.toml"]).tests, (
-            "tests/integration/test_runner_service.py",
-            "tests/unit/test_runner_service.py",
+        self.assertEqual(select_tests(["deploy/runner/agent-runner.example.toml"]).tests, (
+            "tests/integration/test_runner_remote.py",
+            "tests/unit/test_runner_remote.py",
+            "tests/unit/writable_sde_examples/test_writable_sde_examples.py",
         ))
 
     def test_taskboard_service_entry_and_example_config_select_service_tests(self) -> None:

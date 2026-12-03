@@ -11,7 +11,6 @@ from typing import Any, Final, cast
 from collections.abc import Mapping
 
 from runner.cli_drivers import TemplateCLIDriver
-from runner.protocol_check import PROTOCOL_CHECK_EXECUTOR_ID
 from runner.service import RunnerServiceConfig, parse_service_config, run_service
 from runner.workspace_guard import WORKSPACE_READ_TOOLS, workspace_read_refusal
 
@@ -52,7 +51,7 @@ def _parse_driver(raw: object) -> TemplateCLIDriver:
     if not isinstance(raw, Mapping) or len(cast(Mapping[str, Any], raw)) != 1:
         raise ValueError("exactly one [executors.<id>] is required")
     ((name, table),) = cast(Mapping[str, Any], raw).items()
-    if not _NAME_RE.fullmatch(name) or name == PROTOCOL_CHECK_EXECUTOR_ID:
+    if not _NAME_RE.fullmatch(name):
         raise ValueError(f"executors.{name}: the name cannot be used")
     if not isinstance(table, Mapping):
         raise ValueError(f"[executors.{name}] must be a table")

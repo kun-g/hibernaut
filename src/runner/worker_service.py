@@ -16,7 +16,6 @@ from runner.cli_drivers import CLIDriver, TemplateCLIDriver, ToolHookStyle
 from runner.config import parse_runner_config
 from runner.orca_terminal import OrcaCLIDriver
 from runner.protocol import DriverKind
-from runner.protocol_check import PROTOCOL_CHECK_EXECUTOR_ID
 from runner.service import RELAY_PATH, RunnerServiceConfig, run_service
 from runner.workspace_guard import WORKSPACE_WRITE_TOOLS, workspace_write_refusal
 
@@ -118,7 +117,7 @@ def _parse_worker_drivers(raw: object, *, node_surface: str) -> dict[str, CLIDri
         raise ValueError("at least one [executors.<id>] is required")
     drivers: dict[str, CLIDriver] = {}
     for name, table in cast(Mapping[str, Any], raw).items():
-        if not _NAME_RE.fullmatch(name) or name == PROTOCOL_CHECK_EXECUTOR_ID:
+        if not _NAME_RE.fullmatch(name):
             raise ValueError(f"executors.{name}: the name cannot be used")
         if not isinstance(table, Mapping):
             raise ValueError(f"[executors.{name}] must be a table")

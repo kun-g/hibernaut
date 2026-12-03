@@ -11,7 +11,7 @@ from agent_runtime.app.bootstrap import open_runner
 from agent_runtime.app.config import parse_config
 from runner.agent_service import parse_agent_service_config
 from tests.support.runner_composition import raw_config, relay
-from tests.support.runner_pilot_support import write_token
+from tests.support.runner_support import write_token
 
 _DIRECT = {"listen_host": "100.64.0.1", "tls_cert_file": "hub.pem", "tls_key_file": "hub.key",
            "allowed_peers": ["100.64.0.2"]}

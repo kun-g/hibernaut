@@ -54,7 +54,7 @@
 
 **C3 往 GitHub 推任务分支的只有主控，用主控现有的 lambdatheory-agent 凭据，只推 `hb/*`，不强推。** 来自：冲突 4；事项 173，2026-12-02，Kun 定（改用 lambdatheory-agent）。
 
-**C4 不配置就不启用：`[runner.sde]` 不写时，本机 SDE、只读试点和只读节点的行为都不变。** 来自：事项 173。
+**C4 不配置就不启用：`[runner.sde]` 不写时，本机 SDE 和只读节点的行为都不变。** 来自：事项 173。（原文还有只读试点，试点 2026-12-03 已删除。）
 
 **C5 交互角色不静默改成 headless：列进 `[runner.sde] roles` 的角色必须是 `interactive = false`。** 来自：`docs/runner.md` §4 的 3C。
 

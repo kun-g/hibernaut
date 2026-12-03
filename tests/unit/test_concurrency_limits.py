@@ -371,7 +371,7 @@ class TestProjectLimit(PoolCase):
 class TestExecutorLimit(PoolCase):
     async def test_one_executor_runs_at_most_its_limit_across_projects(self):
         async with self.daemon(executors={"sde": {"max_concurrency": 1}},
-                               projects={"a": TASKS, "b": {"inbox_id": "proj:b", "executor": "sde"}}) as daemon:
+                               projects={"a": TASKS, "b": {"inbox_id": "proj:b", "default_agent": "sde"}}) as daemon:
             self.post(daemon, "proj:a:issue-1", "block-1", executor="sde")
             # The project default and the deployment default count as well as an explicit executor_id.
             self.post(daemon, "proj:b", "block-2")

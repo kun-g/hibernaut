@@ -160,7 +160,6 @@ Linux 上没有钥匙串，令牌文件放在 `hibernaut` 用户下，影子任�
 - 家目录换成 `--home`。
 - Homebrew 的 uv 换成 `~/.local/bin/uv`，其他 Homebrew 命令换成 `/usr/bin/` 下的。
 - 本机槽位（`[runner.local] max_concurrent`，旧写法 `[runtime] max_concurrency`）改成 `--max-concurrency`（默认 2，按 16 GB 内存定，以后改这一行即可）。已部署的配置从旧写法换到新写法用 `deploy/linux/migrate_local_slots.py check|apply|rollback`：`apply` 留一份 `hibernaut.toml.bak-local-slots`（已被 `.gitignore` 的 `hibernaut.toml.bak-*` 覆盖，不挡自动更新）、原子替换，数字不变，运行中的 hb 自行热加载，不用重启；回退代码到没有 `[runner.local]` 的版本之前先 `rollback`。
-- `[runner_pilot]` 关掉（试点 Runner 只支持 macOS）。
 - `[ops_tools]` 加上 Dokploy 凭据代理的地址和客户端令牌文件（见上节）；Mac 配置里没有 `[ops_tools]` 就不加。
 
 如果还有 macOS 路径留下，它报错、不写文件。
@@ -184,6 +183,23 @@ python3 deploy/linux/make_config.py ~/workspace/runtime/repos/hibernaut/hibernau
 这些文件原来只在 Mac 的工作区里，已经放进 kun-g/workspace 的一个 PR，那个 PR 合并后克隆里才有。少了哪个，`--check` 都会指出来。
 
 空闲派活（`runtime/tools/idle_work`）在 Linux 上不判断人在不在电脑前，只看额度和负载（Kun 2026-12-01）。
+
+### 改生产配置
+
+上线以后 `hibernaut.toml` 在主机上手工维护，`make_config.py` 只用于第一次生成。它有 IP、飞书 open_id 和本机路径，不进这个公开仓库；历史记在 `hibernaut` 用户的本地裸仓库 `~/.hb-config.git` 里，工作树就是 hb 检出（检出的 `.gitignore` 忽略 `hibernaut.toml`，两个仓库互不干扰）：
+
+```bash
+hbcfg() { git --git-dir="$HOME/.hb-config.git" --work-tree="$HOME/workspace/runtime/repos/hibernaut" "$@"; }
+cd ~/workspace/runtime/repos/hibernaut
+hbcfg diff                                    # 先看有没有没记下的改动，有就先提交
+cp -p hibernaut.toml .hibernaut.toml.candidate   # 编辑这份；以点开头的名字被检出忽略，不挡自动更新
+PYTHONPATH=src ~/.local/bin/python3.13 -m agent_runtime.app.main --config .hibernaut.toml.candidate --check \
+  && mv .hibernaut.toml.candidate hibernaut.toml && hbcfg commit -am "<改了什么、为什么>"
+```
+
+回到上一版：`(umask 077; hbcfg show HEAD~1:hibernaut.toml > .hibernaut.toml.candidate)`，同样 `--check` 后替换并提交。
+
+改 `[runner]`（`executors` 名单与 `[runner.local] max_concurrent` 除外）、派给节点的 agent 的 `max_concurrency`、`[switchboard]`、`[memory_hub]`、`[collaboration]`、`[experts]` 或存储路径时热加载会拒绝，整份新配置都不生效，要 `systemctl --user restart hibernaut`。代码删掉某个配置键之前，先从生产配置里拿掉它再合并：自动更新换上新代码后直接重启，配置读不进就起不来。
 
 `hibernaut-workspace-pull.timer` 快进 `~/workspace`。快进不了时（不在 main、有本地改动、和 origin/main 分叉、fetch 失败），服务以退出码 1 失败，原因写在 journal 里，在 `systemctl --user --failed` 里能看到；不会悄悄停在旧版本。
 

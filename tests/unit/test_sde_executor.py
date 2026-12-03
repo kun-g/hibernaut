@@ -32,7 +32,7 @@ from tests.support.sde_executor import BUGGY, FIXED, PASS, dev, event
 class TestSDEConfig(unittest.TestCase):
     def test_role_only_uses_documented_defaults(self):
         cfg = parse_config({
-            "executors": {"sde": {"role": "sde"}, "coder-reviewer": {"role": "coder-reviewer"}},
+            "executors": {"sde": {"role": "sde"}, "code-reviewer": {"role": "code-reviewer"}},
         })
         role = cfg.roles["sde"]
         p = role.profile
@@ -41,7 +41,7 @@ class TestSDEConfig(unittest.TestCase):
             (p.harness, p.launcher.name, p.billing, p.model, p.effort),
             ("claude-code", "claude", "subscription", "claude-opus-5-5", "high"),
         )
-        self.assertEqual(role.sde, SDEOptions(review=True, reviewer="coder-reviewer", max_review_rounds=3))
+        self.assertEqual(role.sde, SDEOptions(review=True, reviewer="code-reviewer", max_review_rounds=3))
         self.assertNotIn("sde", cfg.executors)
 
     def test_four_settings_and_review_switch_are_separate(self):
@@ -59,7 +59,7 @@ class TestSDEConfig(unittest.TestCase):
         self.assertEqual(role.sde, SDEOptions(review=False, reviewer="code-reviewer", max_review_rounds=5))
 
     def test_invalid_settings_fail_with_a_reason(self):
-        reviewer = {"coder-reviewer": {"role": "coder-reviewer"}}
+        reviewer = {"code-reviewer": {"role": "code-reviewer"}}
         cases = {
             "executors.sde: review must be true or false": {"review": "false"},
             "executors.sde: max_review_rounds must be a positive integer": {"max_review_rounds": 0},
@@ -67,7 +67,7 @@ class TestSDEConfig(unittest.TestCase):
             "executors.sde: unsupported effort 'ultra'": {"effort": "ultra"},
             "executors.sde: command not supported": {"command": "claude"},
             "executors.sde: reviewer 'ghost' is not a declared executor; choose a code-reviewer executor or a "
-            r"CLI executor \(claude, coder-reviewer, cursor-agent, dsh, grok\)": {"reviewer": "ghost"},
+            r"CLI executor \(claude, code-reviewer, cursor-agent, dsh, grok\)": {"reviewer": "ghost"},
         }
         for message, override in cases.items():
             with self.subTest(message), self.assertRaisesRegex(ValueError, message):
@@ -78,7 +78,7 @@ class TestSDEConfig(unittest.TestCase):
         cfg = parse_config({"executors": {"sde": {"role": "sde", "review": False}}})
         self.assertFalse(cfg.roles["sde"].sde.review)  # type: ignore[union-attr]
         with self.assertRaisesRegex(ValueError, "executors.reviewer: review not supported for role 'code-reviewer'"):
-            parse_config({"executors": {"reviewer": {"role": "coder-reviewer", "review": True}}})
+            parse_config({"executors": {"reviewer": {"role": "code-reviewer", "review": True}}})
 
     def test_sde_alone_is_enough_to_leave_ingest_only(self):
         cfg = parse_config({
@@ -184,7 +184,7 @@ class TestSDEThroughWorker(unittest.IsolatedAsyncioTestCase):
         reviewer = Mock()
         reviewer.check_launch.return_value.action = "allow"
         reviewer.review = self.review
-        reviewer.format_review.side_effect = lambda review: render_review(review, executor_id="coder-reviewer", settings="test")
+        reviewer.format_review.side_effect = lambda review: render_review(review, executor_id="code-reviewer", settings="test")
         executor = SDEExecutor(profile=ClaudeCodeProfile(name="sde"), options=SDEOptions(), reviewer=reviewer,
                                worktree_manager=self.manager, inbox_checkout_map={}, tasks=SQLiteTaskMetadataStore(self.db))
         executor._pin = self.pin

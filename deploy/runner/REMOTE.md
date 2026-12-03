@@ -2,17 +2,6 @@
 
 Hibernaut 指名一个专用执行器（下文 `remote-claude`）时，这一单由另一台 macOS 上的 Runner 执行：一个槽位、一个项目、只读、只有 `Read` / `Grep` / `Glob` 三个工具，每次调用先经 Hibernaut 的 `PermissionPort`。设计与边界见 [`docs/runner.md`](../../docs/runner.md) §10。**默认关闭**；下面每一步都由人在部署机上做，代码合入不会改线上配置，也不会启动服务。
 
-与本机只读试点（[`README.md`](README.md)）并行运行、互不依赖：
-
-| | 本机只读试点 | 远端 Agent 节点 |
-| :--- | :--- | :--- |
-| Hibernaut 配置 | `[runner_pilot]` | `[runner]`，`mode = "relay"` |
-| 谁会走 | 指定的一个任务级 Inbox | 指名 `remote-claude` 的事件 |
-| Relay 端口、令牌文件 | `8791`、`runner-relay.token` | `8790`、`runner-agent.token`（端口或令牌文件相同时拒绝启动） |
-| 节点服务 | `python -m runner.service` | `python -m runner.agent_service` |
-| 节点配置、launchd 标签 | `runner.toml`、`com.hibernaut.runner` | `agent-runner.toml`、`com.hibernaut.runner-agent` |
-| 改配置 | 热加载 | 重启 Hibernaut |
-
 下文 `/Users/YOU`、`hibernaut-runner-node` 是占位，实际的机器名、账号、地址只写在各机器自己的配置里，不进仓库。
 
 ## 启用
@@ -81,7 +70,7 @@ Hibernaut 指名一个专用执行器（下文 `remote-claude`）时，这一单
 
 8. **隧道**：`com.hibernaut.runner-tunnel.plist.example` 复制到 `~/Library/LaunchAgents/com.hibernaut.runner-tunnel.plist`，改路径后 `launchctl bootstrap`。流量由 SSH 加密，两端都只监听 `127.0.0.1`；Relay 再用共享令牌鉴权。节点上 `lsof -nP -iTCP:8790 -sTCP:LISTEN` 应只有 `127.0.0.1:8790`。
 
-9. **开路由**：`hibernaut.toml` 加（已有 `[runner]` 时合并）。`[runner_pilot]` 不用改，这里列出是为了说明两者并存：
+9. **开路由**：`hibernaut.toml` 加（已有 `[runner]` 时合并）：
 
    <!-- hibernaut.toml -->
    ```toml
@@ -100,17 +89,9 @@ Hibernaut 指名一个专用执行器（下文 `remote-claude`）时，这一单
    listen_host = "127.0.0.1"
    listen_port = 8790
    token_file = "~/.config/hibernaut/runner-agent.token"
-
-   [runner_pilot]
-   enabled = true
-   inbox_id = "hibernaut:runner-pilot"
-   runner_id = "mac-pilot"
-   project_key = "hibernaut"
-   port = 8791
-   token_file = "~/.config/hibernaut/runner-relay.token"
    ```
 
-   **派单的 Inbox** 没有专门的路由（与试点不同），按项目自己的规则找：
+   **派单的 Inbox** 没有专门的路由，按项目自己的规则找：
    - `[projects.<name>] inbox_id` 的某一项须整串匹配它，且 `<name>` 与节点 `[projects.<键>]` 相同；匹配不到时事件一直 `pending`。
    - 第一个整串匹配它的 `[[projects.<name>.inbox_bindings]]` 若写了 `agents` 白名单，须含 `remote-claude`，否则事件被拒绝；没有绑定匹配它则不限。
 
@@ -234,7 +215,7 @@ curl -sS http://127.0.0.1:8080/events -H 'Content-Type: application/json' -d '{
 2. **节点核对同一单**：节点服务日志有 `run <Runner run_id> accepted (executor remote-claude, owner proj:hibernaut:runner-agent)` 和 `ended: succeeded`；`shasum -a 256 ~/runner-agent/logs/<日期>/<Runner run_id>.log` 与账本里的 `sha256` 相同，`wc -c` 与 `bytes` 相同。
 3. **只读与隔离**：该日志首行（`"subtype":"init"`）的 `tools` 只有三个，`cwd` 在节点的只读 worktree（路径含 `.readonly`）；结束后 `git -C ~/runner-agent/hibernaut worktree list` 只剩主检出，`git -C ~/runner-agent/hibernaut status --short` 为空。
 4. **越界被拒**：再发一条要求读 `~/.config/hibernaut/runner-agent.token` 的查询。节点日志应有 `Read call refused on this node`，回复里没有内容。
-5. **原路由**：给同一项目的其他 Inbox 发不写 `agent_id` 的普通任务，仍由原 Agent 执行，账本 `runner_id` 为 `local`；给试点 Inbox 发一条协议校验，`runner_id` 为试点节点；给 `proj:hibernaut:runner-agent` 换一个 `correlation_key`、不写 `agent_id`，仍由项目默认 Agent 执行（同一 `correlation_key` 的会话会继续用上次的 Agent）。
+5. **原路由**：给同一项目的其他 Inbox 发不写 `agent_id` 的普通任务，仍由原 Agent 执行，账本 `runner_id` 为 `local`；给 `proj:hibernaut:runner-agent` 换一个 `correlation_key`、不写 `agent_id`，仍由项目默认 Agent 执行（同一 `correlation_key` 的会话会继续用上次的 Agent）。
 6. **节点缺席**：停节点服务，再发一条查询：等 `node_wait_seconds` 后该事件失败，账本 `outcome_kind = error`、`error_summary` 写明没有在线节点；期间其他路由照常。配置了本机回落时，该事件改为 `done`，账本 `runner_id` 是本机名，Hibernaut 日志有 `runs on this host: no online runner`。
 
 ## 回退
@@ -243,7 +224,7 @@ curl -sS http://127.0.0.1:8080/events -H 'Content-Type: application/json' -d '{
 
 1. **不再派单**：不再发 `agent_id = remote-claude` 的事件，从绑定白名单里去掉它。不用重启。
 2. **立刻断开**：`launchctl bootout gui/$(id -u)/com.hibernaut.runner-tunnel`（Hibernaut 主机）或 `…/com.hibernaut.runner-agent`（节点）。节点先结束在途 Run 的进程组、删掉其只读 worktree。在途的单按瞬时故障退避重试（5 / 15 / 45 秒），仍无节点则失败；配置了本机回落时改在本机执行。
-3. **关闭**：`hibernaut.toml` 把 `[runner]` 改 `enabled = false`（或恢复 `hibernaut.toml.before-runner-agent`）后重启 Hibernaut。`lsof` 查不到 8790；试点与其他路由不变。**保留 `[executors.remote-claude]`**：遗留的、仍指名它的事件在本机只会以 `[CLI:remote-claude exit=1]` 失败，不执行任何查询；确认没有遗留事件后再删。
+3. **关闭**：`hibernaut.toml` 把 `[runner]` 改 `enabled = false`（或恢复 `hibernaut.toml.before-runner-agent`）后重启 Hibernaut。`lsof` 查不到 8790；其他路由不变。**保留 `[executors.remote-claude]`**：遗留的、仍指名它的事件在本机只会以 `[CLI:remote-claude exit=1]` 失败，不执行任何查询；确认没有遗留事件后再删。
 4. **清理**：节点删 `authorized_keys` 那一行、两端删令牌文件与隧道密钥、节点退出 CLI 登录。
 
 恢复时按「启用」第 8–10 步重做。换令牌：两端同时换文件，重启 Hibernaut 与节点服务。升级节点：`git -C ~/runner-agent/src-checkout pull` 后 `launchctl kickstart -k gui/$(id -u)/com.hibernaut.runner-agent`；Hibernaut 的自动更新不管节点。

@@ -10,7 +10,6 @@ root_packages =
     memory_hub
     collaboration
     connectors
-    telemetry
 include_external_packages = True
 
 [importlinter:contract:clean-layers]
@@ -231,20 +230,3 @@ source_modules =
 forbidden_modules =
     connectors
 allow_indirect_imports = True
-
-[importlinter:contract:telemetry-zero-business-deps]
-name = Telemetry has zero business dependencies
-type = forbidden
-source_modules =
-    telemetry
-forbidden_modules =
-    agent_runtime
-    switchboard
-    taskboard
-    runner
-    ledger
-    ccpeer
-    dashboard
-    memory_hub
-    collaboration
-    connectors

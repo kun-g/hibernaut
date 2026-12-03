@@ -245,7 +245,7 @@ class _Harness(unittest.IsolatedAsyncioTestCase):
         return [r for r in rows if role is None or r["role"] == role]
 
     def reviewer(self):
-        return CoderReviewerExecutor(profile=ClaudeCodeProfile(name="coder-reviewer", launcher=self.launcher),
+        return CoderReviewerExecutor(profile=ClaudeCodeProfile(name="code-reviewer", launcher=self.launcher),
                                      workspaces=self.workspaces, tasks=self.tasks)
 
     async def independent_prompt(self, payload):
@@ -414,7 +414,7 @@ class TestCitedGuidance(ReviewFlowCase):
 
 class TestIndependentReview(_Harness):
     def review_payload(self, **extra):
-        return {"executor_id": "coder-reviewer", "text": "the task", "base_ref": "main", **extra}
+        return {"executor_id": "code-reviewer", "text": "the task", "base_ref": "main", **extra}
 
     async def review(self, payload, correlation_key="review:task:1"):
         outcome = await self.reviewer().execute([event(payload, correlation_key)], None, self.caps)
@@ -510,7 +510,7 @@ class TestNonAsciiDiffPaths(_Harness):
         self.assertIn(self.CN_BODY, guidance)
 
     async def explicit_review(self):
-        prompt = await self.independent_prompt({"executor_id": "coder-reviewer", "text": "the task", "base_ref": "main",
+        prompt = await self.independent_prompt({"executor_id": "code-reviewer", "text": "the task", "base_ref": "main",
                                                 "explicit_workdir": str(self.repo)})
         return {"prompt": prompt}
 
