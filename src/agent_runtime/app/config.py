@@ -37,7 +37,13 @@ from agent_runtime.adapters.executor_cli.steward import STEWARD_ROLE
 from agent_runtime.adapters.executor_cli.reclaim_sweep import DEFAULT_SWEEP_INTERVAL_SECONDS
 from agent_runtime.adapters.executor_cli.worktree import WorktreeBackend
 from agent_runtime.adapters.memory_bridge import DEFAULT_GC_INTERVAL_SECONDS
-from agent_runtime.adapters.permissions.security import proxy_service_url
+from agent_runtime.adapters.permissions.security import (
+    PERMISSION_TIERS,
+    AutoModePermissionAdapter,
+    PermissionTable,
+    PermissionTier,
+    proxy_service_url,
+)
 from agent_runtime.app.config_redaction import scrub
 from agent_runtime.app.projects import (
     AgentConfig,
@@ -173,6 +179,8 @@ class ProjectConfig:
     max_concurrency: int | None = None
     # What the project is, for a Steward outside it that may send work here.
     description: str = ""
+    # [projects.<p>.permissions]: which tools run, go to the Steward first, or wait for a person, over the defaults.
+    permissions: PermissionTable | None = None
 
     def route(self, inbox_id: str, runtime_default: str | None = None) -> InboxRoute:
         bound = next((b.binding for b in (*self.expert_bindings, *self.inbox_bindings) if b.rule.matches(inbox_id)), None)
@@ -1384,6 +1392,47 @@ _MEMORY_HUB_KEYS = frozenset({
 _MEMORY_ROLES: tuple[AccessRole, ...] = ("readonly", "propose", "admin")
 
 
+def _permission_tiers(where: str, item: Mapping[str, Any]) -> dict[str, PermissionTier]:
+    tiers: dict[str, PermissionTier] = {}
+    for tier in PERMISSION_TIERS:
+        raw = item.get(tier, [])
+        if not isinstance(raw, list) or not all(isinstance(v, str) and v.strip() for v in cast(list[object], raw)):
+            raise ValueError(f"{where}.{tier} must be an array of tool names")
+        for value in cast(list[str], raw):
+            tool = value.strip()
+            if tool in tiers:
+                raise ValueError(f"{where}: '{tool}' is in both {tiers[tool]} and {tier}")
+            tiers[tool] = tier
+    return tiers
+
+
+def _parse_permissions(where: str, raw: object) -> PermissionTable:
+    table = _Table(raw, where, frozenset({*PERMISSION_TIERS, "roles"}))
+    by_role: dict[str, PermissionTable] = {}
+    for role, entry in table.table("roles", frozenset(ROLES)).tables(frozenset(PERMISSION_TIERS)).items():
+        by_role[role] = PermissionTable(_permission_tiers(f"{where}.roles.{role}", entry.raw))
+    return PermissionTable(_permission_tiers(where, table.raw), by_role)
+
+
+def _validate_permissions(projects: Mapping[str, ProjectConfig], runner: RunnerLinkConfig) -> None:
+    # A project table decides between doing, asking and waiting; it never lifts a block of the code or [runner].
+    blocked = AutoModePermissionAdapter.DEFAULT_BLOCK_TOOLS | (runner.block_tools if runner.enabled else frozenset[str]())
+    for name, project in projects.items():
+        table = project.permissions
+        if table is None:
+            continue
+        for where, tiers in ((f"projects.{name}.permissions", table.tiers),
+                             *((f"projects.{name}.permissions.roles.{r}", t.tiers) for r, t in table.roles.items())):
+            lifted = sorted(t for t, tier in tiers.items() if tier != "block" and t in blocked)
+            if lifted:
+                raise ValueError(f"{where}: {', '.join(lifted)} is blocked for every project and stays blocked")
+            waitless = sorted(t for t, tier in tiers.items()
+                              if tier in ("steward", "person") and t in AutoModePermissionAdapter.WAITLESS_TOOLS)
+            if waitless:
+                raise ValueError(f"{where}: {', '.join(waitless)} can only be allowed or blocked; its caller never "
+                                 "waits for an answer")
+
+
 class _Table:
     # One table of a section: typed reads that name the offending key.
     def __init__(self, raw: Any, where: str, keys: frozenset[str] | None = None) -> None:
@@ -1958,7 +2007,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     project_keys = frozenset({
         "repo", "checkout", "inbox_id", "inbox_bindings", "default_agent", "description", "max_concurrency",
         "worktree_backend", "terminal_backend", "orca_create_terminal", "handoff", "delivery", "experts",
-        "expert_readonly_projects", "github_poll", "poll_labels", "feishu_chat_id", "release",
+        "expert_readonly_projects", "github_poll", "poll_labels", "feishu_chat_id", "release", "permissions",
     })
     for name, table_entry in root.table("projects").tables(project_keys).items():
         item = table_entry.raw
@@ -2009,6 +2058,8 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
             agents=tuple(agents.values()),
             max_concurrency=_max_concurrency(f"projects.{name}", item),
             description=_optional_text(f"projects.{name}", item, "description"),
+            permissions=_parse_permissions(f"projects.{name}.permissions", item["permissions"])
+            if "permissions" in item else None,
         )
     pool = ExpertPoolRegistry(collaboration.experts)
     memory_keys = {name: project_memory_key(project.inbox_id) for name, project in projects.items()}
@@ -2028,6 +2079,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     _validate_pretest_inboxes(runtime, projects)
 
     runner = parse_runner_link(raw.get("runner"), agents=agents, templates=executors, base_dir=base_dir)
+    _validate_permissions(projects, runner)
     _validate_runner_sde(runner, roles)
     _validate_runner_autonomous(runner, roles)
     for name in runner.autonomous.executors:

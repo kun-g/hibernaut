@@ -122,7 +122,7 @@ class World:
         path = channel_path(self.root / "hb.db")
         assert path is not None
         access = MemoryAccess(grants=SQLiteMemoryGrantStore(db), sessions=SQLiteSessionStoreAdapter(db), path=path)
-        access.activate(self.registry.memory_for, self.permissions)
+        access.activate(self.registry.memory_for, lambda _inbox, _agent: self.permissions)
         return access
 
     @contextlib.asynccontextmanager

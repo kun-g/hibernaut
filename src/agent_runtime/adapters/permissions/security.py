@@ -3,11 +3,26 @@ from __future__ import annotations
 import json
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, TypeAlias
 
 from agent_runtime.core.models import PermissionDecision
+
+# allow: done at once; steward: the dispatcher (Steward) settles it first and a person only what it cannot; person:
+# a person decides; block: never done.
+PermissionTier: TypeAlias = Literal["allow", "steward", "person", "block"]
+PERMISSION_TIERS: tuple[PermissionTier, ...] = ("allow", "steward", "person", "block")
+
+
+@dataclass(frozen=True, slots=True)
+class PermissionTable:
+    # tool -> tier, as one project ([projects.<p>.permissions]) or one role of it writes it. A tool it leaves out
+    # keeps the tier of the table below.
+    tiers: Mapping[str, PermissionTier] = field(default_factory=lambda: dict[str, PermissionTier]())
+    # role -> its own table, over this one.
+    roles: Mapping[str, PermissionTable] = field(default_factory=lambda: dict[str, "PermissionTable"]())
 
 
 class AutoModePermissionAdapter:
@@ -64,6 +79,9 @@ class AutoModePermissionAdapter:
             "delivery.merge",
         }
     )
+    # Nothing by default: every known tool that waits today is spending, outbound, deleting, irreversible or a
+    # business judgment, and one the gate does not know cannot be judged undoable. A project table moves tools here.
+    DEFAULT_STEWARD_TOOLS: frozenset[str] = frozenset()
     DEFAULT_DEFER_TOOLS: frozenset[str] = frozenset(
         {
             "send_email",
@@ -81,6 +99,35 @@ class AutoModePermissionAdapter:
             "dump_env_secrets",
         }
     )
+    # Tools whose callers only run or refuse them: nothing waits for an answer, so a table may only allow or block them.
+    WAITLESS_TOOLS: frozenset[str] = frozenset(
+        {
+            "code_reviewer.launch",
+            # Asks again on every resume, so an answer never lets it through.
+            "orca.agent.launch",
+            "memory_search",
+            "memory_read",
+            "memory_propose_write",
+            "read_memory",
+            "write_memory",
+            "gitlab.request_merge",
+            "gitlab.merge_status",
+            # The Steward's own tools that a gate only lets through or turns into a tool error.
+            "list_sessions",
+            "list_events",
+            "git_read",
+            "read_file",
+            "search_files",
+            "list_files",
+            "check_projects",
+            "onboard_project",
+            "complete_project",
+            "runtime_status",
+            "create_repo",
+            "dokploy",
+            "release_tag",
+        }
+    )
     DANGEROUS_SUBSTRINGS: tuple[str, ...] = (
         "rm -rf",
         "DROP TABLE",
@@ -93,10 +140,31 @@ class AutoModePermissionAdapter:
         allow_tools: frozenset[str] | None = None,
         defer_tools: frozenset[str] | None = None,
         block_tools: frozenset[str] | None = None,
+        steward_tools: frozenset[str] | None = None,
     ) -> None:
         self._allow_tools = allow_tools if allow_tools is not None else self.DEFAULT_ALLOW_TOOLS
         self._defer_tools = defer_tools if defer_tools is not None else self.DEFAULT_DEFER_TOOLS
         self._block_tools = block_tools if block_tools is not None else self.DEFAULT_BLOCK_TOOLS
+        self._steward_tools = steward_tools if steward_tools is not None else self.DEFAULT_STEWARD_TOOLS
+
+    def with_tables(self, *tables: PermissionTable) -> AutoModePermissionAdapter:
+        # Each table over the one before: a tool it names takes that tier and leaves the others. What this gate blocks
+        # stays blocked (the config refuses a table that tries otherwise).
+        sets: dict[PermissionTier, set[str]] = {
+            "allow": set(self._allow_tools), "steward": set(self._steward_tools),
+            "person": set(self._defer_tools), "block": set(self._block_tools),
+        }
+        for table in tables:
+            for tool, tier in table.tiers.items():
+                if tool in self._block_tools:
+                    continue
+                for tools in sets.values():
+                    tools.discard(tool)
+                sets[tier].add(tool)
+        return AutoModePermissionAdapter(
+            allow_tools=frozenset(sets["allow"]), steward_tools=frozenset(sets["steward"]),
+            defer_tools=frozenset(sets["person"]), block_tools=frozenset(sets["block"]),
+        )
 
     def check(self, tool_name: str, args: dict[str, Any]) -> PermissionDecision:
         if tool_name in self._block_tools:
@@ -117,6 +185,13 @@ class AutoModePermissionAdapter:
             return PermissionDecision(
                 action="defer",
                 reason=f"High-impact tool '{tool_name}' requires human approval.",
+            )
+
+        if tool_name in self._steward_tools:
+            return PermissionDecision(
+                action="defer",
+                reason=f"Tool '{tool_name}' goes to the dispatcher first, then to a person.",
+                ask="steward",
             )
 
         if tool_name in self._allow_tools:
