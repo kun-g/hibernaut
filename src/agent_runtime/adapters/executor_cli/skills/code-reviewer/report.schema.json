@@ -1,0 +1,73 @@
+{
+  "type": "object",
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "pass",
+        "changes_requested"
+      ]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "blocking": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "location": {
+            "type": "string"
+          },
+          "trigger": {
+            "type": "string"
+          },
+          "impact": {
+            "type": "string"
+          },
+          "fix": {
+            "type": "string"
+          },
+          "guidance_path": {
+            "type": "string"
+          },
+          "guidance_clause": {
+            "type": "string"
+          },
+          "basis": {
+            "type": "string",
+            "enum": [
+              "unfixed_previous",
+              "introduced_since_previous"
+            ]
+          },
+          "previous_item": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "location",
+          "trigger",
+          "impact"
+        ]
+      }
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "developer_messages": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "required": [
+    "verdict",
+    "summary",
+    "blocking"
+  ]
+}
