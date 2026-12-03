@@ -80,38 +80,47 @@ def test_other_suspensions_keep_the_approval_label():
     assert node_wait_label({"sde": {"stage": "needs_input"}}, "sde") == ""
 
 
-def _router(tmp_path, *nodes):
+@pytest.fixture
+def make_router(tmp_path):
     from runner.registry import NodeRegistry, RunnerRouter
 
-    registry = NodeRegistry()
-    for runner_id, online, executors in nodes:
-        daemon = AutonomousNodeDaemon(runner_id=runner_id, max_concurrent=1,
-                                      executors_by_project={"demo": {name: NodeSDE() for name in executors}})
-        registry.register(runner_id, registry.next_epoch(runner_id), daemon.capabilities_sync())
-        if not online:
-            registry.mark_offline(runner_id, 1)
-        daemon.close()
-    return RunnerRouter(registry, WorkspaceAffinityStore(tmp_path / "router.db"))
+    stores: list[WorkspaceAffinityStore] = []
+
+    def make(*nodes):
+        registry = NodeRegistry()
+        for runner_id, online, executors in nodes:
+            daemon = AutonomousNodeDaemon(runner_id=runner_id, max_concurrent=1,
+                                          executors_by_project={"demo": {name: NodeSDE() for name in executors}})
+            registry.register(runner_id, registry.next_epoch(runner_id), daemon.capabilities_sync())
+            if not online:
+                registry.mark_offline(runner_id, 1)
+            daemon.close()
+        stores.append(WorkspaceAffinityStore(tmp_path / f"router{len(stores)}.db"))
+        return RunnerRouter(registry, stores[-1])
+
+    yield make
+    for store in stores:
+        store.close()
 
 
-def test_a_node_that_refused_for_lack_of_a_slot_is_the_one_to_wait_for(tmp_path):
+def test_a_node_that_refused_for_lack_of_a_slot_is_the_one_to_wait_for(make_router):
     from runner.registry import NoEligibleRunnerError
     from tests.support.autonomous_runner import autonomous_request
 
-    router = _router(tmp_path, ("mbp-auto", True, ["sde"]), ("mm5-auto", False, ["sde"]), ("codex-lab-auto", True, ["gpt"]))
+    router = make_router(("mbp-auto", True, ["sde"]), ("mm5-auto", False, ["sde"]), ("codex-lab-auto", True, ["gpt"]))
     with pytest.raises(NoEligibleRunnerError) as caught:
         router.select_node(autonomous_request(), exclude={"mbp-auto"})
     assert (caught.value.offline, caught.value.busy) == (("mm5-auto",), ("mbp-auto",))
 
 
-def test_a_pinned_node_that_no_longer_serves_the_executor_is_not_called_busy(tmp_path):
+def test_a_pinned_node_that_no_longer_serves_the_executor_is_not_called_busy(make_router):
     from dataclasses import replace
 
     from runner.protocol import PINNED_RUNNER_KEY
     from runner.registry import NoEligibleRunnerError
     from tests.support.autonomous_runner import autonomous_request
 
-    router = _router(tmp_path, ("mbp-auto", True, ["gpt"]))
+    router = make_router(("mbp-auto", True, ["gpt"]))
     req = autonomous_request()
     req = replace(req, metadata={**req.metadata, PINNED_RUNNER_KEY: "mbp-auto"})
     with pytest.raises(NoEligibleRunnerError) as caught:
@@ -141,11 +150,11 @@ def test_a_node_taken_off_the_config_is_not_waited_for_after_a_restart(tmp_path)
     (["sde"], {"mbp-auto"}, True, True),
     (["gpt"], set(), True, False),
 ])
-def test_a_bound_workspace_names_its_node_as_it_is(tmp_path, executors, exclude, online, busy):
+def test_a_bound_workspace_names_its_node_as_it_is(executors, exclude, online, busy, make_router):
     from runner.registry import NodeAffinityOfflineError
     from tests.support.autonomous_runner import autonomous_request
 
-    router = _router(tmp_path, ("mbp-auto", online, executors))
+    router = make_router(("mbp-auto", online, executors))
     req = autonomous_request()
     router._affinity.bind(namespace=req.namespace, project_key=req.project_key, owner_scope=req.owner_scope,
                           work_key=req.work_key, runner_id="mbp-auto")

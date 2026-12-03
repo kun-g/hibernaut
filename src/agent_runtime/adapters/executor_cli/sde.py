@@ -687,10 +687,11 @@ class SDEExecutor:
                          "with git ls-remote).")
         delivery = self._delivery.record(key) if self._delivery is not None and key else None
         if delivery is not None and delivery.state == "pr_open" and delivery.pr_url:
-            # A new session delivers from a branch of its own, so a change to this PR arrives as a new PR.
+            # The node names its own branch, which may or may not be the PR's; the report says which way it went.
             lines.append(f"Its PR {delivery.pr_url} (branch {delivery.branch}) was left open. If this message asks for "
-                         "changes to it, start from that branch (git fetch origin and check it out over your worktree's "
-                         "branch), and say in your report that your PR supersedes it.")
+                         "changes to it, start from that branch (fetch it from the repository the PR belongs to and "
+                         "check it out over your worktree's branch). Say in your report whether your delivery updated "
+                         "that PR or opened a new one that supersedes it.")
         return "\n\n".join(lines)
 
     async def execute(

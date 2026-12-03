@@ -36,8 +36,8 @@ class Host:
         return Silent()
 
 
-async def _run(tmp_path, body, outcome=None, online=True):
-    executor = Recorded(outcome or Silent())
+async def _run(tmp_path, body, outcome=None, online=True, executor=None):
+    executor = executor or Recorded(outcome or Silent())
     affinity = WorkspaceAffinityStore(tmp_path / "aff.db")
     hub = RunnerRelayHub(shared_token="test", affinity=affinity)
     node = AutonomousNodeDaemon(runner_id="mbp-auto", max_concurrent=1, executors_by_project={"demo": {"sde": executor}})
@@ -85,10 +85,40 @@ def test_a_move_that_waits_for_the_node_already_leaves_the_host(tmp_path):
 def test_a_bare_comment_brings_no_handover_to_start_a_task(tmp_path):
     async def body(bridge, executor, host):
         comment = replace(MESSAGE, source="github:issue_comment", payload={"comment_id": 3})
-        await bridge.execute([comment], HOST_SESSION, caps())
+        result = await bridge.execute([comment], HOST_SESSION, caps())
         assert executor.seen == [(None, ["github:issue_comment"])]
+        # The host's ID stays, so the handover still comes with the first message that brings work.
+        assert result.executor_session_id is None
+        await bridge.execute([MESSAGE], HOST_SESSION, caps())
+        assert executor.seen[1] == (None, ["test", "hb:handover"])
 
     asyncio.run(_run(tmp_path, body))
+
+
+class AsksThenFinishes:
+    def __init__(self):
+        self.seen = []
+
+    async def execute(self, events, session, caps):
+        self.seen.append(session.executor_session_id)
+        if len(self.seen) == 1:
+            return Suspend(request_id="req_n", prompt="ok?", session_checkpoint="cp", executor_session_id="claude-1")
+        return Silent()
+
+
+def test_a_node_turn_resumed_without_an_id_stays_the_nodes(tmp_path):
+    async def body(bridge, executor, host):
+        asked = await bridge.execute([MESSAGE], replace(HOST_SESSION, executor_session_id=""), caps())
+        assert isinstance(asked, Suspend)
+        suspended = replace(HOST_SESSION, executor_session_id=asked.executor_session_id,
+                            checkpoint=asked.session_checkpoint, pending_request_id="req_n", status="suspended")
+        answer = replace(MESSAGE, external_id="a", payload={"event_type": "approval.decided",
+                                                            "approval_request_id": "req_n", "approved": True})
+        done = await bridge.execute([answer], suspended, caps())
+        assert done.executor_session_id == "autonomous:claude-1@mbp-auto"
+        assert host.calls == 0
+
+    asyncio.run(_run(tmp_path, body, executor=AsksThenFinishes()))
 
 
 def test_a_session_waiting_on_a_request_stays_with_its_owner(tmp_path):

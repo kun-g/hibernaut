@@ -193,7 +193,9 @@ class AutonomousRunnerBridge:
                 if _brings_a_task(events):
                     details = self._legacy.handover(session) if self._legacy is not None else ""
                     handover = _handover_event(events, session, self._executor_id, details)
-                moved = True
+                # A no-op event (a bare comment) leaves the host's ID in place, so the handover still comes with
+                # the first message that brings work.
+                moved = handover is not None
                 session = replace(session, executor_session_id=None, status="active")
             elif self._legacy is not None:
                 # A task suspended mid-way keeps its owner, which knows what the open request and stage mean: delivery
@@ -396,9 +398,13 @@ class AutonomousRunnerBridge:
             )
 
         native = _tag_runner_suffix(outcome.executor_session_id, res.runner_id)
+        if not native and checkpoint is not None and checkpoint.runner_id:
+            # A resumed node turn may end without an ID; the stored one (unprefixed while suspended) is the node's.
+            native = _tag_runner_suffix(checkpoint.inner_executor_session_id, checkpoint.runner_id)
         # After a move "" records that nodes own the session even without a continuation, so the host's old CLI
         # session ID is not kept in its place (the worker keeps the stored one when given None).
-        owned_native = f"autonomous:{native}" if native else ("" if moved else None)
+        owned_native = (f"autonomous:{native}" if native
+                        else ("" if moved or checkpoint is not None else None))
         if isinstance(outcome, Emit):
             should_reclaim = outcome.close_session or (
                 outcome.delivery is not None and outcome.delivery.state in ("merged", "abandoned")
