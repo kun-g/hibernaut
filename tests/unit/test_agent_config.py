@@ -180,40 +180,40 @@ class AgentsTableTests(unittest.TestCase):
 
 class LegacyConfigTests(unittest.TestCase):
     LEGACY = {
-        "runtime": {"default_executor": "coder-reviewer"},
+        "runtime": {"default_executor": "code-reviewer"},
         "executors": {
-            "sde": {"role": "sde", "reviewer": "coder-reviewer", "interactive": False},
-            "coder-reviewer": {"role": "coder-reviewer"},
+            "sde": {"role": "sde", "reviewer": "code-reviewer", "interactive": False},
+            "code-reviewer": {"role": "code-reviewer"},
             "codex": {"command": "codex", "args": ["{prompt}"]},
         },
-        "projects": {"x": {"repo": "a/x", "checkout": "/tmp/x", "executor": "sde"}},
+        "projects": {"x": {"repo": "a/x", "checkout": "/tmp/x", "default_agent": "sde"}},
     }
 
     def test_role_executors_and_defaults_normalize_to_agents(self) -> None:
         cfg = parse_config(self.LEGACY)
-        self.assertEqual(sorted(cfg.agents), ["coder-reviewer", "codex", "sde"])
-        self.assertEqual(cfg.agents["coder-reviewer"].role, "code-reviewer")
+        self.assertEqual(sorted(cfg.agents), ["code-reviewer", "codex", "sde"])
+        self.assertEqual(cfg.agents["code-reviewer"].role, "code-reviewer")
         self.assertEqual((cfg.agents["codex"].role, cfg.agents["codex"].executor), (None, "codex"))
-        self.assertEqual(cfg.runtime.default_agent, "coder-reviewer")
+        self.assertEqual(cfg.runtime.default_agent, "code-reviewer")
         self.assertEqual(cfg.projects["x"].default_agent, "sde")
         self.assertEqual(cfg.projects["x"].inbox_bindings, ())
         route = cfg.projects["x"].route("proj:x")
         self.assertEqual((route.project, route.binding, route.has_bindings), ("x", None, False))
 
-    def test_new_key_wins_and_conflicting_values_are_rejected(self) -> None:
-        with self.assertRaisesRegex(ValueError, "default_agent"):
+    def test_old_project_key_is_refused_and_conflicting_runtime_values_are_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "unknown keys: executor"):
             parse(lambda raw: raw["projects"]["hibernaut"].update(executor="sde"))
         with self.assertRaisesRegex(ValueError, "default_agent"):
             parse(lambda raw: raw["runtime"].update(default_executor="sde"))
 
     def test_legacy_agents_can_be_bound(self) -> None:
         raw = {**self.LEGACY, "projects": {"x": {
-            "repo": "a/x", "checkout": "/tmp/x", "executor": "sde",
-            "inbox_bindings": [{"pattern": "proj:x", "default_agent": "sde", "agents": ["sde", "coder-reviewer"]}],
+            "repo": "a/x", "checkout": "/tmp/x", "default_agent": "sde",
+            "inbox_bindings": [{"pattern": "proj:x", "default_agent": "sde", "agents": ["sde", "code-reviewer"]}],
         }}}
         binding = parse_config(raw).projects["x"].route("proj:x").binding
         assert binding is not None
-        self.assertEqual(binding.agents, ("sde", "coder-reviewer"))
+        self.assertEqual(binding.agents, ("sde", "code-reviewer"))
 
 
 class InboxBindingTests(unittest.TestCase):

@@ -85,7 +85,6 @@ timeout_seconds = 1800.0        # 交互模式下含等人回答的时间
 # model / effort 也可写在这里作默认值，agent 里写的优先
 
 # 独立评审 agent：派单时设 payload.agent_id = "code-reviewer"（旧键 executor_id 仍可用）。只读评审，返回 pass / changes_requested。
-# 旧名 role = "coder-reviewer"、"builtin:coder-reviewer" 仍可用，视为同一角色。
 [agents.code-reviewer]
 role = "code-reviewer"
 executor = "claude-code"
@@ -125,7 +124,6 @@ review = true                   # true：送 reviewer 评审，changes_requested
 reviewer = "code-reviewer"      # review = true 时必填有效值：role = "code-reviewer" 的执行器，或任一普通 CLI 执行器（含内置 claude / cursor-agent / grok / dsh）
 # reviewer = "grok-reviewer"    # 用 [executors.grok-reviewer] 模板非交互评审：prompt 末尾要求只输出一个 JSON 结论，格式错重试一次；模板写 terminal = "orca" 时在 Orca 终端里可旁观。
 #                               # 只读保证较弱：CLI 的工具不受限制，只靠评审前后比对 worktree 指纹，改动了就作废结论并挂起为 review pending。
-#                               # 省略 reviewer 且没有名为 code-reviewer 的执行器时，回退用旧名 coder-reviewer 的评审角色执行器。
 # reviewer = ["grok-reviewer", "gpt-reviewer"]   # 或写评审候选的有序列表：每个任务第一次评审前按 [availability] 的可用表取第一个可用的，
 #                               # 之后各轮、重启、挂起恢复都用它；它报额度用完（quota_errors）才换下一个并重跑这一轮，全不可用则挂起等人。
 #                               # 每项规则同单个名字，不能重复；写代码的和评审的别用同一家模型，由这里的列表自己避开。
@@ -352,7 +350,7 @@ worktree_backend = "orca"    # orca | git
 terminal_backend = "orca"    # orca | none；交互角色会话的后端，与 worktree_backend 独立。默认：orca 项目为 orca，git 项目为 none
 orca_create_terminal = false    # agent launch opens its own terminal
 handoff = "mcp"              # mcp | peer；Claude Code 角色会话取任务、交结果的方式。peer 需要下面 [peer] 的接收端常驻（hb 启动时检查，不在则启动失败）
-# 可选：项目级默认 agent（未设置时回退到 runtime.default_agent）。旧键 executor 仍可读
+# 可选：项目级默认 agent（未设置时回退到 runtime.default_agent）。旧键 executor 已不再接受
 default_agent = "steward"
 # 可选：本项目同时在跑的 Inbox 上限，跨所有 Runner 合计（见 [runner.local]）
 # max_concurrency = 2

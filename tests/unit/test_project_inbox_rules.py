@@ -193,9 +193,12 @@ class TestInboxIdConfig(unittest.TestCase):
         self.assertEqual([p.name for p in router.matching("proj:b")], ["b"])
 
     def test_pattern_inboxes_get_their_projects_settings_through_inbox_maps(self):
-        cfg = self.parse(hibernaut={"inbox_id": ["proj:hibernaut", "proj:hibernaut:.+"], "executor": "sde"},
-                         other={"inbox_id": "proj:other"})
-        executors = ProjectRouter(cfg.projects.values()).inbox_map(lambda p: p.executor)
+        cfg = parse_config({"executors": {"sde": {"role": "sde", "review": False}}, "projects": {
+            "hibernaut": {"repo": "o/hibernaut", "checkout": "/tmp/x", "inbox_id": ["proj:hibernaut", "proj:hibernaut:.+"],
+                          "default_agent": "sde"},
+            "other": {"repo": "o/other", "checkout": "/tmp/x", "inbox_id": "proj:other"},
+        }})
+        executors = ProjectRouter(cfg.projects.values()).inbox_map(lambda p: p.default_agent)
         self.assertEqual(executors.get("proj:hibernaut:drive"), "sde")
         self.assertIsNone(executors.get("proj:other"))
         self.assertEqual(list(executors), ["proj:hibernaut"])

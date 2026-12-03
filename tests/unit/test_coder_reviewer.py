@@ -13,22 +13,23 @@ from tests.support.coder_reviewer import GATEWAY_ENV, GATEWAY_MODEL, ReviewerCas
 
 class TestReviewerProfile(unittest.TestCase):
     def test_role_only_uses_documented_defaults(self):
-        cfg = parse_config({"executors": {"coder-reviewer": {"role": "coder-reviewer"}}})
-        role = cfg.roles["coder-reviewer"]
+        cfg = parse_config({"executors": {"code-reviewer": {"role": "code-reviewer"}}})
+        role = cfg.roles["code-reviewer"]
         profile = role.profile
-        # The old role name is the same role under its current name.
         self.assertEqual(role.role, "code-reviewer")
+        with self.assertRaisesRegex(ValueError, "unsupported role 'coder-reviewer'"):
+            parse_config({"executors": {"code-reviewer": {"role": "coder-reviewer"}}})
         self.assertEqual(
             (profile.harness, profile.launcher.name, profile.launcher.command, profile.billing, profile.model, profile.effort),
             ("claude-code", "claude", "claude", "subscription", "claude-opus-5-5", "high"),
         )
-        self.assertNotIn("coder-reviewer", cfg.executors)
+        self.assertNotIn("code-reviewer", cfg.executors)
 
     def test_role_harness_launcher_billing_and_model_are_separate_settings(self):
         cfg = parse_config({
             "credential_proxy": {"url": "http://127.0.0.1:9000/"},
             "launchers": {"sg": {"command": "claude-sg", "env": {"HTTPS_PROXY": "http://127.0.0.1:1"}}},
-            "executors": {"r": {"role": "coder-reviewer", "launcher": "sg", "billing": "api",
+            "executors": {"r": {"role": "code-reviewer", "launcher": "sg", "billing": "api",
                                 "model": "sonnet", "effort": "max"}},
         })
         profile = cfg.roles["r"].profile
@@ -41,8 +42,8 @@ class TestReviewerProfile(unittest.TestCase):
             "unsupported harness 'cursor-agent'": {"harness": "cursor-agent"},
             "unsupported billing 'free'": {"billing": "free"},
             "unsupported effort 'ultra'": {"effort": "ultra"},
-            "executors.coder-reviewer: model must be a non-empty string": {"model": ""},
-            "coder-reviewer: model must be a non-empty string": {"model": "  "},
+            "executors.code-reviewer: model must be a non-empty string": {"model": ""},
+            "code-reviewer: model must be a non-empty string": {"model": "  "},
             "model must be a non-empty string": {"model": 5},
             "args, orca_agent not supported": {"args": ["-p"], "orca_agent": "claude"},
             "command not supported": {"command": "/bin/claude"},
@@ -51,7 +52,7 @@ class TestReviewerProfile(unittest.TestCase):
         }
         for message, override in cases.items():
             with self.subTest(message), self.assertRaisesRegex(ValueError, message):
-                parse_config({"executors": {"coder-reviewer": {"role": "coder-reviewer", **override}}})
+                parse_config({"executors": {"code-reviewer": {"role": "code-reviewer", **override}}})
         with self.assertRaisesRegex(ValueError, "unsupported role 'qa'"):
             parse_config({"executors": {"qa": {"role": "qa"}}})
         launcher_cases = {
@@ -120,8 +121,8 @@ class TestReviewerProfile(unittest.TestCase):
 
     def test_reviewer_alone_is_enough_to_leave_ingest_only(self):
         cfg = parse_config({
-            "runtime": {"db_path": ":memory:", "default_executor": "coder-reviewer"},
-            "executors": {"coder-reviewer": {"role": "coder-reviewer"}},
+            "runtime": {"db_path": ":memory:", "default_executor": "code-reviewer"},
+            "executors": {"code-reviewer": {"role": "code-reviewer"}},
         })
         daemon = build_daemon_from_config(cfg)
         try:

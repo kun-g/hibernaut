@@ -229,7 +229,8 @@ def project_block(request: Request, agents: ProjectAgents | None) -> str:
         "description": request.description, "inbox_id": [f"proj:{name}", f"proj:{name}:.+"], "repo": request.repo,
         "checkout": str(request.checkout), "worktree_backend": "orca",
     }
-    values["executor" if agents is None else "default_agent"] = "sde" if agents is None else agents.sde
+    if agents is not None:
+        values["default_agent"] = agents.sde
     lines = [f"\n[projects.{key}]",
              f'# Onboarded by Hibernaut: issues labelled "{request.label}" arrive through the Switchboard webhook.']
     lines += [f"{k} = {toml_value(v)}" for k, v in values.items() if v]

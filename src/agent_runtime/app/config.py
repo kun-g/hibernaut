@@ -32,7 +32,6 @@ from agent_runtime.adapters.executor_cli.orca import registered_checkout
 from agent_runtime.adapters.executor_cli.peer_handoff import PeerHandoffConfig
 from agent_runtime.adapters.executor_cli.quota import parse_quota_errors
 from agent_runtime.adapters.executor_cli.reviewer import CODE_REVIEWER_ROLE
-from agent_runtime.adapters.executor_cli.role_skills import ROLE_ALIASES, canonical_role
 from agent_runtime.adapters.executor_cli.sde import SDE_OPTION_KEYS, SDE_ROLE, SDEOptions
 from agent_runtime.adapters.executor_cli.steward import STEWARD_ROLE
 from agent_runtime.adapters.executor_cli.reclaim_sweep import DEFAULT_SWEEP_INTERVAL_SECONDS
@@ -156,7 +155,7 @@ class ProjectConfig:
     # How interactive Claude Code role sessions get their task and return the result: "mcp" (the launcher's
     # hibernaut_handoff server) or "peer" (peer messages through the [peer] receiver).
     handoff: Handoff = "mcp"
-    # Agent of inboxes no binding covers; `executor` is its old name in the file.
+    # Agent of inboxes no binding covers.
     default_agent: str | None = None
     # Hibernaut's PR delivery step for finished SDE tasks; None ends a task with local commits.
     delivery: DeliveryConfig | None = None
@@ -180,10 +179,6 @@ class ProjectConfig:
         return InboxRoute(project=self.name, binding=bound, has_bindings=bool(self.inbox_bindings))
 
     @property
-    def executor(self) -> str | None:
-        return self.default_agent
-
-    @property
     def inbox_rules(self) -> tuple[InboxRule, ...]:
         return self.rules or (InboxRule.exact(self.inbox_id),)
 
@@ -196,8 +191,6 @@ class ProjectConfig:
 
 
 ROLES = (CODE_REVIEWER_ROLE, SDE_ROLE, STEWARD_ROLE)
-# Before code-reviewer the review role and its usual executor were both named coder-reviewer.
-_LEGACY_REVIEWER = "coder-reviewer"
 # Deployment mode shared by every role, as an executor or an agent; visible is the old name of interactive.
 ROLE_DEPLOYMENT_KEYS = frozenset({"interactive", "visible"})
 # On [executors.<id>] it caps all agents running on that driver together, on [agents.<id>] just that agent.
@@ -252,9 +245,9 @@ def _parse_role(
     base_dir: Path | None, extra_keys: frozenset[str] = frozenset(),
 ) -> RoleConfig:
     raw_role = item["role"]
-    if not isinstance(raw_role, str) or (raw_role not in ROLES and raw_role not in ROLE_ALIASES):
+    if not isinstance(raw_role, str) or raw_role not in ROLES:
         raise ValueError(f"executors.{name}: unsupported role '{raw_role}' (supported: {', '.join(ROLES)})")
-    role = canonical_role(str(raw_role))
+    role = raw_role
     profile = parse_profile(
         name, item, role=role, launchers=launchers, credential_proxy_url=anthropic_url,
         extra_keys=_role_options(role) | extra_keys, base_dir=base_dir,
@@ -306,8 +299,8 @@ def _parse_agent(
                          f"(declared: {', '.join(sorted({*bases, *templates})) or 'none'})")
     if role is None:
         raise ValueError(f"executors.{name}: executor '{driver}' needs a role (supported: {', '.join(ROLES)})")
-    if isinstance(role, str) and (role in ROLES or role in ROLE_ALIASES):
-        unknown = sorted(set(item) - _AGENT_KEYS - AGENT_PROFILE_KEYS - _role_options(canonical_role(str(role))))
+    if isinstance(role, str) and role in ROLES:
+        unknown = sorted(set(item) - _AGENT_KEYS - AGENT_PROFILE_KEYS - _role_options(role))
         if unknown:
             raise ValueError(f"executors.{name}: {', '.join(unknown)} not supported for role '{role}'; "
                              "the driver's own settings belong in [executors]")
@@ -370,17 +363,11 @@ def _reviewer_option(where: str, raw: object) -> str | tuple[str, ...]:
 
 
 def _resolve_reviewer(
-    name: str, opts: SDEOptions, *, explicit: bool, roles: dict[str, RoleConfig], executors: dict[str, CLITemplate],
+    name: str, opts: SDEOptions, *, roles: dict[str, RoleConfig], executors: dict[str, CLITemplate],
 ) -> SDEOptions:
     # A reviewer is a code-reviewer role executor or any CLI template, built-in ones included.
     templates = {**DEFAULT_CLI_TEMPLATES, **executors}
-    reviewer = opts.reviewer
-    if not explicit and reviewer not in roles and reviewer not in templates:
-        legacy = roles.get(_LEGACY_REVIEWER)
-        if legacy is not None and legacy.role == CODE_REVIEWER_ROLE:
-            # Deployments from before the rename keep working without naming their reviewer.
-            reviewer = _LEGACY_REVIEWER
-    resolved = SDEOptions(review=opts.review, reviewer=reviewer, max_review_rounds=opts.max_review_rounds)
+    resolved = SDEOptions(review=opts.review, reviewer=opts.reviewer, max_review_rounds=opts.max_review_rounds)
     if not opts.review:
         return resolved
     choices = sorted({n for n, r in roles.items() if r.role == CODE_REVIEWER_ROLE} | set(templates))
@@ -1947,10 +1934,8 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     for name, role_cfg in list(roles.items()):
         if role_cfg.sde is None:
             continue
-        source = raw["executors"][name] if name in legacy else raw["agents"][name]
         try:
-            options = _resolve_reviewer(name, role_cfg.sde, explicit="reviewer" in source, roles=roles,
-                                        executors=executors)
+            options = _resolve_reviewer(name, role_cfg.sde, roles=roles, executors=executors)
         except ValueError as exc:
             raise (exc if name in legacy else _as_agent_error(name, exc)) from exc
         roles[name] = dataclasses.replace(role_cfg, sde=options)
@@ -1964,7 +1949,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
 
     projects: dict[str, ProjectConfig] = {}
     project_keys = frozenset({
-        "repo", "checkout", "inbox_id", "inbox_bindings", "default_agent", "executor", "description", "max_concurrency",
+        "repo", "checkout", "inbox_id", "inbox_bindings", "default_agent", "description", "max_concurrency",
         "worktree_backend", "terminal_backend", "orca_create_terminal", "handoff", "delivery", "experts",
         "expert_readonly_projects", "github_poll", "poll_labels", "feishu_chat_id", "release",
     })
@@ -1983,8 +1968,8 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
         handoff = item.get("handoff", "mcp")
         if handoff not in HANDOFFS:
             raise ValueError(f"Unsupported handoff for '{name}': {handoff!r} (supported: {', '.join(HANDOFFS)})")
-        default_agent = _default_agent(f"projects.{name}", item, "executor")
-        if "default_agent" in item and default_agent not in agents:
+        default_agent = str(item["default_agent"]).strip() or None if "default_agent" in item else None
+        if default_agent is not None and default_agent not in agents:
             raise ValueError(f"projects.{name}.default_agent '{default_agent}' is not declared in [agents]")
         repo = table_entry.text("repo")
         # Authorization to publish comes only from this deployment file, never from the repository under change.

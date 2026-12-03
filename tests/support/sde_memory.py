@@ -183,7 +183,7 @@ class MemoryCase(VisibleCase):
     def sde(self, review: bool = True, terminal: Any = None, **options: Any) -> SDEExecutor:
         profile = ClaudeCodeProfile(name="sde", timeout_seconds=30, launcher=self.launcher())
         return SDEExecutor(
-            profile=profile, options=SDEOptions(review=review, reviewer="coder-reviewer"),
+            profile=profile, options=SDEOptions(review=review, reviewer="code-reviewer"),
             reviewer=self.reviewer(terminal) if review else None,
             worktree_manager=OrcaWorktreeManager(workspace_store=self.workspaces,
                                                  session_store=SQLiteSessionStoreAdapter(self.db), backend="git"),

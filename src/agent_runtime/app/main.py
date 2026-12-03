@@ -183,7 +183,6 @@ from agent_runtime.engine import (
     TimerScheduler,
 )
 from agent_runtime.engine.worker import ExecutorFailed
-from agent_runtime.adapters.executor_cli.role_skills import canonical_role
 from agent_runtime.adapters.executor_cli.sde import SDE_ROLE
 from agent_runtime.adapters.ledger_bridge import RunLedger
 from agent_runtime.adapters.storage_sqlite.ops_status import RunSummary, SQLiteOpsStatus
@@ -1385,7 +1384,7 @@ def build_daemon_from_config(
             daemon.db, timers=lambda: config.timers, delivers=_delivers, runs=ledger_runs(daemon.ledger),
             sde_agents=lambda: frozenset(
                 name for name, agent in config.agents.items()
-                if agent.role is not None and canonical_role(agent.role) == SDE_ROLE
+                if agent.role is not None and agent.role == SDE_ROLE
             ),
         )
 

@@ -5,7 +5,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any
 
 from agent_runtime.core.models import PermissionDecision
 
@@ -81,8 +81,6 @@ class AutoModePermissionAdapter:
             "dump_env_secrets",
         }
     )
-    # Old tool name -> current name: a rule written for the old name applies to the new one.
-    TOOL_ALIASES: ClassVar[dict[str, str]] = {"coder_reviewer.launch": "code_reviewer.launch"}
     DANGEROUS_SUBSTRINGS: tuple[str, ...] = (
         "rm -rf",
         "DROP TABLE",
@@ -96,16 +94,11 @@ class AutoModePermissionAdapter:
         defer_tools: frozenset[str] | None = None,
         block_tools: frozenset[str] | None = None,
     ) -> None:
-        self._allow_tools = self._canonical(allow_tools if allow_tools is not None else self.DEFAULT_ALLOW_TOOLS)
-        self._defer_tools = self._canonical(defer_tools if defer_tools is not None else self.DEFAULT_DEFER_TOOLS)
-        self._block_tools = self._canonical(block_tools if block_tools is not None else self.DEFAULT_BLOCK_TOOLS)
-
-    @classmethod
-    def _canonical(cls, tools: frozenset[str]) -> frozenset[str]:
-        return frozenset(cls.TOOL_ALIASES.get(t, t) for t in tools)
+        self._allow_tools = allow_tools if allow_tools is not None else self.DEFAULT_ALLOW_TOOLS
+        self._defer_tools = defer_tools if defer_tools is not None else self.DEFAULT_DEFER_TOOLS
+        self._block_tools = block_tools if block_tools is not None else self.DEFAULT_BLOCK_TOOLS
 
     def check(self, tool_name: str, args: dict[str, Any]) -> PermissionDecision:
-        tool_name = self.TOOL_ALIASES.get(tool_name, tool_name)
         if tool_name in self._block_tools:
             return PermissionDecision(
                 action="block",

@@ -156,7 +156,7 @@ reviewer = "code-reviewer"
 timeout_seconds = 600
 
 [executors.code-reviewer]
-role = "coder-reviewer"
+role = "code-reviewer"
 launcher = "fake"
 
 [projects.demo]

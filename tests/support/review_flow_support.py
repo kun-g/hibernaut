@@ -28,7 +28,7 @@ class ReviewFlowCase(unittest.IsolatedAsyncioTestCase):
         self.reviewer = Mock()
         self.reviewer.check_launch.return_value.action = "allow"
         self.reviewer.review = AsyncMock()
-        self.reviewer.format_review.side_effect = lambda review: render_review(review, executor_id="coder-reviewer", settings="test")
+        self.reviewer.format_review.side_effect = lambda review: render_review(review, executor_id="code-reviewer", settings="test")
         self.executor = sde.SDEExecutor(profile=ClaudeCodeProfile(name="sde"), options=sde.SDEOptions(review=True),
                                         reviewer=self.reviewer, worktree_manager=Mock(spec=sde.OrcaWorktreeManager), inbox_checkout_map={},
                                         tasks=Mock(), delivery=self.delivery)
