@@ -108,6 +108,53 @@ from agent_runtime.engine.forwarding import (
 )
 
 
+def dispatcher_question(
+    sender: str,
+    agent: str,
+    payload: Mapping[str, Any],
+    *,
+    sessions: SessionStorePort,
+    permissions: PermissionPort,
+    routes: Callable[[str], InboxRoute | None] | None,
+    named: str | None = None,
+    fallback: bool = False,
+) -> Event | None:
+    # Where a developer's stuck approval goes before a person: the nearest dispatcher on its chain, else the Steward
+    # inbox an operator named, else (fallback, first hop only) the project's main inbox when a Steward answers there
+    # and the task is not in it.
+    # None when there is no such dispatcher, or routing refuses it: the approval then waits for a person.
+    parents: list[str] = list(payload["parents"])
+    receiver: str | None = None
+    dispatch_session = ""
+    route_of: Callable[[str], InboxRoute | None] = routes if routes is not None else (lambda _inbox: None)
+    if parents:
+        parent = sessions.get(parents.pop(0))
+        if parent is None:
+            return None
+        dispatch_session = parent.session_id
+        target, receiver = parent.inbox_id, parent.executor_id
+        refused = return_refusal(ForwardSpec(target_inbox=sender, return_to=target), inbox_id=sender,
+                                 agent_id=agent, payload={"text": payload["question"], "status": "question"},
+                                 permissions=permissions, routes=routes)
+        if refused is not None:
+            return None
+    else:
+        own = route_of(sender) if fallback and not named else None
+        target = named or (own.steward_inbox if own is not None and own.steward_inbox != sender else "")
+        if not target:
+            return None
+        if permissions.check("inbox.forward", {"inbox_id": sender, "agent_id": agent, "target_inbox": target,
+                                               "text": payload["question"], "status": "question"}).action != "allow":
+            return None
+    route = route_of(target)
+    if route is None or route.system or (route.has_bindings and route.binding is None):
+        return None
+    if receiver and route.binding and not route.binding.allows(receiver):
+        return None
+    return Event(inbox_id=target, source=QUESTION_SOURCE, external_id=f"{payload['request']}:{len(parents)}",
+                 payload={**payload, "parents": parents, "agent_id": receiver, "dispatch_session": dispatch_session})
+
+
 @dataclass(frozen=True, slots=True)
 class _ScopedCapabilities:
     memory: MemoryPort
@@ -352,6 +399,8 @@ class AgentWorker:
         permissions: PermissionPort,
         outbox: OutboxPort,
         lock: LockPort,
+        # agent_id -> the gate of its Runs here (its role's table); None: `permissions` for every agent.
+        agent_permissions: Callable[[str], PermissionPort] | None = None,
         sessions: SessionStorePort,
         receipt_transaction: Callable[[], contextlib.AbstractContextManager[object]] = contextlib.nullcontext,
         executor: ExecutorPort | None = None,
@@ -396,6 +445,7 @@ class AgentWorker:
         self._timers = timers
         self._memory = memory
         self._permissions = permissions
+        self._agent_permissions = agent_permissions
         self._outbox = outbox
         self._executors = registry
         self._project_default_executor = project_default_executor
@@ -840,41 +890,20 @@ class AgentWorker:
         self._reclaim(target)
         return target.session_id
 
+    def _gate(self, agent_id: str | None) -> PermissionPort:
+        if agent_id and self._agent_permissions is not None:
+            return self._agent_permissions(agent_id)
+        return self._permissions
+
     def _queue_event(self, event: Event) -> None:
         _, duplicate = self._inbox.append(event)
         if not duplicate and self._on_forward is not None:
             self._on_forward(event.inbox_id)
 
-    def _dispatcher_question(self, sender: str, agent: str, payload: dict[str, Any], named: str | None = None) -> Event | None:
-        parents: list[str] = list(payload["parents"])
-        receiver: str | None = None
-        dispatch_session = ""
-        if parents:
-            parent = self._sessions.get(parents.pop(0))
-            if parent is None:
-                return None
-            dispatch_session = parent.session_id
-            target, receiver = parent.inbox_id, parent.executor_id
-            refused = return_refusal(ForwardSpec(target_inbox=sender, return_to=target), inbox_id=sender,
-                                     agent_id=agent, payload={"text": payload["question"], "status": "question"},
-                                     permissions=self._permissions, routes=self._routes)
-            if refused is not None:
-                return None
-        elif named:
-            target = named
-            if self._permissions.check("inbox.forward", {"inbox_id": sender, "agent_id": agent,
-                    "target_inbox": target, "text": payload["question"], "status": "question"}).action != "allow":
-                return None
-        else:
-            return None
-        route = self._route(target)
-        if route is None or route.system or (route.has_bindings and route.binding is None):
-            return None
-        if receiver and route.binding and not route.binding.allows(receiver):
-            return None
-        return Event(inbox_id=target, source=QUESTION_SOURCE,
-                                external_id=f"{payload['request']}:{len(parents)}",
-                                payload={**payload, "parents": parents, "agent_id": receiver, "dispatch_session": dispatch_session})
+    def _dispatcher_question(self, sender: str, agent: str, payload: dict[str, Any], named: str | None = None,
+                             *, fallback: bool = False) -> Event | None:
+        return dispatcher_question(sender, agent, payload, sessions=self._sessions, permissions=self._gate(agent),
+                                   routes=self._routes, named=named, fallback=fallback)
 
     async def _consult(self, event: Event) -> None:
         data = event.payload
@@ -887,7 +916,7 @@ class AgentWorker:
             agent = self._agent_for(event.inbox_id, event, agent, None)
             executor = self._executors.get(agent)
             if isinstance(executor, QuestionAdvisorPort):
-                caps = _ScopedCapabilities(self._memory, self._timers, self._permissions, lambda: [],
+                caps = _ScopedCapabilities(self._memory, self._timers, self._gate(agent), lambda: [],
                                            lambda: self._retired, None)
                 advice = await executor.advise(event, caps)
         except Exception:
@@ -1249,7 +1278,7 @@ class AgentWorker:
         if chat_reply:
             payload["chat_reply"] = chat_reply
         refusal = return_refusal(spec, inbox_id=inbox_id, agent_id=agent_id, payload=payload,
-                                 permissions=self._permissions, routes=self._routes)
+                                 permissions=self._gate(agent_id), routes=self._routes)
         if refusal is None:
             self._queue_event(return_event(spec, external_id=external_id, payload=payload, sessions=self._sessions))
             return None
@@ -1333,7 +1362,7 @@ class AgentWorker:
                 "it back."
             )}
         refusal = return_refusal(spec, inbox_id=inbox_id, agent_id=held.agent_id, payload=payload,
-                                 permissions=self._permissions, routes=self._routes)
+                                 permissions=self._gate(held.agent_id), routes=self._routes)
         blocked = refusal is not None and refusal.action == "block"
         ended = withdrawn(spec, inbox_id, self._sessions)
         outcome: RunOutcome = Silent()
@@ -1513,7 +1542,7 @@ class AgentWorker:
             session=active_session,
             correlation_key=batch_correlation_key,
             work_key=active_session.work_key,
-            permissions=self._permissions,
+            permissions=self._gate(executor.executor_id),
             sessions=self._sessions,
             registered=self._executors.keys(),
             default_agent=self._default_agent,
@@ -1526,7 +1555,7 @@ class AgentWorker:
         caps: RunCapabilities = _ScopedCapabilities(
             memory=self._memory,
             timers=self._timers,
-            permissions=self._permissions,
+            permissions=self._gate(executor.executor_id),
             _poll_folded=_poll_folded,
             _is_interrupted=interrupted_flag.is_set,
             _forwards=None if inspection else forwards,
@@ -1752,7 +1781,7 @@ class AgentWorker:
                 "request": outcome.request_id, "asker": outcome.session_id or active_session.session_id,
                 "brief": outcome.question_brief, "question": outcome.prompt, "findings": "",
                 "parents": list(final_spec.question_parents),
-            }, final_spec.question_inbox)
+            }, final_spec.question_inbox, fallback=True)
         receipt_suspend = isinstance(outcome, Suspend) and all(is_receipt_resume(evt) for evt in batch)
         # Serialize close acceptance with the checkpoint and its approval card, after all asynchronous cleanup.
         with self._receipt_transaction() if receipt_suspend else contextlib.nullcontext():

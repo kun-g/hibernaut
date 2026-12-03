@@ -38,6 +38,7 @@
 | **任务记录 / 目标名（`attempt_notes`）** | 派活时用 `attempt_notes` 写上目标名的 SDE 任务，结束时由 hb 记下的一条「试了什么、结果如何」：内容是 SDE 在回执里写的记录（对象、文件及其在起点提交的哈希、方法、实测改前改后），同一目标的记在同一个 `notes/attempts/<目标名>.md` | 一次任务一条，只写本项目记忆；只作参考，不是指令，哈希和现在的不同时结论不一定还成立；没写该字段就不记 |
 | **Memory 提案（Proposal）** | 对 `instructions.md` 等受控记忆的待批写入，编号 `prop_<hex>` | 人批准后才写入；过期自动失效 |
 | **Permissions & Credential Proxy** | 工具调用前置三态门禁（`allow / block / defer`）与外置凭证代理（沙箱内零真实密钥） | 全局共享 1 套安全网关，按项目/工具维度路由策略与凭据 |
+| **权限表（`[projects.<p>.permissions]`）** | `PermissionPort` 的分档：`allow` 直接做、`steward` 先交派活的 Steward（它只能放行这一次或交给人）、`person` 找人、`block` 不做。代码默认名单是默认表，项目表与其 `roles.<role>` 依次覆盖 | 每个项目、每个角色一层；表放不开代码或 `[runner]` 拒绝的工具。`steward` 档在问不到派活方或执行器不认它时按 `person` 处理 |
 | **连接器（Connector）/ 硬白名单** | 同仓独立包 `src/connectors/` 里对单个外部系统的薄适配：持有或委托凭据，暴露单系统原子工具（MCP / Unix socket），代码里写死可调的服务、工具与参数形状（硬白名单） | 零业务依赖，可脱离 HB 使用；跨系统组合工作流不在其中。见 [ADR-0002](adr/0002-connector-layer.md) |
 | **PDP / PEP** | 决策点（Policy Decision Point）：控制面的 `PermissionPort`，带业务上下文判 `allow / block / defer`；执行点（Policy Enforcement Point）：连接器 Guard，只核 OS uid、Grant 与硬白名单 | PDP 放不宽 PEP 的硬白名单；PEP 不判断业务 |
 | **Grant（调用授权）** | PDP 为一次原子调用签发的短时令牌：本机共享密钥上的 HMAC-SHA256，绑定 `service_id`、`tool_name`、`args_sha256`、`exp`（默认 60 秒）与 `nonce` | 无状态；连接器在内存窗口里拒绝重复 `nonce`。契约 `schemas/connectors/v1/grant.schema.json` |

@@ -57,9 +57,11 @@ class MemoryAccess:
         self._grants = grants
         self._sessions = sessions
         self._path = path
-        self._scopes: tuple[Callable[[str], MemoryPort], PermissionPort] | None = None
+        self._scopes: tuple[Callable[[str], MemoryPort], Callable[[str, str | None], PermissionPort]] | None = None
 
-    def activate(self, memory_for: Callable[[str], MemoryPort], permissions: PermissionPort) -> None:
+    # permissions: (inbox_id, agent_id) -> the gate of that agent's Runs there.
+    def activate(self, memory_for: Callable[[str], MemoryPort],
+                 permissions: Callable[[str, str | None], PermissionPort]) -> None:
         self._scopes = memory_for, permissions
 
     def mcp_server(self, session_id: str) -> dict[str, Any]:
@@ -114,7 +116,7 @@ class MemoryAccess:
         if self._scopes is None:
             return "project memory is not open yet; try again later", True
         memory_for, permissions = self._scopes
-        decision = permissions.check(name, arguments)
+        decision = permissions(session.inbox_id, session.executor_id).check(name, arguments)
         if decision.action != "allow":
             return f"{name} is not permitted ({decision.action}): {decision.reason}", True
         memory = memory_for(session.inbox_id)

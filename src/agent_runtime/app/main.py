@@ -179,7 +179,7 @@ from agent_runtime.app.ops_tools import DokployProxyClient, DokployTools
 from agent_runtime.app.release_tools import ReleaseTagTools
 from agent_runtime.app.repo_tools import DriveSources, RepoCreator
 from agent_runtime.app.system_tools import RuntimeStatus, SystemToolbox
-from agent_runtime.core.models import Event, InboxBinding, InboxRoute, NewEventPolicy, resolve_agent_id
+from agent_runtime.core.models import Event, InboxBinding, InboxRoute, NewEventPolicy, SessionRef, resolve_agent_id
 from agent_runtime.core.ports import ChannelPort, ExecutorPort, OutboxPort, RunCapabilities
 from agent_runtime.engine import (
     AgentWorker,
@@ -189,7 +189,7 @@ from agent_runtime.engine import (
     TimerScheduler,
 )
 from agent_runtime.engine.intake import INTAKE_KEYS, admit, for_triage, open_tasks
-from agent_runtime.engine.worker import ExecutorFailed
+from agent_runtime.engine.worker import ExecutorFailed, dispatcher_question
 from agent_runtime.adapters.executor_cli.role_skills import canonical_role
 from agent_runtime.adapters.executor_cli.sde import SDE_ROLE
 from agent_runtime.adapters.ledger_bridge import RunLedger
@@ -1154,7 +1154,7 @@ async def next_runner_pilot(
 
 
 def project_routes(
-    router: ProjectRouter[ProjectConfig], grouped: Collection[str]
+    router: ProjectRouter[ProjectConfig], grouped: Collection[str], runtime_default: str | None = None
 ) -> Callable[[str], InboxRoute | None]:
     # The route of a project inbox; a project group's inbox is an entrance like the main inbox. None outside projects.
     def route(inbox_id: str) -> InboxRoute | None:
@@ -1165,7 +1165,7 @@ def project_routes(
             return None
         if project is None:
             return None
-        found = project.route(inbox_id)
+        found = project.route(inbox_id, runtime_default)
         return replace(found, entrance=True) if inbox_id in grouped else found
 
     return route
@@ -1205,6 +1205,28 @@ def _permissions(link: RunnerLinkConfig) -> AutoModePermissionAdapter:
     )
 
 
+def permission_scope(config: HibernautConfig) -> Callable[[str, str | None], AutoModePermissionAdapter]:
+    # (inbox_id, agent_id) -> the gate of that Run: the defaults with [runner]'s lists, then the project's table, then
+    # the table of the agent's role in it. An inbox of no project, or a project without a table, gets the defaults.
+    base = _permissions(config.runner)
+    router = ProjectRouter(config.projects.values())
+    built: dict[tuple[str, str], AutoModePermissionAdapter] = {}
+
+    def scoped(inbox_id: str, agent_id: str | None = None) -> AutoModePermissionAdapter:
+        project = router.resolve(inbox_id)
+        table = project.permissions if project is not None else None
+        if project is None or table is None:
+            return base
+        agent = config.agents.get(agent_id) if agent_id else None
+        role = agent.role if agent is not None and agent.role and agent.role in table.roles else ""
+        key = (project.name, role)
+        if key not in built:
+            built[key] = base.with_tables(table, *((table.roles[role],) if role else ()))
+        return built[key]
+
+    return scoped
+
+
 def build_daemon_from_config(
     config: HibernautConfig,
     *,
@@ -1231,10 +1253,11 @@ def build_daemon_from_config(
     # Every inbox -> project lookup goes through the router, so pattern-matched inboxes get their project's settings
     # and an inbox matching two projects raises AmbiguousProjectMatch instead of picking one.
     router = ProjectRouter(config.projects.values())
+    gate = permission_scope(config)
     inbox_checkout_map = router.inbox_map(lambda p: p.checkout)
     entrances = group_entrances(config)
     grouped = frozenset(group.inbox_id for group in config.feishu_groups)
-    in_project_route = project_routes(router, grouped)
+    in_project_route = project_routes(router, grouped, config.runtime.default_agent)
 
     resolved_channel = channel if channel is not None else ConsoleChannelAdapter(echo=not config.channels.outbox_dir)
     if switchboard is not None:
@@ -1358,7 +1381,7 @@ def build_daemon_from_config(
     channel_at = channel_path(config.runtime.db_path) if not demo else None
     if memory_access is None and channel_at is not None:
         memory_access = MemoryAccess(grants=SQLiteMemoryGrantStore(daemon.db), sessions=daemon.sessions, path=channel_at)
-        memory_access.activate(daemon.partitions.memory_for, _permissions(config.runner))
+        memory_access.activate(daemon.partitions.memory_for, gate)
     daemon.memory_access = memory_access
 
     attempts = AttemptNotes(store=SQLiteAttemptStore(daemon.db), memory_for=daemon.partitions.memory_for)
@@ -1494,9 +1517,48 @@ def build_daemon_from_config(
             assert daemon.mcp_server is not None
             return daemon.mcp_server.call_tool(name, args)
 
+        def _consult(session: SessionRef, brief: str, question: str) -> tuple[str, str] | None:
+            # The consultation a new stuck approval gets (AgentWorker._dispatcher_question), for one that never had it.
+            request = session.pending_request_id or ""
+            spec = session.forward
+            # Whatever the routes say now, one already asked stays with whoever has it.
+            before = daemon.inbox.consultation(request)
+            if before is not None and before[0] == "open":
+                return before[1], "queued"
+            if before is not None:
+                if daemon.outbox.approval_card(request) is None:
+                    # Consulted when it suspended, so it never had a card: the person gets one where the task answers.
+                    daemon.outbox.enqueue(session.inbox_id, f"[sde] 派活方处理过，仍卡着：{question}\n批准或拒绝。", {
+                        "kind": "approval_request", "outcome_kind": "suspend", "request_id": request,
+                        "approval_request_id": request, "session_id": session.session_id,
+                        **({"correlation_key": session.correlation_key} if session.correlation_key else {}),
+                        **({key: value for key, value in (("reply_channel", spec.reply_channel),
+                                                          ("reply_target", spec.reply_target)) if value}
+                           if spec else {}),
+                    })
+                return before[1], "answered"
+            parents = list(spec.question_parents) if spec else []
+            if spec is not None and spec.forwarded_from and not parents:
+                # Forwarded before question_parents were kept: which session dispatched it is not known for sure.
+                return None
+            asked = dispatcher_question(
+                session.inbox_id, session.executor_id or "",
+                {"request": session.pending_request_id, "asker": session.session_id, "brief": brief,
+                 "question": question, "findings": "", "parents": parents},
+                sessions=daemon.sessions, permissions=gate(session.inbox_id, session.executor_id), routes=_route,
+                named=spec.question_inbox if spec else None, fallback=True,
+            )
+            if asked is None:
+                return None
+            _, duplicate = daemon.inbox.append(asked)
+            if not duplicate:
+                daemon.pool.wake(asked.inbox_id)
+            return asked.inbox_id, "sent"
+
         look_around_triage = LookAroundTriage(
             workspaces=daemon.workspaces, deliveries=deliveries, sessions=daemon.sessions,
             target_for=lambda record: _sweep_target(record), activity=usage.activity, call=_operator_tool,
+            consult=_consult, card=daemon.outbox.approval_card,
         )
         report_at = config.collaboration.look_around_report_at
         look_around_report = (
@@ -1887,7 +1949,8 @@ def build_daemon_from_config(
                 inbox=daemon.inbox,
                 timers=daemon.timers,
                 memory=daemon.partitions.memory_for(inbox_id),
-                permissions=_permissions(config.runner),
+                permissions=gate(inbox_id, None),
+                agent_permissions=lambda agent: gate(inbox_id, agent),
                 outbox=daemon.outbox,
                 executors={PROTOCOL_CHECK_EXECUTOR_ID: executor},
                 project_default_executor=PROTOCOL_CHECK_EXECUTOR_ID,
@@ -1933,7 +1996,8 @@ def build_daemon_from_config(
                 inbox=daemon.inbox,
                 timers=daemon.timers,
                 memory=daemon.partitions.memory_for(inbox_id),
-                permissions=_permissions(config.runner),
+                permissions=gate(inbox_id, None),
+                agent_permissions=lambda agent: gate(inbox_id, agent),
                 outbox=daemon.outbox,
                 executors=executors,
                 project_default_executor=project.default_agent if project is not None else None,
@@ -2001,14 +2065,9 @@ def build_daemon_from_config(
 
     checked = config.runner_pilot
 
-    def _triaged(project: ProjectConfig) -> bool:
-        # A Steward at the main inbox is who triages; a project without one keeps taking events where they are sent.
-        binding = project.route(project.inbox_id).binding
-        first = resolve_agent_id(None, None, binding, project.default_agent, config.runtime.default_agent)
-        role = config.roles.get(first)
-        return role is not None and role.role == STEWARD_ROLE
-
-    triaged = frozenset(p.inbox_id for p in config.projects.values() if _triaged(p))
+    # A Steward at the main inbox is who triages; a project without one keeps taking events where they are sent.
+    triaged = frozenset(p.inbox_id for p in config.projects.values()
+                        if p.route(p.inbox_id, config.runtime.default_agent).steward_inbox)
     for untriaged in sorted(p.name for p in config.projects.values() if p.inbox_id not in triaged):
         print(f"[intake] project {untriaged!r}: no Steward at its main inbox, so events from outside are queued "
               "where they are sent", file=sys.stderr, flush=True)
@@ -2373,7 +2432,7 @@ async def serve_configured(
                 if replacement.forward_targets is not None:
                     replacement.forward_targets.activate(candidate)
                 if replacement.memory_access is not None:
-                    replacement.memory_access.activate(replacement.partitions.memory_for, _permissions(candidate.runner))
+                    replacement.memory_access.activate(replacement.partitions.memory_for, permission_scope(candidate))
                 replacement.timers.reconcile(candidate.timers)
                 previous = generation
                 # Apply the new caps only after activation succeeds; retired Runs stay counted in shared_limiter.
