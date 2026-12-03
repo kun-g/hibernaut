@@ -498,13 +498,17 @@ class RunnerSDEConfig:
 
 @dataclass(frozen=True, slots=True)
 class RunnerAutonomousConfig:
-    # v2.0 Autonomous Execution Nodes (N0 + N1-A + N2-A + N3-A): full Agent roles (SDE + Reviewer + PRDelivery + Orca)
-    # run end-to-end inside equalized Runner nodes; Hub handles ingress, affinity, Suspend checkpoints, and Ledger.
+    # roles preserves the original SDE-only selector. executors accepts all node-local implementations.
     roles: tuple[str, ...] = ()
     timeout_seconds: float = 3600.0
     node_wait_retry_seconds: int = 300
     # N3-A: when True, this host also joins its own Relay Hub as an equalized autonomous peer node.
     include_host_node: bool = False
+    executors: tuple[str, ...] = ()
+
+    @property
+    def selected(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys((*self.roles, *self.executors)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -657,6 +661,8 @@ class HibernautConfig:
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
     channels: ChannelsConfig = field(default_factory=ChannelsConfig)
     executors: dict[str, CLITemplate] = field(default_factory=dict[str, CLITemplate])
+    factories: dict[str, str] = field(default_factory=dict[str, str])
+    workspace_free: frozenset[str] = frozenset()
     launchers: dict[str, ClaudeCodeLauncher] = field(default_factory=dict[str, ClaudeCodeLauncher])
     credential_proxy: CredentialProxyConfig = field(default_factory=CredentialProxyConfig)
     roles: dict[str, RoleConfig] = field(default_factory=dict[str, RoleConfig])
@@ -1275,17 +1281,19 @@ def parse_runner_link(
     if sde.roles and not (enabled and mode == "relay"):
         raise ValueError('runner.sde.roles needs runner.enabled = true and mode = "relay": writable nodes connect '
                          "through the relay hub")
-    if autonomous.roles and not (enabled and mode == "relay"):
-        raise ValueError('runner.autonomous.roles needs runner.enabled = true and mode = "relay": autonomous nodes '
+    if autonomous.selected and not (enabled and mode == "relay"):
+        selector = "roles" if autonomous.roles else "executors"
+        raise ValueError(f'runner.autonomous.{selector} needs runner.enabled = true and mode = "relay": autonomous nodes '
                          "connect through the relay hub")
-    if overlap := sorted(set(sde.roles) & set(autonomous.roles)):
-        raise ValueError(
-            f"roles {', '.join(overlap)} cannot appear in both runner.sde.roles and runner.autonomous.roles"
-        )
+    if overlap := sorted(set(sde.roles) & set(autonomous.selected)):
+        selector = "roles" if set(overlap) & set(autonomous.roles) else "executors"
+        raise ValueError(f"roles {', '.join(overlap)} cannot appear in both runner.sde.roles and runner.autonomous.{selector}")
     gateable = [n for n, t in templates.items() if n in agents and tool_hook_style(agents[n], t) is not None]
-    executors = names("executors") if "executors" in item else tuple(gateable)
+    executors = names("executors") if "executors" in item else tuple(n for n in gateable if n not in autonomous.selected)
+    if overlap := sorted(set(executors) & set(autonomous.selected)):
+        raise ValueError(f"{', '.join(overlap)} cannot appear in both runner.executors and runner.autonomous")
     if enabled:
-        if not executors and not sde.roles and not autonomous.roles:
+        if not executors and not sde.roles and not autonomous.selected:
             raise ValueError("runner.executors names no CLI executor to run (claude, grok and cursor-agent have a tool hook)")
         for name in executors:
             if name not in templates or name not in agents:
@@ -1373,6 +1381,7 @@ def _runner_autonomous(raw: Any) -> RunnerAutonomousConfig:
     roles = item.get("roles", [])
     if not isinstance(roles, list) or not all(isinstance(r, str) and r.strip() for r in cast(list[object], roles)):
         raise ValueError("runner.autonomous.roles must be a list of role executor names")
+    executors = _Table(item, "runner.autonomous").names("executors", ())
     timeout = item.get("timeout_seconds", defaults.timeout_seconds)
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("runner.autonomous.timeout_seconds must be a positive number")
@@ -1384,10 +1393,18 @@ def _runner_autonomous(raw: Any) -> RunnerAutonomousConfig:
         raise ValueError("runner.autonomous.include_host_node must be a boolean")
     return RunnerAutonomousConfig(
         roles=tuple(dict.fromkeys(str(r).strip() for r in cast(list[object], roles))),
+        executors=tuple(dict.fromkeys(executors)),
         timeout_seconds=float(timeout),
         node_wait_retry_seconds=retry,
         include_host_node=include_host,
     )
+
+
+def validate_node_executor(name: str, agents: Mapping[str, AgentConfig]) -> None:
+    if name not in agents:
+        raise ValueError(f"unknown autonomous executor '{name}'")
+    if agents[name].role == STEWARD_ROLE:
+        raise ValueError(f"autonomous executor '{name}' requires control hub state (Steward)")
 
 
 def _validate_runner_autonomous(runner: RunnerLinkConfig, roles: Mapping[str, RoleConfig]) -> None:
@@ -1901,12 +1918,24 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
             raise ValueError(f"{table}.{PROTOCOL_CHECK_EXECUTOR_ID}: the name is reserved for [runner_pilot]")
 
     executors: dict[str, CLITemplate] = {}
+    factories: dict[str, str] = {}
+    free: set[str] = set()
     roles: dict[str, RoleConfig] = {}
     # Pure drivers: no role and no command, so nothing to run until an agent picks them.
     bases: dict[str, dict[str, Any]] = {}
     base_limits: dict[str, int] = {}
     for name, table_entry in root.table("executors").tables().items():
         item = table_entry.raw
+        if "factory" in item:
+            factory = _Table(item, f"executors.{name}", frozenset({"factory", "workspace_lease"}))
+            target = factory.text("factory")
+            module, _, symbol = target.partition(":")
+            if not symbol.isidentifier() or not all(part.isidentifier() for part in module.split(".")):
+                raise ValueError(f"executors.{name}.factory must be module:callable")
+            factories[name] = target
+            if not factory.flag("workspace_lease", True):
+                free.add(name)
+            continue
         if item.get("role") is not None:
             roles[str(name)] = _parse_role(str(name), item, launchers=launchers, anthropic_url=anthropic_url,
                                            base_dir=base_dir, extra_keys=EXECUTOR_LIMIT_KEYS)
@@ -1947,7 +1976,11 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
             raise ValueError(
                 f"executors.{name}: unsupported prompt_via {prompt_via!r} (supported: {', '.join(PROMPT_VIAS)})"
             )
+        workspace = item.get("workspace", "managed")
+        if workspace not in ("managed", "snapshot", "none"):
+            raise ValueError(f"executors.{name}.workspace must be managed, snapshot or none")
         executors[str(name)] = CLITemplate(
+            workspace=workspace,
             name=str(name),
             command=table_entry.text("command"),
             args=tuple(args),
@@ -1967,6 +2000,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
         for name, role_cfg in roles.items()
     }
     agents.update({name: AgentConfig(name=name, executor=name) for name in executors})
+    agents.update({name: AgentConfig(name=name, executor=name) for name in factories})
     legacy = frozenset(agents)
     templates = dict(executors)
     for name, item in raw.get("agents", {}).items():
@@ -2089,6 +2123,10 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     runner = parse_runner_link(raw.get("runner"), agents=agents, templates=executors, base_dir=base_dir)
     _validate_runner_sde(runner, roles)
     _validate_runner_autonomous(runner, roles)
+    for name in runner.autonomous.executors:
+        validate_node_executor(name, agents)
+    free.update(name for name, template in executors.items() if template.workspace != "managed")
+    free.update(name for name, role in roles.items() if role.role == CODE_REVIEWER_ROLE)
     for name in remote_executors(runner):
         # The pool cannot know the nodes' free slots when it admits a Run: this bounds how many wait for a node or a
         # fallback to this host.
@@ -2168,6 +2206,8 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
         runtime=runtime,
         channels=channels,
         executors=executors,
+        factories=factories,
+        workspace_free=frozenset(free),
         launchers=launchers,
         credential_proxy=credential_proxy,
         roles=roles,

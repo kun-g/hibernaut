@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Final, cast
+from typing import Any, Final, Protocol, cast, runtime_checkable
 
 from agent_runtime.adapters.session_json import forward_from_json, forward_to_json, task_link_from_json, task_link_to_json
 from agent_runtime.core.models import (
@@ -30,6 +30,13 @@ AUTONOMOUS_OUTCOME_KEY: Final = "autonomous_outcome"
 AUTONOMOUS_CHECKPOINT_KIND: Final = "autonomous_checkpoint"
 
 
+@runtime_checkable
+class WorkspaceRoute(Protocol):
+    def work_key_for(self, events: Sequence[Event], session: SessionRef | None) -> str: ...
+
+    def reads_workspace(self, events: Sequence[Event]) -> bool: ...
+
+
 @dataclass(frozen=True, slots=True)
 class AutonomousCheckpoint:
     # Stored in Hub SQLite SessionRef.checkpoint when an autonomous node suspends (N1-A) or is offline.
@@ -41,6 +48,8 @@ class AutonomousCheckpoint:
     pending_request_id: str | None = None
     uncertain_run_id: str | None = None
     notice_route: dict[str, str] | None = None
+    deferred_key: str | None = None
+    deferred_id: str | None = None
     waiting_node: bool = False
     pending_events: tuple[Event, ...] = ()
 
@@ -55,6 +64,8 @@ class AutonomousCheckpoint:
                 "pending_request_id": self.pending_request_id,
                 "uncertain_run_id": self.uncertain_run_id,
                 "notice_route": self.notice_route,
+                "deferred_key": self.deferred_key,
+                "deferred_id": self.deferred_id,
                 "waiting_node": self.waiting_node,
                 "pending_events": [serialize_event(e) for e in self.pending_events],
             },
@@ -90,6 +101,8 @@ class AutonomousCheckpoint:
             pending_request_id=req_id if isinstance(req_id, str) and req_id else None,
             uncertain_run_id=data.get("uncertain_run_id"),
             notice_route=data.get("notice_route"),
+            deferred_key=data.get("deferred_key"),
+            deferred_id=data.get("deferred_id"),
             waiting_node=bool(data.get("waiting_node", False)),
             pending_events=tuple(deserialize_event(e) for e in pending),
         )

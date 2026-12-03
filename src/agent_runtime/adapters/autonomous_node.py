@@ -1,15 +1,12 @@
-# Autonomous Execution Node daemon (v2.0: N0 + N1-A + N2-A + N3-A).
-# Implements RelayDaemonPort so RunnerRelayAgent connects this node to the Control Hub over reverse WS.
-# Inside the node, full Agents (SDEExecutor + Reviewer + PRDelivery + Orca/headless) execute locally;
-# tool/PR permissions relay to Hub PermissionPort; on Suspend the node frees its slot immediately and
-# returns the checkpoint to Hub for persistence.
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sqlite3
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -19,6 +16,7 @@ from typing import Any, cast
 from agent_runtime.adapters.autonomous_protocol import (
     AUTONOMOUS_ENVELOPE_KEY,
     AUTONOMOUS_OUTCOME_KEY,
+    WorkspaceRoute,
     serialize_outcome,
     unpack_envelope,
 )
@@ -205,7 +203,7 @@ class _RelayPermissionProxy:
             return PermissionDecision(action="block", reason="no hub tool authorizer attached")
         call = ToolCall(
             run_id=self._run_id,
-            call_id=new_id("call"),
+            call_id=new_id("req"),
             tool_name=tool_name,
             args=dict(args),
         )
@@ -220,7 +218,8 @@ class _RelayPermissionProxy:
         except Exception as exc:  # noqa: BLE001
             fut.cancel()
             return PermissionDecision(action="block", reason=f"hub permission relay failed: {exc}")
-        return PermissionDecision(action=decision.action, reason=decision.reason)
+        return PermissionDecision(action=decision.action, reason=decision.reason,
+                                  request_id=call.call_id if decision.action == "defer" else None)
 
 
 class _NodeRunCapabilities:
@@ -295,6 +294,7 @@ class AutonomousNodeDaemon:
         interactive_surface: InteractiveSurfaceKind = "none",
         labels: Mapping[str, str] | None = None,
         state_dir: Path | None = None,
+        workspace_free: frozenset[str] = frozenset(),
         memory_by_project: Mapping[str, MemoryPort] | None = None,
         reclaim_handler: ReclaimHandler | None = None,
         permission_timeout_seconds: float = 30.0,
@@ -310,6 +310,7 @@ class AutonomousNodeDaemon:
         self._worktree_backend: WorktreeBackendKind = worktree_backend
         self._interactive_surface: InteractiveSurfaceKind = interactive_surface
         self._labels = {"node_mode": "autonomous", **(dict(labels) if labels else {})}
+        self._workspace_free = workspace_free
         self._memory_by_project = dict(memory_by_project) if memory_by_project else {}
         self._reclaim_handler = reclaim_handler
         self._permission_timeout = permission_timeout_seconds
@@ -317,6 +318,7 @@ class AutonomousNodeDaemon:
             db_path=(state_dir / "autonomous_workspaces.db") if state_dir is not None else None
         )
         self._busy_workspaces: set[tuple[str, str, str, str]] = set()
+        self._workspace_readers: Counter[tuple[str, str, str, str]] = Counter()
         self._active_slots = 0
         self._active_runs: dict[str, _ActiveAutonomousRun] = {}
         self._completed_runs: dict[str, RunResult] = {}
@@ -337,6 +339,7 @@ class AutonomousNodeDaemon:
         self._max_concurrent = next_node._max_concurrent
         self._interactive_surface = next_node._interactive_surface
         self._worktree_backend = next_node._worktree_backend
+        self._workspace_free = next_node._workspace_free
         self._memory_by_project = next_node._memory_by_project
 
     def _executor_capabilities(self) -> tuple[ExecutorCapability, ...]:
@@ -397,7 +400,7 @@ class AutonomousNodeDaemon:
 
     async def reclaim_workspace(self, req: ReclaimRequest, *, caller_id: str = "hibernaut") -> ReclaimResult:
         key = (req.namespace, req.project_key, req.owner_scope, req.work_key)
-        if key in self._busy_workspaces:
+        if key in self._busy_workspaces or self._workspace_readers[key]:
             return ReclaimResult(reclaimed=False, status="blocked", reason="workspace is in use", blockers=("run_active",))
         self._busy_workspaces.add(key)
 
@@ -457,7 +460,9 @@ class AutonomousNodeDaemon:
                 f"executor {req.executor_id!r} not configured for project {req.project_key!r}",
             )
         key = (req.namespace, req.project_key, req.owner_scope, req.work_key)
-        if key in self._busy_workspaces:
+        if req.readonly != (req.executor_id in self._workspace_free):
+            return self._refused(req, started_at, started_mono, "workspace lease policy differs from node configuration")
+        if not req.readonly and (key in self._busy_workspaces or self._workspace_readers[key]):
             return self._refused(req, started_at, started_mono, f"workspace_busy: {req.work_key}", error_kind="rate_limit")
         if self._active_slots >= self._max_concurrent:
             return self._refused(req, started_at, started_mono, "slots_full", error_kind="rate_limit")
@@ -476,21 +481,34 @@ class AutonomousNodeDaemon:
             return self._refused(req, started_at, started_mono, "envelope does not match routed workspace")
 
         executor = proj_execs[req.executor_id]
+        # Keep an attached worktree alive for readers. Independent snapshots never touch this lease.
+        reads_workspace = False
+        if req.readonly and isinstance(executor, WorkspaceRoute) and executor.reads_workspace(events):
+            if executor.work_key_for(events, session) != work_key:
+                return self._refused(req, started_at, started_mono, "reader does not own the routed workspace key")
+            if key in self._busy_workspaces:
+                return self._refused(req, started_at, started_mono, f"workspace_busy: {work_key}", error_kind="rate_limit")
+            reads_workspace = True
         relay_loop = asyncio.get_running_loop()
         interrupted = threading.Event()
         fut: asyncio.Future[RunResult] = relay_loop.create_future()
         active = _ActiveAutonomousRun(future=fut, interrupted=interrupted)
-        self._worktrees.register(
-            namespace=req.namespace,
-            project_key=req.project_key,
-            owner_scope=req.owner_scope,
-            work_key=work_key,
-        )
+        if not req.readonly:
+            self._worktrees.register(
+                namespace=req.namespace,
+                project_key=req.project_key,
+                owner_scope=req.owner_scope,
+                work_key=work_key,
+            )
         # A crash during execution leaves an uncertain receipt. Even a repeated submit must not launch again.
         self._worktrees.save_receipt(ident, RunResult(run_id=req.run_id, runner_id=self._runner_id, status="failed",
             executor_id=req.executor_id, started_at=started_at, ended_at=started_at, duration_ms=0,
             error_summary="node stopped before recording completion; inspect workspace before retrying"))
-        self._busy_workspaces.add(key)
+        if not req.readonly:
+            self._busy_workspaces.add(key)
+            logging.getLogger(__name__).info("workspace_lease acquired run=%s key=%s", req.run_id, key)
+        elif reads_workspace:
+            self._workspace_readers[key] += 1
         self._active_runs[req.run_id] = active
         self._run_identities[req.run_id] = ident
         self._active_slots += 1
@@ -591,7 +609,13 @@ class AutonomousNodeDaemon:
             # N1-A: Always release the node slot immediately on Emit, Suspend, Silent, or failure.
             self._active_slots = max(0, self._active_slots - 1)
             self._active_runs.pop(req.run_id, None)
-            self._busy_workspaces.remove(key)
+            if not req.readonly:
+                self._busy_workspaces.remove(key)
+                logging.getLogger(__name__).info("workspace_lease released run=%s key=%s", req.run_id, key)
+            elif reads_workspace:
+                self._workspace_readers[key] -= 1
+                if not self._workspace_readers[key]:
+                    del self._workspace_readers[key]
 
         self._worktrees.save_receipt(ident, result)
         self._completed_runs[req.run_id] = result

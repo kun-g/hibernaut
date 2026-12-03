@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import re
 import subprocess
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from agent_runtime.adapters.autonomous_protocol import serialize_event
 from agent_runtime.adapters.executor_cli.orca import OrcaVisibleRunner
 from agent_runtime.adapters.executor_cli.host_mcp import injected_args
 from agent_runtime.adapters.executor_cli.process import (
@@ -20,6 +23,7 @@ from agent_runtime.adapters.executor_cli.process import (
     relayed_work_key,
     supervise,
     target_events,
+    task_work_key,
 )
 from agent_runtime.adapters.executor_cli.worktree import OrcaWorktreeManager, WorkspaceIsolationError
 from agent_runtime.adapters.gitlab_merge_mcp import merge_client_env, merge_launch
@@ -61,6 +65,7 @@ class CLITemplate:
     # any single argument of 128 KiB or more and a review prompt carries the whole diff. "argv" for a CLI that cannot
     # read stdin.
     prompt_via: Literal["stdin", "argv"] = "stdin"
+    workspace: Literal["managed", "snapshot", "none"] = "managed"
 
 
 # The account's answer once the plan's balance is used up (seen on 2026-11-23). Other CLIs have no default: what they
@@ -149,11 +154,13 @@ class LocalCLIExecutor:
         # Set for an inbox of no project: every run starts here, without a worktree.
         bound_workdir: str | Path | None = None,
         readonly: bool = False,
+        node_local: bool = False,
         host_mcp_profile: Path | None = None,
         gitlab_merge_profile: Path | None = None,
     ) -> None:
         self._bound_workdir = Path(bound_workdir).resolve() if bound_workdir is not None else None
         self._readonly = readonly
+        self._node_local = node_local
         self._gitlab_merge_profile = gitlab_merge_profile
         self._host_mcp_profile = host_mcp_profile
         self._orca_workspace = orca_workspace
@@ -181,9 +188,67 @@ class LocalCLIExecutor:
         if not events:
             return Silent()
 
-        inbox_id = events[0].inbox_id
         session_id = session.session_id if session is not None else new_id("sess")
 
+        if self._node_local:
+            return await self._node_launch(events, session, caps, session_id)
+        return await self._execute_cli(events, session, caps, session_id)
+
+    async def _node_launch(
+        self, events: Sequence[Event], session: SessionRef | None, caps: RunCapabilities, session_id: str,
+    ) -> RunOutcome:
+        template = self._templates[self._default_executor]
+        targets = target_events(events)
+        if last_text(targets, "executor") not in (None, template.name):
+            return Emit(messages=("CLI template does not match dispatched executor",), status="refused")
+        explicit = last_text(targets, "explicit_workdir")
+        if explicit:
+            inbox = events[0].inbox_id
+            key = self._worktree_manager.workspace_key(inbox, task_work_key(events, session))
+            record = self._worktree_manager.workspace_record(key)
+            if (template.workspace != "managed" or record is None or record.inbox_id != inbox
+                    or record.status != "ready" or str(Path(explicit).resolve()) != record.workdir):
+                return Emit(messages=("explicit_workdir must be this task's managed workspace",), status="refused")
+        envelope = [serialize_event(e) for e in targets]
+        # Bind the approval to this deployment command, its arguments, the input and the project.
+        digest = hashlib.sha256(json.dumps([template.command, template.args, template.resume_args, template.env,
+                                            template.workspace, envelope], sort_keys=True).encode()).hexdigest()
+        checkout = self._inbox_checkout_map.get(events[0].inbox_id)
+        decision = caps.permissions.check("cli.launch", {
+            "executor": template.name, "command": template.command, "args": list(template.args),
+            "checkout": str(checkout), "input_hash": digest,
+        })
+        if decision.action == "block":
+            return Emit(messages=(decision.reason,), status="refused", session_id=session_id)
+        if decision.action == "defer":
+            return Suspend(
+                request_id=decision.request_id or new_id("req"), prompt=f"{decision.reason} ({template.name}: {template.command})",
+                session_checkpoint=session.checkpoint or "" if session else "", session_id=session_id,
+            )
+        if template.workspace == "managed":
+            return await self._execute_cli(events, session, caps, session_id)
+        # Snapshot CLIs never share a mutable directory or Git index with a writer (or another inbox).
+        with tempfile.TemporaryDirectory(prefix="hb-cli-") as directory:
+            workdir = Path(directory)
+            if template.workspace == "snapshot":
+                if checkout is None:
+                    return Emit(messages=("Snapshot needs a project checkout",), status="failed")
+                # git fetches a local repository without sharing objects, refs, configuration or credentials.
+                for args in (("clone", "--no-local", "--quiet", "--", str(Path(checkout).resolve()), directory),
+                             ("-C", directory, "remote", "remove", "origin")):
+                    proc = await asyncio.create_subprocess_exec("git", *args, stdout=asyncio.subprocess.PIPE,
+                                                                stderr=asyncio.subprocess.PIPE)
+                    _, stderr, code = await self._wait_with_interrupt(proc, caps=caps, timeout_seconds=template.timeout_seconds)
+                    if code:
+                        return Emit(messages=(f"Cannot prepare CLI snapshot: {stderr.decode(errors='replace')}",),
+                                    status="failed", session_id=session_id)
+            return await self._execute_cli(events, session, caps, session_id, isolated=workdir)
+
+    async def _execute_cli(
+        self, events: Sequence[Event], session: SessionRef | None, caps: RunCapabilities, session_id: str,
+        *, isolated: Path | None = None,
+    ) -> RunOutcome:
+        inbox_id = events[0].inbox_id
         targets = target_events(events)
         explicit_workdir = self._extract_explicit_workdir(targets)
         if self._bound_workdir is not None:
@@ -196,7 +261,9 @@ class LocalCLIExecutor:
             or (session.correlation_key if session is not None else None)
             or f"task:{inbox_id}:{events[0].event_id}"
         )
-        configured = self._bound_workdir or self._inbox_checkout_map.get(inbox_id)
+        if self._node_local:
+            work_key = task_work_key(events, session)
+        configured = isolated or self._bound_workdir or self._inbox_checkout_map.get(inbox_id)
         primary_checkout = Path(configured).resolve() if configured is not None else None
         if explicit_workdir is None and primary_checkout is None:
             return Emit(
@@ -206,7 +273,7 @@ class LocalCLIExecutor:
             )
 
         try:
-            workdir = self._bound_workdir or await asyncio.to_thread(
+            workdir = isolated or self._bound_workdir or await asyncio.to_thread(
                 self._worktree_manager.resolve_workdir,
                 work_key=work_key,
                 primary_checkout=primary_checkout or Path(str(explicit_workdir)),
@@ -226,7 +293,7 @@ class LocalCLIExecutor:
             )
 
         prompt = self._build_prompt(events, session, caps)
-        if self._orca_workspace and template.orca_agent and explicit_workdir is None:
+        if self._orca_workspace and template.orca_agent and explicit_workdir is None and isolated is None:
             config_dir = template.env.get("CLAUDE_CONFIG_DIR")
             return await self._visible.run(
                 executor_id=template.name,

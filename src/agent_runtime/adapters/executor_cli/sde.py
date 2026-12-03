@@ -67,7 +67,8 @@ from agent_runtime.adapters.executor_cli.process import (
     is_approval,
     join_text,
     last_text,
-    relayed_work_key,
+    task_work_key,
+    task_reply_route,
     target_events,
 )
 from agent_runtime.adapters.executor_cli.remote_dev import (
@@ -622,6 +623,9 @@ class SDEExecutor:
     def profile(self) -> ClaudeCodeProfile:
         return self._profile
 
+    def owns_checkpoint(self, checkpoint: str | None) -> bool:
+        return suspended_stage(checkpoint) is not None
+
     def previous_owner(self, session: SessionRef, thin: RemoteDevelopment | None) -> SDEExecutor:
         state = _State.load(session.checkpoint)
         remote = is_remote_session(session.executor_session_id) or (
@@ -762,7 +766,7 @@ class SDEExecutor:
         if resumed is not None:
             state = resumed
             state.inbox_id = state.inbox_id or events[0].inbox_id
-            state.reply = state.reply or sde_reply_route(events, session)
+            state.reply = state.reply or task_reply_route(events, session)
             state.resume_log += notes
             answer = _approval([e for e in events if e.source not in (ADVICE_SOURCE, PR_WAKE_SOURCE)
                                 and not is_timed_resume(e)], pending_id)
@@ -937,7 +941,7 @@ class SDEExecutor:
             raise ReviewAborted("payload needs the task requirements in 'requirements' or 'text'")
         inbox_id = events[0].inbox_id
         explicit = last_text(targets, "explicit_workdir")
-        work_key = sde_work_key(events, session)
+        work_key = task_work_key(events, session)
         configured = self._checkouts.get(inbox_id)
         checkout = Path(configured).resolve() if configured is not None else None
         if explicit is None and checkout is None:
@@ -953,7 +957,7 @@ class SDEExecutor:
             raise ReviewAborted(f"workdir {workdir} does not exist")
         state = _State(stage="develop", workdir=str(workdir), base_ref=last_text(targets, "base_ref") or "",
                        requirements=requirements, work_key=work_key, inbox_id=inbox_id, thin_development=self._remote is not None, title=last_text(targets, "title") or "",
-                       issue=source_issue(targets, work_key), reply=sde_reply_route(events, session))
+                       issue=source_issue(targets, work_key), reply=task_reply_route(events, session))
         try:
             await asyncio.to_thread(self._pin, state, Selection.from_events(targets))
         except ValueError as exc:
@@ -1860,23 +1864,6 @@ def _tried(state: _State, summary: str) -> str:
 
 def _first_line(text: str) -> str:
     return next((ln.strip("# ").strip() for ln in text.splitlines() if ln.strip()), "")
-
-
-def sde_work_key(events: Sequence[Event], session: SessionRef | None) -> str:
-    first = events[0]
-    return (relayed_work_key(target_events(events), session) or (session.work_key if session else None)
-            or first.correlation_key or (session.correlation_key if session else None)
-            or f"task:{first.inbox_id}:{first.event_id}")
-
-
-def sde_reply_route(events: Sequence[Event], session: SessionRef | None) -> dict[str, str]:
-    # The route the worker gives the task's results.
-    spec = session.forward if session is not None else None
-    key = (spec.origin_key if spec is not None else None) or (session.correlation_key if session is not None else None)
-    found = {"correlation_key": key or events[0].correlation_key}
-    for name in ("reply_channel", "reply_target"):
-        found[name] = last_text(events, name) or (getattr(spec, name) if spec is not None else None)
-    return {k: v for k, v in found.items() if v}
 
 
 def _next_round(state: _State) -> int:
