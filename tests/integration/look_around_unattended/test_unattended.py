@@ -5,7 +5,7 @@ from agent_runtime.adapters.autonomous_protocol import AutonomousCheckpoint
 from agent_runtime.adapters.executor_cli.sde import _State, escalation  # pyright: ignore[reportPrivateUsage]
 from agent_runtime.app.config import parse_config
 from agent_runtime.app.main import build_daemon_from_config
-from agent_runtime.core.models import QUESTION_SOURCE, ForwardSpec, SessionRef
+from agent_runtime.core.models import ADVICE_SOURCE, QUESTION_SOURCE, Event, ForwardSpec, SessionRef
 from tests.support.coder_reviewer import fake_command
 from tests.support.collaboration_flow import HUB_TOKEN
 from tests.support.input_decision import DECISION
@@ -88,6 +88,26 @@ def test_the_look_around_hands_approvals_nobody_took_up_to_a_dispatcher_and_repo
         checkpoint=waiting("delivery_pending", title="刚挂起的一单", requirements="新需求", reason="gh pr merge failed"),
         forward=ForwardSpec(target_inbox="proj:x:fresh", target_agent="sde", hop_count=1, forwarded_from="proj:x",
                             parent_session_id="s-chat", question_parents=("s-chat",))))
+    # The Steward answered when it suspended (so no card), and its advice failed to apply: still stuck, cardless.
+    daemon.sessions.save(SessionRef(
+        session_id="s-asked", inbox_id="proj:x:asked", executor_id="sde", status="suspended", work_key="gdrive:asked",
+        pending_request_id="req-asked", correlation_key="feishu:thread:om_9", updated_at="2026-12-02T08:00:00+00:00",
+        checkpoint=waiting("delivery_pending", title="答过仍卡着的一单", requirements="需求", reason="gh pr merge failed"),
+        forward=ForwardSpec(target_inbox="proj:x:asked", target_agent="sde", hop_count=1, forwarded_from="proj:x",
+                            parent_session_id="s-chat", question_parents=("s-chat",), reply_channel="feishu",
+                            reply_target="oc_9")))
+    done, _ = daemon.inbox.append(Event(inbox_id="proj:x", source=QUESTION_SOURCE, external_id="req-asked:0",
+                                        payload={"request": "req-asked", "asker": "s-asked"}))
+    daemon.inbox.mark_done([done.event_id])
+    # Its dispatcher is gone from the routes now, but the advice it sent is being applied: it stays with that.
+    daemon.sessions.save(SessionRef(
+        session_id="s-moved", inbox_id="proj:x:moved", executor_id="sde", status="suspended", work_key="gdrive:moved",
+        pending_request_id="req-moved", updated_at="2026-12-02T08:00:00+00:00",
+        checkpoint=waiting("delivery_pending", title="正在应用答复的一单", requirements="需求", reason="gh pr merge failed"),
+        forward=ForwardSpec(target_inbox="proj:x:moved", target_agent="sde", hop_count=1, forwarded_from="proj:x",
+                            parent_session_id="s-gone", question_parents=("s-gone",))))
+    daemon.inbox.append(Event(inbox_id="proj:x:moved", source=ADVICE_SOURCE, external_id="req-moved", payload={}))
+    daemon.inbox.claim_pending("proj:x:moved")
     daemon.outbox.enqueue("proj:x:rw-misc", CARD, {"kind": "approval_request", "request_id": "req-fruit",
                                                     "approval_request_id": "req-fruit", "session_id": "s-fruit"})
     inner = waiting("needs_input", title="add test_counter.py", requirements="add test_counter.py",
@@ -117,7 +137,7 @@ def test_the_look_around_hands_approvals_nobody_took_up_to_a_dispatcher_and_repo
         asyncio.run(run())
         # The fruit approval went to the Steward that dispatched it, with the card the person was shown.
         asked = {e.payload["asker"]: e for e in daemon.inbox.list_events(limit=100) if e.source == QUESTION_SOURCE}
-        assert set(asked) == {"s-fruit"}
+        assert set(asked) == {"s-fruit", "s-asked"} and asked["s-asked"].status == "done"
         question = asked["s-fruit"]
         assert (question.inbox_id, question.payload["asker"], question.payload["request"]) == (
             "proj:x", "s-fruit", "req-fruit")
@@ -134,6 +154,12 @@ def test_the_look_around_hands_approvals_nobody_took_up_to_a_dispatcher_and_repo
         assert "没有派活方" in decide[0] and f"推荐：{DECISION['recommendation']}" in decide[0]
         assert "旧的一单（审批 req-old" in decide[0]
         assert "req-fresh" not in report.content
+        # The cardless one gets a card where the task answers, and the report points the person to it.
+        [card] = [m for m in daemon.outbox.fetch_pending(limit=100) if m.metadata.get("approval_request_id") == "req-asked"]
+        assert (card.inbox_id, card.metadata["kind"], card.metadata["session_id"], card.metadata["reply_target"]) == (
+            "proj:x:asked", "approval_request", "s-asked", "oc_9")
+        assert "答过仍卡着的一单（审批 req-asked" in decide[0] and "proj:x 已经处理过" in decide[0]
+        assert "正在应用答复的一单（审批 req-moved" in decide[1] and "咨询还在 proj:x:moved 处理中" in decide[1]
         assert "按原 #303 分支收敛字体交付（审批 req-fruit" in decide[1] and "已交给 proj:x" in decide[1]
     finally:
         daemon.close()

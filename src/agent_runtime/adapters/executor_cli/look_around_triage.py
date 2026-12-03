@@ -22,7 +22,8 @@ LOOK_AROUND_ACTOR = "look-around"
 _DRIVE = re.compile(r"gdrive:([A-Za-z0-9_-]+)")
 _ISSUE = re.compile(r"(?<![\w-])github:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)")
 _PR_URL = re.compile(r"^https?://[^/\s]+/([^/\s]+/[^/\s]+)/pull/\d+")
-# A card younger than this may still be on its way to the person (Switchboard paces each target): not handed over.
+# An approval younger than this is left to its card, as is one whose card has not reached the person yet (held for
+# the digest or paced by Switchboard): handing it over then would put it before both.
 _HANDOVER_AFTER_SECONDS = 3600
 # Shown per worktree when it is left to a person: enough to recognise the work, not a full log.
 _SHOWN_COMMITS = 5
@@ -113,8 +114,8 @@ class LookAroundTriage:
         # there already, or "answered" before; None when the task has no dispatcher. Without it approvals are only
         # reported once escalated.
         consult: Callable[[SessionRef, str, str], tuple[str, str] | None] | None = None,
-        # request id -> the approval card a person was shown.
-        card: Callable[[str], str | None] = lambda _request: None,
+        # request id -> the latest approval card for it, and whether it is done travelling (not pending).
+        card: Callable[[str], tuple[str, bool] | None] = lambda _request: None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._workspaces = workspaces
@@ -181,24 +182,24 @@ class LookAroundTriage:
             waited = self._waited(session.updated_at)
             if waited is not None and waited < _HANDOVER_AFTER_SECONDS:
                 continue
+            card = self._card(request)
+            if card is not None and not card[1]:
+                continue
             task = f"{waiting['title'] or session.work_key}（审批 {request}，等了 {_age(waited)}）"
             try:
-                sent = self._consult(session, waiting["brief"], self._card(request) or waiting["why"])
+                sent = self._consult(session, waiting["brief"], card[0] if card is not None else waiting["why"])
             except Exception as exc:  # noqa: BLE001
                 _log.exception("Look-around could not hand %s to a dispatcher", request)
                 sent, failed = None, f"交给派活方时出错（{exc}）"
             else:
                 failed = "没有派活方接得住"
-            if sent is not None and sent[1] == "answered":
-                # One consulted when it suspended never had a card: the person decides it by its request id.
-                found.decisions.append(ForDecision(
-                    task, f"{sent[0]} 已经处理过，审批仍挂着：{waiting['why'][:300]}（用 MCP 工具 hibernaut_resolve_approval "
-                          f"对 {request} 批准或拒绝）", waiting["recommendation"] or "看会话记录再定"))
-            elif sent is None:
-                found.decisions.append(ForDecision(task, f"{failed}：{waiting['why'][:300]}（在审批卡上批准或拒绝）",
+            if sent is None or sent[1] == "answered":
+                # One consulted when it suspended had no card; the host sends one along with this answer.
+                why = f"{sent[0]} 已经处理过，审批仍挂着" if sent is not None else failed
+                found.decisions.append(ForDecision(task, f"{why}：{waiting['why'][:300]}（在审批卡上批准或拒绝）",
                                                    waiting["recommendation"] or "见审批卡"))
             elif sent[1] == "queued":
-                found.notes.append(f"{task}：已在 {sent[0]} 排队，等派活方处理")
+                found.notes.append(f"{task}：咨询还在 {sent[0]} 处理中")
             else:
                 found.notes.append(f"{task}：没经过派活方，已交给 {sent[0]} 处理")
 
