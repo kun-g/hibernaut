@@ -30,7 +30,6 @@ def baseline_segments(memory: MemoryPort) -> BaselineSegments:
 
 
 def _by_file(blocks: tuple[BaselineBlock, ...]) -> tuple[tuple[str, str], ...]:
-    # global://instructions.md and proj://<key>/instructions.md read as one file, the global part first.
     files: dict[str, list[str]] = {}
     for block in blocks:
         files.setdefault(block.uri.rsplit("/", 1)[-1], []).append(block.prompt_content().strip())

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import dataclasses
 import json
 import os
@@ -9,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import warnings
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -39,7 +41,145 @@ _ISSUE_KEY = re.compile(rf"github:(?P<repo>{_REPO})#(?P<number>[1-9][0-9]*)")
 _ISSUE_REF = re.compile(rf"(?P<repo>{_REPO})#(?P<number>[1-9][0-9]*)")
 OPEN_PR_TOOL = "delivery.open_pr"
 MERGE_TOOL = "delivery.merge"
-DEFAULT_VERSION_PATTERN = r"""__version__\s*=\s*["'](?P<version>[0-9]+\.[0-9]+\.[0-9]+)["']"""
+# The version declaration of a version file, a whole line each. `quoted` is the string as written, `version` the X.Y.Z
+# alone, so a bump keeps whatever surrounds it.
+_PY_VERSION = re.compile(r"""^__version__[ \t]*=[ \t]*(?P<q>["'])(?P<quoted>v?(?P<version>[0-9]+\.[0-9]+\.[0-9]+))(?P=q)"""
+                         r"""[ \t]*(?:#.*)?$""", re.MULTILINE)
+_GO_VERSION = re.compile(r"""^[ \t]*(?P<const>const[ \t]+)?Version(?:[ \t]+string)?[ \t]*=[ \t]*"""
+                         r'"(?P<quoted>v?(?P<version>[0-9]+\.[0-9]+\.[0-9]+))"[ \t]*$', re.MULTILINE)
+_GO_NAME = re.compile(r"(?<![\w.])Version(?!\w)")
+_GO_CONST_GROUP = re.compile(r"(?<!\w)const[ \t\n]*\(")
+
+
+def check_version_file(where: str, value: str) -> str:
+    # A path inside the repository. Its kind is not checked here, so a config naming another kind still loads; such a
+    # file has no version declarations (see below), and the delivery or release that needs one stops there.
+    posix = PurePosixPath(value)
+    if posix.is_absolute() or ".." in posix.parts or "\\" in value:
+        raise ValueError(f"{where}: version_file must be a path inside the repository, got {value!r}")
+    return str(posix)
+
+
+def version_declarations(text: str, path: str) -> list[re.Match[str]]:
+    # The version declarations of a version file, read the way its language reads it; callers take anything but
+    # exactly one as unreadable, and none is what an ambiguous file gives. Python (.py, .pyw): `__version__ = "X.Y.Z"`
+    # in a module of literals only (see _python_version_line). Go: a package-level `const Version = "X.Y.Z"` (a const
+    # cannot be changed by init() or -ldflags), and only when the identifier `Version` appears nowhere else outside
+    # strings and function bodies. Any other file: none.
+    # A match's positions index `text` itself.
+    if path.endswith((".py", ".pyw")):
+        line = _python_version_line(text)
+        return [m for m in _PY_VERSION.finditer(text) if text.count("\n", 0, m.start()) + 1 == line]
+    if path.endswith(".go"):
+        code, tokens = _go_package_level(text)
+        groups = [(m.end(), _closing_paren(tokens, m.end())) for m in _GO_CONST_GROUP.finditer(tokens)]
+        found = [m for m in _GO_VERSION.finditer(code)
+                 if m.group("const") or any(a <= m.start() < b for a, b in groups)]
+        return found if len(_GO_NAME.findall(tokens)) == len(found) else []
+    return []
+
+
+def _python_version_line(text: str) -> int:
+    # The line of the one `__version__ = "<str>"`, read only from a module that is nothing but literals: a docstring,
+    # `name = <literal or a name set above>` / `name: <name> = ...`, `from __future__ import ...`. Nothing in such a
+    # module runs code, so the value written is the value it has. Any other statement (an import, a call, if, def,
+    # try), a second `__version__`, or a file that does not compile: 0.
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            module = ast.parse(text)
+            compile(text, "<version file>", "exec", dont_inherit=True)  # compiled, never run: __future__ placement
+    except (SyntaxError, ValueError):
+        return 0
+    lines: list[int] = []
+    assigned: set[str] = set()
+    for stmt in module.body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            continue
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__" and stmt.level == 0:
+            continue
+        if isinstance(stmt, ast.Assign) and all(isinstance(t, ast.Name) for t in stmt.targets):
+            names, value = [cast(ast.Name, t).id for t in stmt.targets], stmt.value
+        elif (isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None
+              and isinstance(stmt.annotation, (ast.Name, ast.Constant))):
+            names, value = [stmt.target.id], stmt.value
+        else:
+            return 0
+        if not (_literal(value) or (isinstance(value, ast.Name) and value.id in assigned)):
+            return 0
+        assigned.update(names)
+        if "__version__" in names:
+            if not (names == ["__version__"] and isinstance(stmt, ast.Assign) and isinstance(value, ast.Constant)
+                    and isinstance(value.value, str)):
+                return 0
+            lines.append(stmt.lineno)
+    return lines[0] if len(lines) == 1 else 0
+
+
+def _literal(node: ast.expr) -> bool:
+    try:
+        ast.literal_eval(node)
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        return False
+    return True
+
+
+def _closing_paren(code: str, i: int) -> int:
+    depth = 1
+    while i < len(code) and depth:
+        depth += {"(": 1, ")": -1}.get(code[i], 0)
+        i += 1
+    return i
+
+
+def _go_package_level(text: str) -> tuple[str, str]:
+    # Two views of `text`, newlines kept so offsets hold: `code` with comments, raw-string contents and everything
+    # inside braces blanked; `tokens` with the contents of every string and rune blanked as well, so a parenthesis or
+    # a name inside one is not taken for code. Strings and runes are stepped over whole, so a comment marker inside
+    # one is not one.
+    out = list(text)
+    n, i, depth = len(text), 0, 0
+    literals: list[tuple[int, int]] = []
+
+    def blank(a: int, b: int, view: list[str] | None = None) -> None:
+        into = out if view is None else view
+        for k in range(a, min(b, n)):
+            if into[k] != "\n":
+                into[k] = " "
+
+    while i < n:
+        start, c = i, text[i]
+        if text.startswith("//", i):
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+            blank(start, i)
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            blank(start, i)
+        elif c == "`":
+            end = text.find("`", i + 1)
+            i = n if end < 0 else end + 1
+            blank(start + 1, i - 1 if end >= 0 else n)
+            if depth:
+                blank(start, i)
+        elif c in "\"'":
+            i += 1
+            while i < n and text[i] not in (c, "\n"):
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+            literals.append((start + 1, i - 1))
+            if depth:
+                blank(start, i)
+        else:
+            depth = depth + 1 if c == "{" else max(depth - 1, 0) if c == "}" else depth
+            if depth or c == "}":
+                blank(i, i + 1)
+            i += 1
+    tokens = out.copy()
+    for a, b in literals:
+        blank(a, b, tokens)
+    return "".join(out), "".join(tokens)
 # Tokens in the daemon environment never reach git, gh or the checks: remote calls authenticate through the host's
 # own credential store (gh auth login, a git credential helper, an SSH agent) or a trusted wrapper in
 # gh_command / git_command, outside this process.
@@ -93,8 +233,6 @@ class DeliveryConfig:
     base_branch: str = "main"
     remote: str = "origin"
     version_file: str = ""
-    version_pattern: str = DEFAULT_VERSION_PATTERN
-    title_template: str = "{title}"
     checks: tuple[tuple[str, ...], ...] = ()
     check_timeout_seconds: float = 1800.0
     require_review: bool = True
@@ -117,6 +255,11 @@ class DeliveryConfig:
 
 
 _DELIVERY_KEYS = frozenset(f.name for f in dataclasses.fields(DeliveryConfig)) - {"repo"}
+# Keys that are gone, and what replaced them.
+_REMOVED = {
+    "version_pattern": "version_pattern: the version line is Python __version__ = \"X.Y.Z\" or Go Version = \"X.Y.Z\"",
+    "title_template": "title_template: the PR title is the task title",
+}
 
 
 def _flag(where: str, raw: Mapping[str, Any], key: str, default: bool) -> bool:
@@ -153,7 +296,8 @@ def parse_delivery(where: str, raw: object, *, repo: str) -> DeliveryConfig:
     item = cast(dict[str, Any], raw)
     unknown = sorted(set(item) - _DELIVERY_KEYS)
     if unknown:
-        raise ValueError(f"{where}: unknown key(s) {', '.join(unknown)}")
+        moved = "; ".join(_REMOVED[k] for k in unknown if k in _REMOVED)
+        raise ValueError(f"{where}: unknown key(s) {', '.join(unknown)}" + (f" ({moved})" if moved else ""))
     d = DeliveryConfig()
     open_pr = _flag(where, item, "open_pr", d.open_pr)
     auto_merge = _flag(where, item, "auto_merge", d.auto_merge)
@@ -161,22 +305,7 @@ def parse_delivery(where: str, raw: object, *, repo: str) -> DeliveryConfig:
         raise ValueError(f"{where}: auto_merge needs open_pr = true")
     version_file = str(item.get("version_file", "")).strip()
     if version_file:
-        posix = PurePosixPath(version_file)
-        if posix.is_absolute() or ".." in posix.parts or "\\" in version_file:
-            raise ValueError(f"{where}: version_file must be a path inside the repository, got {version_file!r}")
-        version_file = str(posix)
-    pattern = _text(where, item, "version_pattern", d.version_pattern)
-    try:
-        compiled = re.compile(pattern)
-    except re.error as exc:
-        raise ValueError(f"{where}: version_pattern is not a valid regular expression ({exc})") from None
-    if "version" not in compiled.groupindex:
-        raise ValueError(f"{where}: version_pattern needs a named group (?P<version>...)")
-    title_template = _text(where, item, "title_template", d.title_template)
-    try:
-        title_template.format(title="t", version="0.0.0")
-    except (KeyError, IndexError, ValueError) as exc:
-        raise ValueError(f"{where}: title_template may use only {{title}} and {{version}} ({exc})") from None
+        version_file = check_version_file(where, version_file)
     checks_raw = item.get("checks", [])
     if not isinstance(checks_raw, list):
         raise ValueError(f"{where}: checks must be a list of commands, each a list of strings")
@@ -202,8 +331,6 @@ def parse_delivery(where: str, raw: object, *, repo: str) -> DeliveryConfig:
         base_branch=_text(where, item, "base_branch", d.base_branch),
         remote=_text(where, item, "remote", d.remote),
         version_file=version_file,
-        version_pattern=pattern,
-        title_template=title_template,
         checks=tuple(checks),
         check_timeout_seconds=_seconds(where, item, "check_timeout_seconds", d.check_timeout_seconds),
         require_review=_flag(where, item, "require_review", d.require_review),
@@ -605,7 +732,6 @@ class PRDelivery:
         self._sleep = sleep
         # Wall clock: a CI deadline outlives the process that started the wait.
         self._clock = clock
-        self._pattern = re.compile(config.version_pattern)
 
     @property
     def config(self) -> DeliveryConfig:
@@ -1062,8 +1188,8 @@ class PRDelivery:
     def same_but_version(self, before: str, after: str) -> bool:
         # Whether a version file's two texts differ in the version alone, as the delivery step leaves it.
         def rest(text: str) -> tuple[str, str] | None:
-            m = self._pattern.search(text)
-            return (text[:m.start("version")], text[m.end("version"):]) if m is not None else None
+            found = version_declarations(text, self._config.version_file)
+            return (text[:found[0].start("version")], text[found[0].end("version"):]) if len(found) == 1 else None
 
         return rest(before) is not None and rest(before) == rest(after)
 
@@ -1124,6 +1250,29 @@ class PRDelivery:
              "commits": commits},
         )
 
+    def _version_path(self, cwd: Path) -> Path:
+        # The task's worktree is the agent's to shape: a version file that is a link, or leads out of the worktree,
+        # would have the bump write somewhere else.
+        vf = self._config.version_file
+        path = cwd / vf
+        if path.is_symlink() or not path.resolve().is_relative_to(cwd.resolve()):
+            raise _Problem(f"{vf} in the worktree is a link or lies outside it; the version is not set through it",
+                           "设置交付版本时版本文件不是工作区里的普通文件")
+        return path
+
+    def _write_version_file(self, cwd: Path, text: str) -> None:
+        # A new file renamed over the old one: a hard link to the old one, elsewhere, keeps its content.
+        path = self._version_path(cwd)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.chmod(tmp, path.stat().st_mode & 0o7777)
+            os.replace(tmp, path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+
     def _resolve_version_conflict(self, cwd: Path) -> bool:
         # Only the version line conflicts (another PR set it first): keep the base's side of the conflicting hunks
         # and every other edit; the bump below is recomputed from the base's version.
@@ -1140,15 +1289,19 @@ class PRDelivery:
             merged = self._git(cwd, "merge-file", "-p", "--theirs", *stages, check=False)
             if merged.returncode != 0:
                 return False
-        (cwd / vf).write_text(merged.stdout, encoding="utf-8")
+        self._write_version_file(cwd, merged.stdout)
         self._git(cwd, "add", "--", vf)
         self._git(cwd, "commit", "--no-edit", "--quiet")
         return True
 
     def _read_version(self, text: str, where: str) -> tuple[str, re.Match[str]]:
-        m = self._pattern.search(text)
+        found = version_declarations(text, self._config.version_file)
+        if len(found) > 1:
+            raise _Problem(f"more than one version line in {where}: {', '.join(m.group('quoted') for m in found)}",
+                           "设置交付版本时发现不止一个版本号")
+        m = found[0] if found else None
         if m is None:
-            raise _Problem(f"no version matching version_pattern in {where}",
+            raise _Problem(f"no version line (__version__ = \"X.Y.Z\" or Version = \"X.Y.Z\") in {where}",
                            "设置交付版本时找不到匹配的版本号")
         version = m.group("version")
         if _SEMVER.fullmatch(version) is None:
@@ -1172,7 +1325,7 @@ class PRDelivery:
         bump = BUMP_FOR_KIND[req.change_kind]
         base_version = self._version_at(cwd, base_sha)
         target = bump_version(base_version, bump)
-        path = cwd / cfg.version_file
+        path = self._version_path(cwd)
         try:
             text = path.read_text(encoding="utf-8")
         except OSError as exc:
@@ -1180,7 +1333,7 @@ class PRDelivery:
                            "设置交付版本时无法读取工作区的版本文件") from None
         current, m = self._read_version(text, f"{cfg.version_file} on {rec.branch}")
         if current != target:
-            path.write_text(text[: m.start("version")] + target + text[m.end("version"):], encoding="utf-8")
+            self._write_version_file(cwd, text[: m.start("version")] + target + text[m.end("version"):])
             self._git(cwd, "add", "--", cfg.version_file)
             self._git(cwd, "commit", "--quiet", "-m",
                       f"Set version {target} ({bump} for {req.change_kind}, from {base_version})")
@@ -1240,11 +1393,8 @@ class PRDelivery:
         rec.pushed_sha = rec.head_sha
         self._store.save(req.work_key, rec.to_dict())
 
-    def _title(self, req: DeliveryRequest, rec: DeliveryRecord) -> str:
-        title = " ".join(req.title.split())[:120] or f"Task {req.work_key}"
-        if rec.version and rec.version != rec.base_version:
-            return self._config.title_template.format(title=title, version=rec.version)
-        return title
+    def _title(self, req: DeliveryRequest) -> str:
+        return " ".join(req.title.split())[:120] or f"Task {req.work_key}"
 
     def _issue_line(self, issue: str) -> str:
         # GitHub closes the issue on merge for "Closes", and only links it for "Refs".
@@ -1342,7 +1492,7 @@ class PRDelivery:
         prs = self._list_prs(cwd, rec.branch)
         if self._adopt_merged(rec, prs, rec.head_sha):
             return
-        title, body = self._title(req, rec), self._body(req, rec)
+        title, body = self._title(req), self._body(req, rec)
         existing = next((p for p in prs if p.get("state") == "OPEN"), None)
         if existing is not None:
             rec.pr_number, rec.pr_url = int(existing["number"]), str(existing["url"])

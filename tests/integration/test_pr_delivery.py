@@ -28,7 +28,7 @@ class TestOpenPullRequest(DeliveryCase):
         self.assertEqual(self.check_log.read_text(), "ran\n")
         self.assertEqual([c["exit_code"] for c in rec.checks], [0])
         pr = self.gh_state()["prs"][0]
-        self.assertEqual(pr["title"], "Pkg 0.5.0: divide rejects zero")
+        self.assertEqual(pr["title"], "divide rejects zero")
         for part in ("Kind: feature", "adds a new rejection path", "0.4.0 -> 0.5.0 (minor for feature)",
                      "passed", "review=pass", "red: 1 failed", "task:task-a"):
             self.assertIn(part, pr["body"])
@@ -233,7 +233,7 @@ class TestMerge(DeliveryCase):
         self.assertIn("version recomputed from 0.5.0", "\n".join(rb.history))
         self.assertIn('"0.5.1"', self.main_file())
         self.assertEqual(self.main_file("other.py"), "b = 1")
-        self.assertEqual(self.gh_state()["prs"][1]["title"], "Pkg 0.5.1: divide rejects zero")
+        self.assertEqual(self.gh_state()["prs"][1]["title"], "divide rejects zero")
 
     def waiting_for_ci(self):
         a = self.task("task-a", {VERSION_FILE: '"""pkg"""\n__version__ = "0.5.0"\n', "calc.py": "a = 1\n"})

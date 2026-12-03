@@ -25,7 +25,6 @@ from ledger import (
     extract_usage,
     magpie_trace_headers,
     new_ledger_id,
-    promote_to_instructions,
     route_error,
     safe_append_run,
     safe_emit_audit,
@@ -317,7 +316,7 @@ def test_dual_source_usage_extraction() -> None:
 # ---------------------------------------------------------------------------
 # 6. Memory anti-pollution gate (Q4 4.2) & Adapters (Q0/Q1)
 # ---------------------------------------------------------------------------
-def test_memory_gate_rejects_transient_and_promotes_idempotently(tmp_path: Path) -> None:
+def test_memory_gate_rejects_transient_and_stages_the_rest(tmp_path: Path) -> None:
     with pytest.raises(MemoryGateError):
         create_postmortem_candidate(
             tmp_path,
@@ -339,17 +338,7 @@ def test_memory_gate_rejects_transient_and_promotes_idempotently(tmp_path: Path)
         invalidation_condition="When worktree mount becomes writable",
         recurrence_count=1,
     )
-    inst = tmp_path / "instructions.md"
-    # Not approved & recurrence < 2 -> blocked
-    r1 = promote_to_instructions(cpath, inst, approved=False, min_recurrence=2)
-    assert r1.promoted is False
-
-    # Approved -> promoted once, second call is idempotent
-    r2 = promote_to_instructions(cpath, inst, approved=True)
-    assert r2.promoted is True
-    assert cand.candidate_id in inst.read_text(encoding="utf-8")
-    r3 = promote_to_instructions(cpath, inst, approved=True)
-    assert r3.promoted is False
+    assert cpath.parent.name == "postmortem" and cand.candidate_id in cpath.read_text(encoding="utf-8")
 
 
 def test_switchboard_adapter_redacts_secrets_and_mcp_read_handlers(tmp_path: Path) -> None:

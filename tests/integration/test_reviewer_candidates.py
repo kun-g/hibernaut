@@ -23,7 +23,7 @@ from tests.support.empty_guidance import empty_project_guidance
 from tests.support.fakes import InMemoryPermission
 from tests.support.cli_reviewer import CLIPlan, TerminalCase, cli_command
 from tests.support.coder_reviewer import CHANGES_REQUESTED, fake_command, make_repo
-from tests.support.pr_delivery import VERSION_FILE, DeliveryCase
+from tests.support.pr_delivery import DeliveryCase
 from tests.support.sde_executor import BUGGY, FIXED, PASS, dev, make_base_repo
 from tests.support.reviewer_candidates import GROK_PATTERN
 
@@ -657,7 +657,7 @@ class TestPullRequest(FlowCase, DeliveryCase):
         self.develop(dev({"calc.py": "x = 1\n"}))
         self.reviewers["grok-reviewer"].set(OUT_OF_QUOTA)
         daemon = self.start(project={"delivery": {
-            "open_pr": True, "version_file": VERSION_FILE, "gh_command": str(self.state_file.parent / "gh")}})
+            "open_pr": True, "gh_command": str(self.state_file.parent / "gh")}})
         await self.task(daemon, base_ref="origin/main")
         (pr,) = json.loads(self.state_file.read_text())["prs"]
         self.assertIn("round 1 pass by cursor-reviewer", pr["body"])

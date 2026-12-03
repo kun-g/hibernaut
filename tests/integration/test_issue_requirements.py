@@ -120,7 +120,7 @@ class TestIssueToPullRequest(SDEIssueCase):
         self.assertIn("Delivery: pr_open - PR created", outcome.messages[0])
         self.assertIn(f"# {TITLE}\n\n{BODY}", self.calls("sde")[0]["prompt"])
         pr = self.gh_state()["prs"][0]
-        self.assertEqual(pr["title"], f"Pkg 0.4.1: {TITLE}")
+        self.assertEqual(pr["title"], TITLE)
 
 
 if __name__ == "__main__":

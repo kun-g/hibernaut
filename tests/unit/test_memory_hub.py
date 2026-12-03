@@ -35,7 +35,7 @@ def test_q1_project_key_sharing_and_prompt_cache_segmentation(tmp_path: Path) ->
         assert hub.resolve_project_key("custom:steward") == "hibernaut"
 
         hub.set_global_instructions("# Global Rule\nNever force push.")
-        prop = hub.propose_write(
+        refused = hub.propose_write(
             WriteProposal(
                 target_uri="proj://hibernaut/instructions.md",
                 op="append",
@@ -43,13 +43,11 @@ def test_q1_project_key_sharing_and_prompt_cache_segmentation(tmp_path: Path) ->
                 rationale="project rule",
             )
         )
-        assert prop.status == "pending_approval" and prop.proposal_id
-        approved = hub.approve_proposal(prop.proposal_id, actor="human:kun")
-        assert approved.status == "applied"
+        assert refused.status == "rejected_readonly" and "AGENTS.md" in refused.message
 
         b1 = hub.load_baseline("hibernaut")
         validate_against_schema(b1.to_dict(), SCHEMAS_DIR / "memory_baseline.schema.json")
-        assert len(b1.stable_prefix) == 3
+        assert [b.uri for b in b1.stable_prefix] == ["global://instructions.md", "proj://hibernaut/index.md"]
         assert len(b1.volatile_tail) == 1
         assert b1.volatile_tail[0].uri == "proj://hibernaut/reported.md"
 
@@ -67,11 +65,13 @@ def test_q1_project_key_sharing_and_prompt_cache_segmentation(tmp_path: Path) ->
         assert b2.stable_prefix_sha256 == b1.stable_prefix_sha256
         assert b2.volatile_tail[0].sha256 != b1.volatile_tail[0].sha256
 
-        # Legacy adapter shares project instructions across multiple inbox_ids
+        # Legacy adapter shares the project's memory across multiple inbox_ids
         a1 = LegacyMemoryPortAdapter(hub, "hibernaut:issue-42")
         a2 = LegacyMemoryPortAdapter(hub, "proj:hibernaut")
-        assert "Run pytest before PR." in a1.load_baseline()["instructions.md"]
-        assert a1.load_baseline()["instructions.md"] == a2.load_baseline()["instructions.md"]
+        a2.write("index.md", "- `notes/pytest.md`: run pytest before PR")
+        assert "Never force push." in a1.load_baseline()["instructions.md"]
+        assert "run pytest before PR" in a1.load_baseline()["index.md"]
+        assert a1.load_baseline() == a2.load_baseline()
     finally:
         hub.close()
 
@@ -83,7 +83,6 @@ def test_q1_configurable_budget_truncation_and_audit(tmp_path: Path) -> None:
         project_budgets={
             "tight": BaselineBudgetConfig(
                 global_instructions=20,
-                project_instructions=30,
                 project_index=20,
                 project_reported=20,
                 total_max_tokens=80,
@@ -154,10 +153,10 @@ def test_q2_four_tier_write_policy_cas_dedup_and_approval(tmp_path: Path) -> Non
         )
         assert r_cas.status == "conflict"
 
-        # Level 1: instructions.md requires approval; mid-flight change caught at approve time
+        # Level 1: a project file outside notes/ and progress/ requires approval
         p1 = hub.propose_write(
             WriteProposal(
-                target_uri="proj://hibernaut/instructions.md",
+                target_uri="proj://hibernaut/pinned.md",
                 op="append",
                 content="- Always pin schema_version.",
                 rationale="ADR-0001 compliance",
@@ -165,7 +164,7 @@ def test_q2_four_tier_write_policy_cas_dedup_and_approval(tmp_path: Path) -> Non
         )
         validate_against_schema(
             WriteProposal(
-                target_uri="proj://hibernaut/instructions.md",
+                target_uri="proj://hibernaut/pinned.md",
                 op="append",
                 content="- Always pin schema_version.",
                 rationale="ADR-0001 compliance",
@@ -176,18 +175,17 @@ def test_q2_four_tier_write_policy_cas_dedup_and_approval(tmp_path: Path) -> Non
         assert len(hub.list_proposals(status="pending")) == 1
         ok = hub.approve_proposal(p1.proposal_id, actor="human:kun")
         assert ok.status == "applied"
-        assert "Always pin schema_version." in hub.read_on_demand("proj://hibernaut/instructions.md").content
+        assert "Always pin schema_version." in hub.read_on_demand("proj://hibernaut/pinned.md").content
     finally:
         hub.close()
 
 
-def test_q2_mechanical_gc_and_dreaming_proposal(tmp_path: Path) -> None:
+def test_q2_mechanical_gc(tmp_path: Path) -> None:
     hub = _make_hub(
         tmp_path,
         project_budgets={
             "hibernaut": BaselineBudgetConfig(
                 global_instructions=1500,
-                project_instructions=2500,
                 project_index=1500,
                 project_reported=40,
                 total_max_tokens=6500,
@@ -220,7 +218,7 @@ def test_q2_mechanical_gc_and_dreaming_proposal(tmp_path: Path) -> None:
         # Create an expired proposal (> 14 days old)
         p_res = hub.propose_write(
             WriteProposal(
-                target_uri="proj://hibernaut/instructions.md",
+                target_uri="proj://hibernaut/pinned.md",
                 op="append",
                 content="- Temporary rule.",
                 rationale="test expiry",
@@ -236,15 +234,6 @@ def test_q2_mechanical_gc_and_dreaming_proposal(tmp_path: Path) -> None:
         assert "progress/issue-99.md" in report.archived_progress_files
         assert report.pruned_index_links == 1
         assert p_res.proposal_id in report.expired_proposals
-
-        # Dreaming only emits pending approval proposal
-        dream = hub.submit_dreaming_proposal(
-            "hibernaut",
-            distilled_rule="- Prefer SQLite WAL with busy_timeout=5000.",
-            rationale="Distilled from 3 notes",
-            supersedes=("proj://hibernaut/notes/sqlite_wal.md",),
-        )
-        assert dream.status == "pending_approval"
     finally:
         hub.close()
 
@@ -346,10 +335,9 @@ def test_q4_postmortem_two_stage_gate(tmp_path: Path) -> None:
             )
         )
         assert r1.status == "staged"
-        assert r1.proposal_id is None
         assert r1.note_uri and "notes/postmortem/" in r1.note_uri
 
-        # Deterministic error recurrence=2 -> staged AND opens approval proposal (not auto-written)
+        # Seen twice it is still a note only: a rule worth keeping goes into the project's AGENTS.md
         r2 = hub.record_postmortem(
             PostMortemCandidate(
                 project_key="hibernaut",
@@ -361,11 +349,8 @@ def test_q4_postmortem_two_stage_gate(tmp_path: Path) -> None:
                 slug="pytest-pythonpath",
             )
         )
-        assert r2.status == "staged_and_proposed"
-        assert r2.proposal_id is not None
-        assert "PYTHONPATH=src" not in hub.read_on_demand("proj://hibernaut/instructions.md").content
-        hub.approve_proposal(r2.proposal_id, actor="human:kun")
-        assert "PYTHONPATH=src" in hub.read_on_demand("proj://hibernaut/instructions.md").content
+        assert r2.status == "staged" and "AGENTS.md" in r2.message
+        assert hub.list_proposals(status="pending") == []
     finally:
         hub.close()
 

@@ -11,7 +11,6 @@ from agent_runtime.adapters.ledger_bridge import RunLedger
 from agent_runtime.adapters.memory_fs.hub import GovernedMemoryHub
 from agent_runtime.adapters.memory_fs.tidy import MemoryTidy
 from agent_runtime.adapters.memory_fs.tool_args import (
-    flag,
     optional,
     read_document,
     required,
@@ -45,8 +44,8 @@ _OWN_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "memory_record_postmortem",
-        "description": "Record the conclusion of reviewing a failed Run. Project, error kind and recurrence come from "
-        "the run ledger; a failure seen twice (or force_propose) also opens an instructions.md proposal.",
+        "description": "Record the conclusion of reviewing a failed Run as a note under notes/postmortem/. Project, "
+        "error kind and recurrence come from the run ledger. A rule worth keeping goes into the project's own AGENTS.md.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -54,7 +53,6 @@ _OWN_TOOLS: list[dict[str, Any]] = [
                 "root_cause": {"type": "string"},
                 "proposed_rule": {"type": "string", "description": "At most three lines are kept."},
                 "slug": {"type": "string"},
-                "force_propose": {"type": "boolean"},
             },
             "required": ["run_id", "root_cause", "proposed_rule"],
         },
@@ -135,7 +133,6 @@ class MemoryControlPlane:
             recurrence_count=recurrence,
             correlation_key=run.correlation_key,
             slug=optional(args, "slug"),
-            force_propose=flag(args, "force_propose"),
         ))
         return {**result.to_dict(), "recurrence_count": recurrence}
 

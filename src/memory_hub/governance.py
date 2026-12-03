@@ -31,7 +31,8 @@ def classify_write_policy(parsed: ParsedUri) -> PolicyAction:
         return "REQUIRE_APPROVAL"
     rel = parsed.rel_path.lstrip("/")
     if rel == "instructions.md":
-        return "REQUIRE_APPROVAL"
+        # A project's rules live in its own repository's AGENTS.md; Hibernaut keeps no copy to drift from it.
+        return "DENY_RUNTIME"
     if rel == "reported.md":
         return "ALLOW_ROLLING_APPEND"
     if rel.startswith("progress/"):
@@ -86,8 +87,6 @@ class WriteGovernanceGate:
         est = estimate_tokens(new_text)
         if parsed.scheme == "proj":
             b = self._config.budget_for(parsed.scope)
-            if parsed.rel_path == "instructions.md" and est > b.project_instructions:
-                return f"instructions.md exceeds budget ({est} > {b.project_instructions} est_tokens)"
             if parsed.rel_path == "index.md" and est > b.project_index:
                 return f"index.md exceeds budget ({est} > {b.project_index} est_tokens)"
             if parsed.rel_path.startswith("notes/") and len(new_text.encode("utf-8")) > self._config.max_note_bytes:
@@ -159,10 +158,12 @@ class WriteGovernanceGate:
                 return self._queued(proposal, queue_as)
             policy = "REQUIRE_APPROVAL"
         if policy == "DENY_RUNTIME":
+            where = (" (a project's rules go into its repository's AGENTS.md)"
+                     if parsed.scheme == "proj" and parsed.rel_path.lstrip("/") == "instructions.md" else "")
             return WriteResult(
                 status="rejected_readonly",
                 target_uri=proposal.target_uri,
-                message=f"Target '{proposal.target_uri}' is strictly read-only for runtime writes",
+                message=f"Target '{proposal.target_uri}' is strictly read-only for runtime writes{where}",
             )
 
         target_path = self._store.resolve_uri_path(parsed)
