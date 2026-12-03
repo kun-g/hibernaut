@@ -473,6 +473,10 @@ class SQLiteDatabase:
                 ON sessions (work_key, status)
             """
         )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox_session ON event_inbox (session_id, seq)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox_external ON event_inbox (source, external_id, seq)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox_origin ON event_inbox "
+                     "(json_extract(payload_json, '$.origin_key'))")
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_sessions_parent

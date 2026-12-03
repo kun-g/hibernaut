@@ -11,7 +11,7 @@ import ssl
 import sys
 import threading
 from collections import deque
-from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, MutableMapping
+from collections.abc import AsyncGenerator, Callable, Collection, Iterable, Mapping, MutableMapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -36,7 +36,11 @@ from agent_runtime.adapters.channels import (
 )
 from agent_runtime.adapters.channels.channels import webhook_request_handler
 from agent_runtime.adapters.channels.ingress import GroupEntrances, event_origin_for
-from agent_runtime.adapters.channels.switchboard_bridge import SwitchboardChannelAdapter, SwitchboardInboundBridge
+from agent_runtime.adapters.channels.switchboard_bridge import (
+    SWITCHBOARD_SOURCE_PREFIX,
+    SwitchboardChannelAdapter,
+    SwitchboardInboundBridge,
+)
 from agent_runtime.adapters.channels.switchboard_relay import SwitchboardBus, SwitchboardRelayLink
 from agent_runtime.adapters.collaboration_bridge import (
     ChiefOfStaffInboxSink,
@@ -175,7 +179,7 @@ from agent_runtime.app.ops_tools import DokployProxyClient, DokployTools
 from agent_runtime.app.release_tools import ReleaseTagTools
 from agent_runtime.app.repo_tools import DriveSources, RepoCreator
 from agent_runtime.app.system_tools import RuntimeStatus, SystemToolbox
-from agent_runtime.core.models import Event, InboxBinding, InboxRoute, NewEventPolicy, SessionRef
+from agent_runtime.core.models import Event, InboxBinding, InboxRoute, NewEventPolicy, SessionRef, resolve_agent_id
 from agent_runtime.core.ports import ChannelPort, ExecutorPort, OutboxPort, RunCapabilities
 from agent_runtime.engine import (
     AgentWorker,
@@ -184,6 +188,8 @@ from agent_runtime.engine import (
     RunReport,
     TimerScheduler,
 )
+from agent_runtime.engine.handler import IntakeRefused
+from agent_runtime.engine.intake import INTAKE_KEYS, admit, for_triage, open_tasks
 from agent_runtime.engine.worker import ExecutorFailed, dispatcher_question
 from agent_runtime.adapters.executor_cli.role_skills import canonical_role
 from agent_runtime.adapters.executor_cli.sde import SDE_ROLE
@@ -1148,6 +1154,24 @@ async def next_runner_pilot(
     return relay
 
 
+def project_routes(
+    router: ProjectRouter[ProjectConfig], grouped: Collection[str], runtime_default: str | None = None
+) -> Callable[[str], InboxRoute | None]:
+    # The route of a project inbox; a project group's inbox is an entrance like the main inbox. None outside projects.
+    def route(inbox_id: str) -> InboxRoute | None:
+        try:
+            check_inbox_id(inbox_id)
+            project = router.resolve(inbox_id)
+        except (ValueError, AmbiguousProjectMatch):
+            return None
+        if project is None:
+            return None
+        found = project.route(inbox_id, runtime_default)
+        return replace(found, entrance=True) if inbox_id in grouped else found
+
+    return route
+
+
 def pilot_inbox(project: str) -> InboxRoute:
     return InboxRoute(project=project, has_bindings=True, binding=InboxBinding(
         inbox="[runner_pilot]", default_agent=PROTOCOL_CHECK_EXECUTOR_ID, agents=(PROTOCOL_CHECK_EXECUTOR_ID,),
@@ -1233,6 +1257,8 @@ def build_daemon_from_config(
     gate = permission_scope(config)
     inbox_checkout_map = router.inbox_map(lambda p: p.checkout)
     entrances = group_entrances(config)
+    grouped = frozenset(group.inbox_id for group in config.feishu_groups)
+    in_project_route = project_routes(router, grouped, config.runtime.default_agent)
 
     resolved_channel = channel if channel is not None else ConsoleChannelAdapter(echo=not config.channels.outbox_dir)
     if switchboard is not None:
@@ -1444,6 +1470,8 @@ def build_daemon_from_config(
                 branch=role.branch,
                 group=_project_group,
                 release=_release_tools(project),
+                open_tasks=lambda: open_tasks(project=project.name, routes=in_project_route, sessions=daemon.sessions,
+                                              inbox=daemon.inbox) if project is not None else (),
             )
 
         def _release_tools(project: ProjectConfig | None) -> ReleaseTagTools | None:
@@ -1854,7 +1882,7 @@ def build_daemon_from_config(
                 return None
             # The pilot inbox offers its own executor and no other, whatever binding covers it when the route is off.
             if project is not None:
-                route = project.route(inbox_id, config.runtime.default_agent)
+                route = in_project_route(inbox_id)
             else:
                 bound = config.runtime.workdir_binding(inbox_id)
                 route = replace(bound.route(), forward_to=targets.allowed(inbox_id, bound.forward_to)) if (
@@ -1990,6 +2018,7 @@ def build_daemon_from_config(
                 sessions=daemon.sessions,
                 new_event_policy=config.runtime.new_event_policy,
                 next_digest=_next_digest,
+                readmit=daemon.handler.readmit,
             )
 
         def _cli_on_reports(reports: list[RunReport]) -> None:
@@ -2036,7 +2065,48 @@ def build_daemon_from_config(
             node_reclaim=daemon.node_reclaimer,
         )
 
-    grouped = frozenset(group.inbox_id for group in config.feishu_groups)
+    checked = config.runner_pilot
+
+    # A Steward at the main inbox is who triages; a project without one keeps taking events where they are sent.
+    triaged = frozenset(p.inbox_id for p in config.projects.values()
+                        if p.route(p.inbox_id, config.runtime.default_agent).steward_inbox)
+    for untriaged in sorted(p.name for p in config.projects.values() if p.inbox_id not in triaged):
+        print(f"[intake] project {untriaged!r}: no Steward at its main inbox, so events from outside are queued "
+              "where they are sent", file=sys.stderr, flush=True)
+
+    def _intake_route(inbox_id: str) -> InboxRoute | None:
+        # The pilot inbox takes its checks as they are sent, whatever project it is in.
+        if checked.enabled and inbox_id == checked.inbox_id:
+            return None
+        route = in_project_route(inbox_id)
+        return route if route is not None and route.main_inbox in triaged else None
+
+    # The Steward of each entrance: a main inbox that triages, and the inbox of a project group.
+    stewards = {p.inbox_id: resolve_agent_id(None, None, p.route(p.inbox_id).binding, p.default_agent,
+                                             config.runtime.default_agent)
+                for p in config.projects.values() if p.inbox_id in triaged}
+    for group_inbox in grouped:
+        if (route := _intake_route(group_inbox)) is not None:
+            owner = config.projects[route.project]
+            stewards[group_inbox] = resolve_agent_id(None, None, route.binding, owner.default_agent,
+                                                     config.runtime.default_agent)
+
+    def _admit(event: Event) -> Event:
+        group_message = event.source.strip().lower() == f"{SWITCHBOARD_SOURCE_PREFIX}feishu"
+        # A group's own messages stay with its Steward: its people reach other agents only through it.
+        placed = event if group_message and event.inbox_id in grouped else admit(
+            event, routes=_intake_route, sessions=daemon.sessions, inbox=daemon.inbox)
+        if (placed.inbox_id != event.inbox_id and placed.inbox_id in grouped and group_message
+                and entrances.admits(placed) is None):
+            # A group's inbox takes no other chat's messages, nor its own unlisted people's, and the inbox it was sent
+            # to takes no new task: nothing in the project takes it.
+            raise IntakeRefused(f"{placed.inbox_id!r}, where {event.inbox_id!r} takes its new work from, is a project "
+                                "group's inbox and takes no message from this chat or person")
+        steward = stewards.get(placed.inbox_id)
+        return for_triage(placed, steward) if steward is not None else placed
+
+    # Events from outside go to an entrance of their project, or straight to the open task their key names.
+    daemon.handler.triage(_admit, INTAKE_KEYS)
     # Another host cannot speak for a group's people, nor put anything else into the inbox their group is bound to.
     daemon.handler.keep_local(
         lambda inbox_id: inbox_id in grouped

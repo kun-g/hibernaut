@@ -311,7 +311,7 @@ class EndToEndTests(ServedCase):
         self.set_plan(
             [{"calls": [forward(OPS, "把 acme/tool 接进来")]}, {"calls": [ONBOARD], **reply("接好了：六步")},
              {"calls": [forward("proj:tool", "修一下除法")]},
-             {"calls": [forward("proj:tool:sde", "divide must reject zero")]}],
+             {"calls": [forward("proj:tool:sde:divide-zero", "divide must reject zero")]}],
             [{"output": {"status": "needs_input", "decision": DECISION, "summary": "", "test_evidence": "", "question": "哪一种？",
                          "change_kind": "fix", "change_rationale": "x"}}],
         )
@@ -353,7 +353,7 @@ class EndToEndTests(ServedCase):
         self.assertEqual(Path(sde["cwd"]).resolve().parent, self.root)
         self.assertTrue((Path(sde["cwd"]) / "upstream.txt").is_file())
         self.assertEqual(len(self.commands("orca", "worktree", "create")), 1)
-        self.assertEqual([e.inbox_id for e in self.events(FORWARD_SOURCE)], [OPS, "proj:tool", "proj:tool:sde"])
+        self.assertEqual([e.inbox_id for e in self.events(FORWARD_SOURCE)], [OPS, "proj:tool", "proj:tool:sde:divide-zero"])
 
     async def test_r9_a_result_the_chat_s_steward_asked_for_comes_back_to_it(self) -> None:
         await self.serve()

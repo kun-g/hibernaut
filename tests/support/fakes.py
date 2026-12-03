@@ -65,6 +65,32 @@ class InMemoryInbox:
             if evt.inbox_id == inbox_id and evt.status == "processing"
         ]
 
+    def list_queued(self, correlation_key: str | None = None) -> list[Event]:
+        return [
+            evt
+            for evt in self._events
+            if evt.status in ("pending", "processing")
+            and (correlation_key is None or evt.correlation_key == correlation_key)
+        ]
+
+    def inboxes_of(self, source: str, external_id: str) -> list[str]:
+        return list(dict.fromkeys(evt.inbox_id for evt in self._events
+                                  if evt.source == source and evt.external_id == external_id))
+
+    def continued_from(self, origin_key: str) -> list[tuple[str, str]]:
+        return list(dict.fromkeys(
+            (evt.inbox_id, evt.correlation_key) for evt in self._events
+            if evt.correlation_key and evt.source == "agent:forward" and evt.payload.get("supplement") is True
+            and evt.payload.get("origin_key") == origin_key
+        ))
+
+    def first_events(self, session_ids: Collection[str]) -> dict[str, Event]:
+        found: dict[str, Event] = {}
+        for evt in self._events:
+            if evt.session_id in session_ids and evt.session_id not in found:
+                found[evt.session_id] = evt
+        return found
+
     def claim_pending(self, inbox_id: str, event_ids: Collection[str] | None = None) -> list[Event]:
         claimed: list[Event] = []
         updated: list[Event] = []

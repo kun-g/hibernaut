@@ -21,9 +21,9 @@ class TestStewardSkill(unittest.TestCase):
         for name in NAMES:
             self.assertIn(name, self.text)
 
-    def test_it_says_when_to_share_an_inbox_and_when_to_split(self):
+    def test_it_gives_each_task_an_inbox_and_sends_what_adds_to_one_back_there(self):
         section = self.text.split("# Choosing an inbox", 1)[1].split("\n# ", 1)[0]
-        for rule in ("one after another", "at the same time", "same inbox", "Taskboard", "DAG"):
+        for rule in ("One task, one inbox", "one after another", "at the same time", "continues", "Taskboard", "DAG"):
             self.assertIn(rule, section)
 
     def test_it_claims_no_way_round_the_hard_limits(self):
