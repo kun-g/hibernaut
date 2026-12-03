@@ -17,14 +17,17 @@ def parse_release(where: str, raw: dict[str, str]) -> ReleaseConfig:
     ("__version__='1.2.3'\n", "1.2.3", "1.2.3"),
     ('package version\n\nconst Version = "0.9.54"\n', "0.9.54", "0.9.54"),
     ('package version\nvar Version = "v0.9.47"\n', "v0.9.47", "0.9.47"),
-    ('package version\nfunc f() { Version := "1.0.0" }\n', "1.0.0", "1.0.0"),
+    ('package version\n\nconst (\n\tVersion = "1.0.0" // the product version\n)\n', "1.0.0", "1.0.0"),
+    ('package version\n// was: const Version = "1.2.2"\nconst Version = "1.2.3"\n', "1.2.3", "1.2.3"),
+    ('# old: __version__ = "1.2.2"\n__version__ = "1.2.3"  # bumped by delivery\n', "1.2.3", "1.2.3"),
 ])
 def test_python_and_go_version_lines_give_x_y_z(text: str, quoted: str, version: str) -> None:
     m = VERSION_LINE.search(text)
     assert m is not None and (m.group("quoted"), m.group("version")) == (quoted, version)
 
 
-@pytest.mark.parametrize("text", ['APP_VERSION = "1.2.3"\n', 'x.Version = "1.2.3"\n', '__version__ = "1.2"\n'])
+@pytest.mark.parametrize("text", ['APP_VERSION = "1.2.3"\n', 'x.Version = "1.2.3"\n', '__version__ = "1.2"\n',
+                                  '// Version = "1.2.3"\n', 'log(__version__ = "1.2.3")\n'])
 def test_other_assignments_are_not_the_version_line(text: str) -> None:
     assert VERSION_LINE.search(text) is None
 

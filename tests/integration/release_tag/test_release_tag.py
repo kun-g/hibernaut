@@ -319,9 +319,24 @@ class StewardTests(Fixture):
         self.assertNotIn("refs/tags/c1.2.4", self.remote_tags())
         self.assertIn("pushed", tools.run(tools.plan("c1.2.3")))
 
+    def test_an_old_version_in_a_comment_is_not_read_and_two_versions_get_no_tag(self) -> None:
+        seed = self.dir / "seed"
+        tools = self.make(dataclasses.replace(self.config, version_file="backend/internal/version/version.go"))
+        self.version_file.write_text('package version\n// was: Version = "0.9.53"\nconst Version = "0.9.54"\n')
+        git(seed, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qam", "comment above")
+        git(seed, "push", "-q", "origin", "HEAD:main")
+        with self.assertRaisesRegex(ToolError, "does not match the product version '0.9.54'"):
+            tools.run(tools.plan("c0.9.53"))
+        self.version_file.write_text('package version\nconst Version = "0.9.54"\nvar Version = "0.9.55"\n')
+        git(seed, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qam", "two")
+        git(seed, "push", "-q", "origin", "HEAD:main")
+        with self.assertRaisesRegex(ToolError, "more than one version: 0.9.54, 0.9.55"):
+            tools.run(tools.plan("c0.9.54"))
+        self.assertFalse({"refs/tags/c0.9.53", "refs/tags/c0.9.54"} & set(self.remote_tags()))
+
     def test_a_commit_without_the_version_line_gets_no_tag(self) -> None:
         tools = self.make(dataclasses.replace(self.config, version_file="no/such/file.go"))
-        with self.assertRaisesRegex(ToolError, "has no version line in no/such/file.go"):
+        with self.assertRaisesRegex(ToolError, "no/such/file.go at [0-9a-f]+ has no version declaration"):
             tools.run(tools.plan("c0.9.47"))
         self.assertNotIn("refs/tags/c0.9.47", self.remote_tags())
 

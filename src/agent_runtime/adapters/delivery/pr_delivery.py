@@ -39,10 +39,12 @@ _ISSUE_KEY = re.compile(rf"github:(?P<repo>{_REPO})#(?P<number>[1-9][0-9]*)")
 _ISSUE_REF = re.compile(rf"(?P<repo>{_REPO})#(?P<number>[1-9][0-9]*)")
 OPEN_PR_TOOL = "delivery.open_pr"
 MERGE_TOOL = "delivery.merge"
-# The version line of a version file, Python (`__version__ = "X.Y.Z"`) or Go (`const Version = "X.Y.Z"`, or "vX.Y.Z"):
+# The version declaration of a version file, a whole line of its own: Python `__version__ = "X.Y.Z"`, Go
+# `const Version = "X.Y.Z"` (or "vX.Y.Z", or `Version = ...` inside a const block); a comment that mentions one is not.
 # `quoted` is the string as written, `version` the X.Y.Z alone, so a bump keeps whatever surrounds it.
 VERSION_LINE = re.compile(
-    r"""(?<![\w.])(?:__version__|Version)\s*:?=\s*["'](?P<quoted>v?(?P<version>[0-9]+\.[0-9]+\.[0-9]+))["']""")
+    r"""^[ \t]*(?:(?:const|var)[ \t]+)?(?:__version__|Version)[ \t]*=[ \t]*["'](?P<quoted>v?(?P<version>[0-9]+\.[0-9]+\.[0-9]+))["']"""
+    r"""[ \t]*(?:(?:#|//).*)?$""", re.MULTILINE)
 # Tokens in the daemon environment never reach git, gh or the checks: remote calls authenticate through the host's
 # own credential store (gh auth login, a git credential helper, an SSH agent) or a trusted wrapper in
 # gh_command / git_command, outside this process.

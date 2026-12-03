@@ -289,12 +289,16 @@ class ReleaseTagTools:
             # Before the push: a tag on the remote cannot be taken back, and its number cannot be used again.
             vf = self._config.version_file
             shown = self._run([self._git, "show", f"{commit}:{vf}"], self._checkout)
-            m = VERSION_LINE.search(shown.stdout) if shown.returncode == 0 else None
-            if m is None:
-                raise ToolError(f"release_tag: {commit[:12]} has no version line in {vf}, so {tag} cannot be checked")
-            if m.group("quoted") != tag_body:
-                raise ToolError(f"release_tag: {tag} does not match the product version {m.group('quoted')!r} in {vf} "
-                                f"at {commit[:12]}")
+            found: set[str] = ({m.group("quoted") for m in VERSION_LINE.finditer(shown.stdout)}
+                               if shown.returncode == 0 else set())
+            if len(found) != 1:
+                raise ToolError(f"release_tag: {vf} at {commit[:12]} has "
+                                f"{'no version declaration' if not found else 'more than one version: ' + ', '.join(sorted(found))}"
+                                f", so {tag} cannot be checked")
+            [version] = found
+            if version != tag_body:
+                raise ToolError(f"release_tag: {tag} does not match the product version {version!r} in {vf} at "
+                                f"{commit[:12]}")
         tagger = self._git_out("var", "GIT_COMMITTER_IDENT")
         body = f"object {commit}\ntype commit\ntag {tag}\ntagger {tagger}\n\n{environment} {tag} (Hibernaut)\n"
         tag_object = self._write_tag(body)
