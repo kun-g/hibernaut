@@ -29,6 +29,7 @@ from agent_runtime.core.models import (
     Silent,
 )
 from agent_runtime.engine import AgentWorker
+from tests.support.direct_queue import queue_into
 from tests.support.http_listener import serve_with_short_poll
 
 MAIN_LOGGER = "agent_runtime.app.main"
@@ -282,8 +283,9 @@ class PoolCase(unittest.IsolatedAsyncioTestCase):
         self._seq += 1
         if executor is not None:
             payload["executor_id"] = executor
-        return daemon.handler.ingest(inbox_id=inbox_id, source="test", external_id=f"{text}-{self._seq}",
-                                     payload={"text": text, **payload}, correlation_key=key)
+        # Straight into the inbox: what is measured here is how runs share limits, not where triage sends an event.
+        return queue_into(daemon.handler, inbox_id=inbox_id, source="test", external_id=f"{text}-{self._seq}",
+                          payload={"text": text, **payload}, correlation_key=key)
 
     async def until(self, check, timeout=45.0):
         deadline = time.monotonic() + timeout
