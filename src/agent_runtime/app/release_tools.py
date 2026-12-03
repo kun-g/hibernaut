@@ -12,10 +12,9 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import PurePosixPath
 from typing import Any, cast
 
-from agent_runtime.adapters.delivery.pr_delivery import remote_env, version_declarations
+from agent_runtime.adapters.delivery.pr_delivery import check_version_file, remote_env, version_declarations
 from agent_runtime.adapters.executor_cli.steward_git import ToolError
 from agent_runtime.adapters.executor_cli.steward_tools import PlannedCall, ReleaseApproval
 from agent_runtime.core.models import Event
@@ -143,10 +142,7 @@ def parse_release(where: str, raw: object) -> ReleaseConfig:
         raise ValueError(f"{where}: production_approvers must be a list of Feishu open ids (ou_...)")
     version_file = text("version_file", "")
     if version_file:
-        posix = PurePosixPath(version_file)
-        if posix.is_absolute() or ".." in posix.parts or "\\" in version_file:
-            raise ValueError(f"{where}: version_file must be a path inside the repository, got {version_file!r}")
-        version_file = str(posix)
+        version_file = check_version_file(where, version_file)
     return ReleaseConfig(
         production_approvers=tuple(cast(list[str], approvers)), version_file=version_file,
         staging_prefix=staging, production_prefix=production, workflow=workflow,
@@ -289,12 +285,10 @@ class ReleaseTagTools:
             # Before the push: a tag on the remote cannot be taken back, and its number cannot be used again.
             vf = self._config.version_file
             shown = self._run([self._git, "show", f"{commit}:{vf}"], self._checkout)
-            found: set[str] = ({m.group("quoted") for m in version_declarations(shown.stdout, vf)}
-                               if shown.returncode == 0 else set())
+            found = [m.group("quoted") for m in version_declarations(shown.stdout, vf)] if shown.returncode == 0 else []
             if len(found) != 1:
-                raise ToolError(f"release_tag: {vf} at {commit[:12]} has "
-                                f"{'no version declaration' if not found else 'more than one version: ' + ', '.join(sorted(found))}"
-                                f", so {tag} cannot be checked")
+                what = "more than one version declaration: " + ", ".join(found) if found else "no single version declaration"
+                raise ToolError(f"release_tag: {vf} at {commit[:12]} has {what}, so {tag} cannot be checked")
             [version] = found
             if version != tag_body:
                 raise ToolError(f"release_tag: {tag} does not match the product version {version!r} in {vf} at "

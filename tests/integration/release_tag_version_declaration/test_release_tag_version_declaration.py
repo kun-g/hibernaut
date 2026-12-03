@@ -44,14 +44,22 @@ class VersionDeclarationTests(ReleaseRepoCase):
                 self.commit(GO, text)
                 self.refused(tools, "c0.9.53", r"does not match the product version '0\.9\.54'")
 
-    def test_two_versions_get_no_tag(self) -> None:
-        self.commit(GO, 'package version\nconst Version = "0.9.54"\nvar Version = "0.9.55"\n')
-        tools = self.tools_for(GO)
-        for tag in ("c0.9.54", "c0.9.55"):
-            with self.subTest(tag=tag):
-                self.refused(tools, tag, "more than one version: 0.9.54, 0.9.55")
+    def test_a_version_something_else_can_change_gets_no_tag(self) -> None:
+        # A Go var can be reassigned (init(), -ldflags -X); a second Python binding can win at import time.
+        for path, text in ((GO, 'package version\nvar Version = "0.9.54"\nfunc init() {\n\tVersion = "0.9.55"\n}\n'),
+                           (GO, 'package version\nconst Version = "0.9.54"\nvar Version = "0.9.55"\n'),
+                           ("pkg/__init__.py", '__version__ = "0.9.54"\nif True:\n    __version__ = "0.9.55"\n')):
+            with self.subTest(text=text):
+                self.commit(path, text)
+                tools = self.tools_for(path)
+                for tag in ("c0.9.54", "c0.9.55"):
+                    self.refused(tools, tag, f"{path} at [0-9a-f]+ has no single version declaration")
+
+    def test_two_go_constants_get_no_tag(self) -> None:
+        self.commit(GO, 'package version\nconst Version = "0.9.54"\nconst Version = "0.9.55"\n')
+        self.refused(self.tools_for(GO), "c0.9.54", "more than one version declaration: 0.9.54, 0.9.55")
 
     def test_a_commit_without_the_version_line_gets_no_tag(self) -> None:
-        self.refused(self.tools_for("no/such/file.go"), "c0.9.47", "no/such/file.go at [0-9a-f]+ has no version declaration")
+        self.refused(self.tools_for("no/such/file.go"), "c0.9.47", "no/such/file.go at [0-9a-f]+ has no single version declaration")
         self.commit(GO, 'package version\n/*\nconst Version = "0.9.47"\n')
-        self.refused(self.tools_for(GO), "c0.9.47", f"{GO} at [0-9a-f]+ has no version declaration")
+        self.refused(self.tools_for(GO), "c0.9.47", f"{GO} at [0-9a-f]+ has no single version declaration")

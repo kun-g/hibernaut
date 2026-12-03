@@ -1,7 +1,7 @@
 # Where a project keeps its version is deployment wiring (version_file); reading X.Y.Z from it knows no project.
 import pytest
 
-from agent_runtime.adapters.delivery import VERSION_LINE, parse_delivery, version_declarations
+from agent_runtime.adapters.delivery import parse_delivery, version_declarations
 from agent_runtime.app.release_tools import ReleaseConfig
 from agent_runtime.app.release_tools import parse_release as parse_release_table
 
@@ -19,11 +19,12 @@ PY, GO = "pkg/__init__.py", "backend/internal/version/version.go"
     (PY, '"""pkg"""\n__version__ = "6.0.0"\n', "6.0.0", "6.0.0"),
     (PY, "__version__='1.2.3'\n", "1.2.3", "1.2.3"),
     (GO, 'package version\n\nconst Version = "0.9.54"\n', "0.9.54", "0.9.54"),
-    (GO, 'package version\nvar Version = "v0.9.47"\n', "v0.9.47", "0.9.47"),
-    (GO, 'package version\n\nconst (\n\tVersion = "1.0.0" // the product version\n)\n', "1.0.0", "1.0.0"),
+    (GO, 'package version\nconst Version = "v0.9.47"\n', "v0.9.47", "0.9.47"),
+    (GO, 'package version\nconst Version string = "1.2.3"\n', "1.2.3", "1.2.3"),
+    (GO, 'package version\n\nconst (\n\tVersion = "1.0.0" // the product version\n\tOther = 1\n)\n', "1.0.0", "1.0.0"),
     (GO, 'package version\n// was: const Version = "1.2.2"\nconst Version = "1.2.3"\n', "1.2.3", "1.2.3"),
     (PY, '# old: __version__ = "1.2.2"\n__version__ = "1.2.3"  # bumped by delivery\n', "1.2.3", "1.2.3"),
-    (GO, 'package version\n/*\n  const Version = "1.2.2"\n*/\nconst Version string = "1.2.3"\n', "1.2.3", "1.2.3"),
+    (GO, 'package version\n/*\n  const Version = "1.2.2"\n*/\nconst Version = "1.2.3"\n', "1.2.3", "1.2.3"),
     (GO, 'package version\n// Marker: """\nconst Version = "1.2.3"\n/* Previous """ example:\n  const Version = "1.2.2"\n*/\n',
      "1.2.3", "1.2.3"),
     (GO, 'package v\nfunc f() {\n\tconst Version = "9.9.9"\n}\nconst Version = "1.0.0"\n', "1.0.0", "1.0.0"),
@@ -31,7 +32,7 @@ PY, GO = "pkg/__init__.py", "backend/internal/version/version.go"
     (GO, 'package v\nvar s = "/*"\nconst Version = "1.0.0"\nvar t = "*/"\n', "1.0.0", "1.0.0"),
     (PY, '"""pkg\n__version__ = "0.0.1"\n"""\n__version__ = "6.0.0"\n', "6.0.0", "6.0.0"),
     (PY, '# """\n__version__ = "6.0.0"\n# """\n', "6.0.0", "6.0.0"),
-    (PY, 'def f():\n    __version__ = "9.9.9"\n__version__ = "6.0.0"\n', "6.0.0", "6.0.0"),
+    (PY, '__all__ = ["__version__"]\n__version__ = "6.0.0"\nprint(__version__)\n', "6.0.0", "6.0.0"),
 ])
 def test_python_and_go_version_lines_give_x_y_z(path: str, text: str, quoted: str, version: str) -> None:
     # Read the way the file's language reads it: comments, strings and function bodies are not declarations.
@@ -40,17 +41,46 @@ def test_python_and_go_version_lines_give_x_y_z(path: str, text: str, quoted: st
     assert text[m.start("version"):m.end("version")] == version  # a bump rewrites exactly these characters
 
 
-@pytest.mark.parametrize(("path", "text"), [(GO, 'package v\n/*\nconst Version = "1.2.3"\n'),
-                                            (PY, "'''\n__version__ = '1.2.3'\n"),
-                                            (PY, 'syntax error (\n__version__ = "1.2.3"\n')])
-def test_a_file_that_does_not_read_as_its_language_has_no_version(path: str, text: str) -> None:
-    assert VERSION_LINE.search(text) is not None and version_declarations(text, path) == []
+@pytest.mark.parametrize(("path", "text"), [
+    # what the language does not read as the declaration
+    (GO, 'package v\n/*\nconst Version = "1.2.3"\n'),
+    (PY, "'''\n__version__ = '1.2.3'\n"),
+    (PY, 'syntax error (\n__version__ = "1.2.3"\n'),
+    ("version.pyw", '"""\n__version__ = "1.2.2"\n"""\n'),
+    (PY, 'APP_VERSION = "1.2.3"\n'),
+    (PY, '__version__ = "1.2"\n'),
+    (PY, 'log(__version__ = "1.2.3")\n'),
+    (GO, 'package v\nvar x = y\nx.Version = "1.2.3"\n'),
+    # a value something else can change: a Go var (init(), -ldflags -X), a second Python binding
+    (GO, 'package version\nvar Version = "v0.9.47"\n'),
+    (GO, 'package v\nvar (\n\tVersion = "1.0.0"\n)\n'),
+    (GO, 'package version\nvar Version = "1.2.2"\nfunc init() {\n\tVersion = "1.2.3"\n}\n'),
+    (GO, 'package version\nconst Version = "0.9.54"\nvar Version = "0.9.55"\n'),
+    (GO, 'package v\nconst real = "1.2.3"\nconst Version = real\nconst __version__ = "1.2.2"\n'),
+    (PY, '__version__ = "1.2.2"\nif True:\n    __version__ = "1.2.3"\n'),
+    (PY, 'def f():\n    __version__ = "9.9.9"\n__version__ = "6.0.0"\n'),
+    (PY, '__version__ = "6.0.0"\n__version__ = "6.0.0"\n'),
+    (PY, 'import sys\n__version__ = "6.0.0"\nsetattr(sys.modules[__name__], "__version__", "7.0.0")\n'),
+    (PY, '__version__ = "6.0.0"\nglobals()["__version__"] = "7.0.0"\n'),
+    (PY, '__version__ = "6.0.0"\nfrom ._v import __version__\n'),
+    (PY, '__version__ = "6.0.0"\nfrom ._v import *\n'),
+    ("VERSION.txt", '__version__ = "1.2.3"\n'),
+])
+def test_anything_not_certainly_the_one_version_is_none(path: str, text: str) -> None:
+    assert version_declarations(text, path) == []
 
 
-@pytest.mark.parametrize("text", ['APP_VERSION = "1.2.3"\n', 'x.Version = "1.2.3"\n', '__version__ = "1.2"\n',
-                                  '// Version = "1.2.3"\n', 'log(__version__ = "1.2.3")\n'])
-def test_other_assignments_are_not_the_version_line(text: str) -> None:
-    assert VERSION_LINE.search(text) is None
+def test_two_go_constants_are_two() -> None:
+    found = version_declarations('package v\nconst Version = "0.9.54"\nconst Version = "0.9.55"\n', GO)
+    assert [m.group("quoted") for m in found] == ["0.9.54", "0.9.55"]
+
+
+@pytest.mark.parametrize("path", ["version.txt", "VERSION", "package.json"])
+def test_a_version_file_of_another_kind_is_refused_at_load(path: str) -> None:
+    for parse in (lambda: parse_delivery("projects.p.delivery", {"version_file": path}, repo="o/r"),
+                  lambda: parse_release("projects.p.release", {"version_file": path})):
+        with pytest.raises(ValueError, match=r"version_file must be a \.py / \.pyw / \.go file"):
+            parse()
 
 
 def test_the_version_file_and_the_merge_method_are_deployment_wiring() -> None:

@@ -41,43 +41,94 @@ _ISSUE_KEY = re.compile(rf"github:(?P<repo>{_REPO})#(?P<number>[1-9][0-9]*)")
 _ISSUE_REF = re.compile(rf"(?P<repo>{_REPO})#(?P<number>[1-9][0-9]*)")
 OPEN_PR_TOOL = "delivery.open_pr"
 MERGE_TOOL = "delivery.merge"
-# The shape of a version declaration, a whole line of its own: Python `__version__ = "X.Y.Z"`, Go
-# `const Version = "X.Y.Z"` (or `Version string = ...`, "vX.Y.Z", `Version = ...` inside a const block).
-# `quoted` is the string as written, `version` the X.Y.Z alone, so a bump keeps whatever surrounds it.
-VERSION_LINE = re.compile(
-    r"""^[ \t]*(?:(?:const|var)[ \t]+)?(?:__version__|Version(?:[ \t]+string)?)[ \t]*=[ \t]*"""
-    r"""["'](?P<quoted>v?(?P<version>[0-9]+\.[0-9]+\.[0-9]+))["'][ \t]*(?:(?:#|//).*)?$""", re.MULTILINE)
+# The version declaration of a version file, a whole line each. `quoted` is the string as written, `version` the X.Y.Z
+# alone, so a bump keeps whatever surrounds it.
+_PY_VERSION = re.compile(r"""^__version__[ \t]*=[ \t]*(?P<q>["'])(?P<quoted>v?(?P<version>[0-9]+\.[0-9]+\.[0-9]+))(?P=q)"""
+                         r"""[ \t]*(?:#.*)?$""", re.MULTILINE)
+_GO_VERSION = re.compile(r"""^[ \t]*(?P<const>const[ \t]+)?Version(?:[ \t]+string)?[ \t]*=[ \t]*"""
+                         r'"(?P<quoted>v?(?P<version>[0-9]+\.[0-9]+\.[0-9]+))"[ \t]*$', re.MULTILINE)
+_GO_NAME = re.compile(r"(?<![\w.])Version(?!\w)")
+_GO_CONST_GROUP = re.compile(r"(?<!\w)const[ \t\n]*\(")
+VERSION_FILE_SUFFIXES = (".py", ".pyw", ".go")
+
+
+def check_version_file(where: str, value: str) -> str:
+    # A version file is a Python module or a Go source file inside the repository; any other kind cannot be read.
+    posix = PurePosixPath(value)
+    if posix.is_absolute() or ".." in posix.parts or "\\" in value:
+        raise ValueError(f"{where}: version_file must be a path inside the repository, got {value!r}")
+    if not value.endswith(VERSION_FILE_SUFFIXES):
+        raise ValueError(f"{where}: version_file must be a {' / '.join(VERSION_FILE_SUFFIXES)} file, got {value!r}")
+    return str(posix)
 
 
 def version_declarations(text: str, path: str) -> list[re.Match[str]]:
-    # The version declarations of a version file, read the way its language reads it: a .py file's module-level
-    # `__version__` assignments (by ast), a .go file's package-level lines outside comments, strings and function
-    # bodies. Any other file is matched line by line. A match's positions index `text` itself. Callers take anything
-    # but exactly one version as unreadable.
-    if path.endswith(".py"):
-        assigned = _python_versions(text)
-        return [m for m in VERSION_LINE.finditer(text)
-                if assigned.get(text.count("\n", 0, m.start()) + 1) == m.group("quoted")]
-    return list(VERSION_LINE.finditer(_go_package_level(text) if path.endswith(".go") else text))
+    # The version declarations of a version file, read the way its language reads it; callers take anything but
+    # exactly one as unreadable, and none is what an ambiguous file gives. Python: the module-level `__version__ = "X.Y.Z"`, and only when nothing else in the
+    # module binds that name. Go: a package-level `const Version = "X.Y.Z"` (a const cannot be changed by init() or
+    # -ldflags), and only when `Version` appears nowhere else outside function bodies. Any other file: none.
+    # A match's positions index `text` itself.
+    if path.endswith((".py", ".pyw")):
+        line = _python_version_line(text)
+        return [m for m in _PY_VERSION.finditer(text) if text.count("\n", 0, m.start()) + 1 == line]
+    if path.endswith(".go"):
+        code = _go_package_level(text)
+        groups = [(m.end(), _closing_paren(code, m.end())) for m in _GO_CONST_GROUP.finditer(code)]
+        found = [m for m in _GO_VERSION.finditer(code)
+                 if m.group("const") or any(a <= m.start() < b for a, b in groups)]
+        return found if len(_GO_NAME.findall(code)) == len(found) else []
+    return []
 
 
-def _python_versions(text: str) -> dict[int, str]:
-    # Line number -> the string a module-level `__version__ = "..."` assigns; empty when the file does not parse.
+def _python_version_line(text: str) -> int:
+    # The line of the one module-level `__version__ = "<str>"`; 0 when the file does not parse, has none, or binds
+    # the name any other way too (another assignment anywhere, an import, global, a def, setattr / globals()[...]).
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             module = ast.parse(text)
     except (SyntaxError, ValueError):
-        return {}
-    found: dict[int, str] = {}
+        return 0
+    name = "__version__"
+    binds = 0
+    for node in ast.walk(module):
+        if isinstance(node, ast.Name):
+            binds += node.id == name and not isinstance(node.ctx, ast.Load)
+        elif isinstance(node, ast.Attribute):
+            binds += node.attr == name and not isinstance(node.ctx, ast.Load)
+        elif isinstance(node, ast.alias):
+            binds += node.name == "*" or name in (node.name.rsplit(".", 1)[-1], node.asname)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            binds += name in node.names
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            binds += node.name == name
+        elif isinstance(node, ast.arg):
+            binds += node.arg == name
+        elif isinstance(node, ast.Subscript):
+            binds += isinstance(node.slice, ast.Constant) and node.slice.value == name
+        elif isinstance(node, ast.Call):
+            binds += any(isinstance(a, ast.Constant) and a.value == name for a in node.args)
+            binds += any(k.arg == name for k in node.keywords)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)):
+            binds += node.name == name
+        elif isinstance(node, ast.MatchMapping):
+            binds += node.rest == name
+    if binds != 1:
+        return 0
     for stmt in module.body:
-        if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1):
-            continue
-        target, value = stmt.targets[0], stmt.value
-        if isinstance(target, ast.Name) and target.id == "__version__" and isinstance(value, ast.Constant):
-            if isinstance(value.value, str):
-                found[stmt.lineno] = value.value
-    return found
+        if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
+                and stmt.targets[0].id == name and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)):
+            return stmt.lineno
+    return 0
+
+
+def _closing_paren(code: str, i: int) -> int:
+    depth = 1
+    while i < len(code) and depth:
+        depth += {"(": 1, ")": -1}.get(code[i], 0)
+        i += 1
+    return i
 
 
 def _go_package_level(text: str) -> str:
@@ -245,10 +296,7 @@ def parse_delivery(where: str, raw: object, *, repo: str) -> DeliveryConfig:
         raise ValueError(f"{where}: auto_merge needs open_pr = true")
     version_file = str(item.get("version_file", "")).strip()
     if version_file:
-        posix = PurePosixPath(version_file)
-        if posix.is_absolute() or ".." in posix.parts or "\\" in version_file:
-            raise ValueError(f"{where}: version_file must be a path inside the repository, got {version_file!r}")
-        version_file = str(posix)
+        version_file = check_version_file(where, version_file)
     checks_raw = item.get("checks", [])
     if not isinstance(checks_raw, list):
         raise ValueError(f"{where}: checks must be a list of commands, each a list of strings")
