@@ -81,20 +81,22 @@ def version_declarations(text: str, path: str) -> list[re.Match[str]]:
 
 def _python_version_line(text: str) -> int:
     # The line of the one `__version__ = "<str>"`, read only from a module that is nothing but literals: a docstring,
-    # `name = <literal>` / `name: <name> = <literal>`, `from __future__ import ...`. Nothing in such a module runs
-    # code, so the value written is the value it has. Any other statement (an import, a call, if, def, try), a
-    # second `__version__`, or a file that does not parse: 0.
+    # `name = <literal or a name set above>` / `name: <name> = ...`, `from __future__ import ...`. Nothing in such a
+    # module runs code, so the value written is the value it has. Any other statement (an import, a call, if, def,
+    # try), a second `__version__`, or a file that does not compile: 0.
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             module = ast.parse(text)
+            compile(text, "<version file>", "exec", dont_inherit=True)  # compiled, never run: __future__ placement
     except (SyntaxError, ValueError):
         return 0
     lines: list[int] = []
+    assigned: set[str] = set()
     for stmt in module.body:
         if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
             continue
-        if isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__":
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__" and stmt.level == 0:
             continue
         if isinstance(stmt, ast.Assign) and all(isinstance(t, ast.Name) for t in stmt.targets):
             names, value = [cast(ast.Name, t).id for t in stmt.targets], stmt.value
@@ -103,8 +105,9 @@ def _python_version_line(text: str) -> int:
             names, value = [stmt.target.id], stmt.value
         else:
             return 0
-        if not _literal(value):
+        if not (_literal(value) or (isinstance(value, ast.Name) and value.id in assigned)):
             return 0
+        assigned.update(names)
         if "__version__" in names:
             if not (names == ["__version__"] and isinstance(stmt, ast.Assign) and isinstance(value, ast.Constant)
                     and isinstance(value.value, str)):
