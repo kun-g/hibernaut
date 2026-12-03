@@ -184,6 +184,23 @@ python3 deploy/linux/make_config.py ~/workspace/runtime/repos/hibernaut/hibernau
 
 空闲派活（`runtime/tools/idle_work`）在 Linux 上不判断人在不在电脑前，只看额度和负载（Kun 2026-12-01）。
 
+### 改生产配置
+
+上线以后 `hibernaut.toml` 在主机上手工维护，`make_config.py` 只用于第一次生成。它有 IP、飞书 open_id 和本机路径，不进这个公开仓库；历史记在 `hibernaut` 用户的本地裸仓库 `~/.hb-config.git` 里，工作树就是 hb 检出（检出的 `.gitignore` 忽略 `hibernaut.toml`，两个仓库互不干扰）：
+
+```bash
+hbcfg() { git --git-dir="$HOME/.hb-config.git" --work-tree="$HOME/workspace/runtime/repos/hibernaut" "$@"; }
+cd ~/workspace/runtime/repos/hibernaut
+hbcfg diff                                    # 先看有没有没记下的改动，有就先提交
+cp -p hibernaut.toml .hibernaut.toml.candidate   # 编辑这份；以点开头的名字被检出忽略，不挡自动更新
+PYTHONPATH=src ~/.local/bin/python3.13 -m agent_runtime.app.main --config .hibernaut.toml.candidate --check
+mv .hibernaut.toml.candidate hibernaut.toml && hbcfg commit -am "<改了什么、为什么>"
+```
+
+回到上一版：`(umask 077; hbcfg show HEAD~1:hibernaut.toml > .hibernaut.toml.candidate)`，同样 `--check` 后替换并提交。
+
+改 `[runner]`、`[switchboard]`、`[memory_hub]`、`[collaboration]` 或存储路径时热加载会拒绝，要 `systemctl --user restart hibernaut`。代码删掉某个配置键之前，先从生产配置里拿掉它再合并：自动更新换上新代码后直接重启，配置读不进就起不来。
+
 `hibernaut-workspace-pull.timer` 快进 `~/workspace`。快进不了时（不在 main、有本地改动、和 origin/main 分叉、fetch 失败），服务以退出码 1 失败，原因写在 journal 里，在 `systemctl --user --failed` 里能看到；不会悄悄停在旧版本。
 
 ## 外部监控：看板的 `/healthz`
