@@ -405,6 +405,14 @@ issue_link = "refs"             # 任务来自 GitHub Issue 时 PR 正文开头�
 git_command = "git"
 gh_command = "gh"
 
+# 可选：权限表。哪些工具直接做（allow）、先问派活的 Steward（steward，它处理不了再找人）、找人（person）、不做（block）。
+# 不写 = 代码默认值：花钱、对外、删除、不可撤回、业务判断类的工具和不认识的工具找人，其余直接做。
+# 项目表盖在默认值上，roles.<角色> 再盖在项目表上；代码或 [runner] block_tools 拒绝的工具不能在这里放开。
+# [projects.hibernaut.permissions]
+# person = ["delivery.merge"]          # 本项目合并 PR 一律问人
+# [projects.hibernaut.permissions.roles.sde]
+# steward = ["sde.launch"]             # SDE 每次启动先给派活方看
+
 # 可选：项目 Steward 的 release_tag（打 c* / v* tag 部署，见 README 配置表）。写了 pretest_inbox 时，预发布健康后向它投一张测试单，
 # payload.test 写明这次测哪个环境、哪个 tag，报告投回哪里（<项目主 Inbox>:pretest-<tag>，由项目 Steward 分拣）；不写 = 不测。
 # [projects.hibernaut.release]

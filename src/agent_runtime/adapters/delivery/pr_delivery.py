@@ -351,6 +351,8 @@ class DeliveryRecord:
     transient: bool = False
     # The permission tool that deferred to a person in this attempt.
     approval: str = ""
+    # Who that tool goes to first ("steward" or "person"), from the permission table.
+    approval_ask: str = ""
     # Set with problem when the developer can fix it (a base merge conflict, failing checks): what went wrong.
     handback: dict[str, Any] = field(default_factory=_detail)
     history: list[str] = field(default_factory=_strs)
@@ -752,17 +754,16 @@ class PRDelivery:
         self, tool: str, req: DeliveryRequest, rec: DeliveryRecord, permissions: PermissionPort,
         approved: frozenset[str],
     ) -> bool:
-        if tool in approved:
-            return True
         cfg = self._config
         decision = permissions.check(tool, {
             "repo": cfg.repo, "remote": cfg.remote, "base": cfg.base_branch, "work_key": req.work_key,
             "workdir": str(req.workdir), "branch": rec.branch, "pr": rec.pr_url, "review": req.review,
         })
-        if decision.action == "allow":
+        # An approval answers a wait, never a block: a gate tightened since then still holds.
+        if decision.action == "allow" or (decision.action == "defer" and tool in approved):
             return True
         if decision.action == "defer":
-            rec.approval = tool
+            rec.approval, rec.approval_ask = tool, decision.ask
             rec.problem_summary = "合并 PR 需要你的授权" if tool == MERGE_TOOL else "推送分支并创建 PR 需要你的授权"
             rec.problem = f"{tool} needs approval: {decision.reason}"
             return False

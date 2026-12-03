@@ -327,7 +327,8 @@ class _FakeRelay(_FakeRunner):
 
 
 def _daemon(
-    tmp_path: Path, relay: _FakeRelay, *, enabled: bool = True, runner: dict[str, Any] | None = None
+    tmp_path: Path, relay: _FakeRelay, *, enabled: bool = True, runner: dict[str, Any] | None = None,
+    permissions: dict[str, Any] | None = None,
 ) -> AlwaysOnDaemon:
     # The bindings send every task inbox, the pilot's included, to "cli" and allow nothing else there.
     raw = _raw(enabled=enabled)
@@ -346,6 +347,8 @@ def _daemon(
             {"pattern": "proj:hibernaut", "default_agent": "cli"},
         ],
     }
+    if permissions is not None:
+        raw["projects"]["hibernaut"]["permissions"] = permissions
     return build_daemon_from_config(
         parse_config(raw, base_dir=tmp_path), runner_pilot=relay if enabled else None, channel=RecordingChannel(),  # type: ignore[arg-type]
     )
@@ -364,6 +367,19 @@ def test_the_general_runner_and_the_route_are_independent(tmp_path: Path) -> Non
         assert type(other["claude"]) is RunnerExecutorBridge
         assert isinstance(other[PROTOCOL_CHECK_EXECUTOR_ID], ClosedRouteExecutor)
         # A tool the deployment blocks is blocked on the route too.
+        daemon.handler.ingest(inbox_id=PILOT, source="t", external_id="1", payload={"candidate_commit": COMMIT})
+        _process(daemon, PILOT)
+        (sent,) = _rows(daemon, "outbox", PILOT)
+        assert "权限检查未放行（block）" in sent["content"]
+        assert relay.requests == []
+    finally:
+        daemon.close()
+
+
+def test_the_project_permission_table_holds_on_the_route(tmp_path: Path) -> None:
+    relay = _FakeRelay(_result)
+    daemon = _daemon(tmp_path, relay, permissions={"block": [LAUNCH_PERMISSION]})
+    try:
         daemon.handler.ingest(inbox_id=PILOT, source="t", external_id="1", payload={"candidate_commit": COMMIT})
         _process(daemon, PILOT)
         (sent,) = _rows(daemon, "outbox", PILOT)
