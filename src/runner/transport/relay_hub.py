@@ -65,6 +65,8 @@ class RunIdConflictError(ValueError):
 # How many finished runs the hub remembers for run_id retries (the idempotency window). A retry inside it gets the
 # recorded result instead of a second execution on whichever node has a free slot now.
 FINISHED_RUN_CACHE_SIZE = 4096
+# A reclaim that keeps leftovers commits and bundles on the node first; the RPC waits this long for it.
+RECLAIM_TIMEOUT_SECONDS = 120.0
 
 
 @dataclass(slots=True)
@@ -121,6 +123,9 @@ class RunnerRelayHub:
         )
         # Says why an authenticated node may not serve here, or None; asked for the hello and every heartbeat report.
         self.notice_sink: Callable[[str, str, dict[str, Any], dict[str, Any]], None] | None = None
+        # Told the runner_id of each node that connects (and reconciles its workspaces), so work held back while it was
+        # away is sent now.
+        self.on_node_online: Callable[[str], None] | None = None
         self._admit = admit
         self._token = shared_token
         self._affinity = affinity
@@ -508,13 +513,17 @@ class RunnerRelayHub:
                     status="blocked",
                     reason=f"affinity runner {runner_id!r} is offline",
                     blockers=("runner_offline",),
+                    runner_id=runner_id,
                 )
             resp = await self._rpc(
                 conn,
                 "reclaim.request",
                 {"caller_id": caller_id, "request": req.to_dict()},
+                # Saving leftovers commits and bundles on the node before the directory goes.
+                timeout=max(self._ack_timeout, RECLAIM_TIMEOUT_SECONDS),
             )
             result = ReclaimResult.from_dict(cast(Mapping[str, Any], resp["result"]))
+        result = replace(result, runner_id=runner_id)
         if result.reclaimed:
             self._affinity.unbind(
                 namespace=req.namespace,
@@ -524,7 +533,9 @@ class RunnerRelayHub:
             )
         return result
 
-    async def _rpc(self, conn: _RunnerConn, frame_type: str, body: dict[str, Any]) -> dict[str, Any]:
+    async def _rpc(
+        self, conn: _RunnerConn, frame_type: str, body: dict[str, Any], *, timeout: float | None = None,
+    ) -> dict[str, Any]:
         self._rpc_seq += 1
         rpc_id = f"rpc_{self._rpc_seq}"
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
@@ -537,7 +548,7 @@ class RunnerRelayHub:
             payload["conn_epoch"] = conn.conn_epoch
             payload["ts"] = utc_now_iso()
             await self._send(conn, payload)
-            return await asyncio.wait_for(fut, timeout=self._ack_timeout)
+            return await asyncio.wait_for(fut, timeout=self._ack_timeout if timeout is None else timeout)
         finally:
             self._pending_rpc.pop(rpc_id, None)
             self._rpc_target.pop(rpc_id, None)
@@ -613,6 +624,11 @@ class RunnerRelayHub:
                     "ts": utc_now_iso(),
                 },
             )
+            if self.on_node_online is not None:
+                try:
+                    self.on_node_online(runner_id)
+                except Exception:  # noqa: BLE001 -- a listener's failure must not drop the node
+                    _log.exception("on_node_online failed for %s", runner_id)
 
             while True:
                 frame = await recv_json(reader, writer, expect_masked=True, send_masked=False,

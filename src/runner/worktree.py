@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
 import re
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -14,7 +16,7 @@ from typing import Any, Final, Literal, Protocol, cast
 from collections.abc import Callable, Sequence
 
 from runner.config import NamespacePolicy, ProjectCheckout
-from runner.protocol import ReclaimResult, WorktreeRef, utc_now_iso
+from runner.protocol import MAX_BUNDLE_BYTES, ReclaimResult, WorktreeRef, utc_now_iso
 from runner.supervisor import ChildEnvError, build_child_env
 
 _SAFE_HINT_RE: Final = re.compile(r"[^a-z0-9_-]+")
@@ -237,6 +239,63 @@ def _git_is_dirty(workdir: Path) -> bool:
 def _head_is_on_remote(workdir: Path, head_sha: str) -> bool:
     res = _run_cmd(["git", "branch", "-r", "--contains", head_sha], cwd=workdir)
     return res.returncode == 0 and bool(res.stdout.strip())
+
+
+@dataclass(frozen=True, slots=True)
+class _Leftovers:
+    head: str
+    committed: bool
+    # Base64 git bundle of the commits no remote branch has; None when there are none.
+    bundle: str | None
+    commits: int
+
+
+class LeftoversNotSaved(RuntimeError):
+    def __init__(self, message: str, blocker: str) -> None:
+        super().__init__(message)
+        self.blocker = blocker
+
+
+def _save_leftovers(workdir: Path, *, remote: str = "origin") -> _Leftovers:
+    # Before a reclaim that is not a merge: what is uncommitted becomes a commit on the task branch (which the node
+    # keeps), and the commits no remote branch has go into a bundle for the control plane. Raises LeftoversNotSaved
+    # when either cannot be done; the worktree is then kept.
+    committed = False
+    if _git_is_dirty(workdir):
+        added = _run_cmd(["git", "add", "-A"], cwd=workdir)
+        identity: list[str] = []
+        for key, fallback in (("user.name", "hibernaut-runner"), ("user.email", "hibernaut-runner@localhost")):
+            if not _run_cmd(["git", "config", "--get", key], cwd=workdir).stdout.strip():
+                identity += ["-c", f"{key}={fallback}"]
+        made = added if added.returncode != 0 else _run_cmd(
+            ["git", *identity, "commit", "--no-verify", "--quiet", "-m",
+             "hibernaut: changes left uncommitted when the task ended"], cwd=workdir)
+        if made.returncode != 0 or _git_is_dirty(workdir):
+            raise LeftoversNotSaved("cannot commit the uncommitted changes: "
+                                    f"{(made.stderr or made.stdout).strip()[:300] or 'the tree is still dirty'}",
+                                    "leftovers_not_committed")
+        committed = True
+    head = _git_head_sha(workdir)
+    if head is None:
+        raise LeftoversNotSaved("cannot read the worktree HEAD", "unreadable_head")
+    counted = _run_cmd(["git", "rev-list", "--count", "HEAD", "--not", f"--remotes={remote}"], cwd=workdir)
+    if counted.returncode != 0:
+        raise LeftoversNotSaved(f"git rev-list failed: {(counted.stderr or counted.stdout).strip()[:300]}",
+                                "leftovers_not_bundled")
+    commits = int(counted.stdout.strip() or "0")
+    if commits == 0:
+        return _Leftovers(head=head, committed=committed, bundle=None, commits=0)
+    with tempfile.TemporaryDirectory(prefix="hb-leftovers-") as tmp:
+        dest = Path(tmp) / "leftovers.bundle"
+        try:
+            bundle_task_commits(workdir, dest, remote=remote)
+        except RuntimeError as exc:
+            raise LeftoversNotSaved(str(exc), "leftovers_not_bundled") from None
+        if dest.stat().st_size > MAX_BUNDLE_BYTES:
+            raise LeftoversNotSaved(f"the {commits} commit(s) no remote has do not fit one reply "
+                                    f"({dest.stat().st_size} bytes)", "leftovers_too_large")
+        data = base64.b64encode(dest.read_bytes()).decode("ascii")
+    return _Leftovers(head=head, committed=committed, bundle=data, commits=commits)
 
 
 def _env_refused(exc: ChildEnvError, *, branch_kept: str | None = None) -> ReclaimResult:
@@ -566,6 +625,7 @@ class WorktreeManager:
         owner_scope: str,
         work_key: str,
         merged_head_sha: str | None = None,
+        keep_leftovers: bool = False,
     ) -> ReclaimResult:
         primary = project.checkout_path.resolve()
         try:
@@ -620,11 +680,19 @@ class WorktreeManager:
                     branch_kept=rec.branch,
                 )
 
+        saved: _Leftovers | None = None
         try:
-            blockers = self._local_git_blockers(rec.workdir, merged_head_sha=merged_head_sha)
+            if keep_leftovers and rec.workdir.exists():
+                saved = _save_leftovers(rec.workdir)
+            blockers = self._local_git_blockers(rec.workdir, merged_head_sha=merged_head_sha,
+                                                saved=saved is not None)
         except ChildEnvError as exc:
             self._release_reclaim(rec, claim_token)
             return _env_refused(exc, branch_kept=rec.branch)
+        except LeftoversNotSaved as exc:
+            self._release_reclaim(rec, claim_token)
+            return ReclaimResult(reclaimed=False, status="blocked", reason=f"leftovers not saved: {exc}",
+                                 blockers=(exc.blocker,), branch_kept=rec.branch)
         if blockers:
             self._release_reclaim(rec, claim_token)
             return ReclaimResult(
@@ -652,6 +720,19 @@ class WorktreeManager:
             )
 
         self._finish_reclaim(rec, claim_token)
+        if saved is not None:
+            what = [*(["uncommitted changes committed"] if saved.committed else []),
+                    f"{saved.commits} commit(s) no remote has returned in a bundle" if saved.commits else
+                    "nothing missing from the remote"]
+            return ReclaimResult(
+                reclaimed=True,
+                status="reclaimed",
+                reason=f"reclaimed with its leftovers kept on {rec.branch} at {saved.head[:12]}: {'; '.join(what)}",
+                blockers=(),
+                branch_kept=rec.branch,
+                kept_head=saved.head,
+                bundle=saved.bundle,
+            )
         return ReclaimResult(
             reclaimed=True,
             status="reclaimed",
@@ -660,7 +741,9 @@ class WorktreeManager:
             branch_kept=rec.branch,
         )
 
-    def _local_git_blockers(self, workdir: Path, *, merged_head_sha: str | None) -> list[str]:
+    def _local_git_blockers(self, workdir: Path, *, merged_head_sha: str | None, saved: bool = False) -> list[str]:
+        # saved: the leftovers are committed on the kept branch and bundled for the control plane, so neither a dirty
+        # tree nor unpushed commits are lost with the directory.
         if not workdir.exists():
             return []
         blockers: list[str] = []
@@ -669,6 +752,8 @@ class WorktreeManager:
         head_sha = _git_head_sha(workdir)
         if head_sha is None:
             blockers.append("unreadable_head")
+        elif saved:
+            pass
         else:
             matches_merged = merged_head_sha is not None and head_sha == merged_head_sha.strip()
             if not matches_merged and not _head_is_on_remote(workdir, head_sha):

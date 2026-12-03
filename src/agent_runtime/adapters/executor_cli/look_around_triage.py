@@ -125,7 +125,22 @@ class LookAroundTriage:
                 _log.exception("Look-around triage failed for %s", record.work_key)
                 found.notes.append(f"{Path(record.workdir).name}：检查出错（{exc}），没有处理")
         found.decisions += self._escalated()
+        found.notes += self._waiting_on_nodes()
         return TriageResult(tuple(found.handled), tuple(found.decisions), tuple(found.notes))
+
+    def _waiting_on_nodes(self) -> list[str]:
+        # Worktrees of ended tasks a writable node has not reclaimed yet (node_reclaim.py keeps sending it); the
+        # look-around only reports them.
+        try:
+            listed: object = self._call("hibernaut_list_workspaces", {}).get("node_workspaces")
+        except Exception as exc:  # noqa: BLE001
+            _log.exception("Look-around could not list node workspaces")
+            return [f"节点上的工作区：查不到（{exc}）"]
+        rows = [cast(dict[str, Any], r) for r in cast(list[object], listed) if isinstance(r, dict)] if isinstance(
+            listed, list) else []
+        return [f"节点 {r.get('runner_id') or '（未知）'} 上的工作区 {task_identity(str(r.get('work_key'))) or r.get('work_key')}"
+                f" 还没回收：{r.get('cause')}；最近一次 {r.get('result') or '还没发出'}（节点在线后自动再发）"
+                for r in rows if r.get("status") == "pending"]
 
     def _escalated(self) -> list[ForDecision]:
         # Development approvals a dispatcher handed to a person (issue #210): the person decides them on the card.

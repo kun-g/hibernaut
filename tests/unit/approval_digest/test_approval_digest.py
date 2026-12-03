@@ -16,7 +16,8 @@ from tests.support.fakes import (
     InMemoryTimerStore,
 )
 
-MORNING = to_utc_iso(datetime(2026, 12, 3, 1, 0, tzinfo=UTC))
+# Always ahead of the clock: a fixed date makes the card due once the test runs after it.
+MORNING = to_utc_iso(datetime.now(UTC).replace(microsecond=0) + timedelta(days=1))
 
 
 class _Asking:

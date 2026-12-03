@@ -535,6 +535,10 @@ class ReclaimRequest:
     owner_scope: str
     work_key: str
     merged_head_sha: str | None = None
+    # The task ended without a merge (abandoned, stopped, closed): the node commits what is uncommitted, returns the
+    # commits no remote branch has in ReclaimResult.bundle, then reclaims past its dirty and unpushed gates. The
+    # branch stays on the node with them.
+    keep_leftovers: bool = False
     schema_version: str = SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -546,7 +550,7 @@ class ReclaimRequest:
             raise ProtocolValidationError("project_key, owner_scope, work_key must be non-empty")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "schema_version": self.schema_version,
             "namespace": self.namespace,
             "project_key": self.project_key,
@@ -554,6 +558,9 @@ class ReclaimRequest:
             "work_key": self.work_key,
             "merged_head_sha": self.merged_head_sha,
         }
+        if self.keep_leftovers:
+            out["keep_leftovers"] = True
+        return out
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> ReclaimRequest:
@@ -565,6 +572,7 @@ class ReclaimRequest:
             owner_scope=_req_str(raw, "owner_scope"),
             work_key=_req_str(raw, "work_key"),
             merged_head_sha=_opt_str(raw, "merged_head_sha"),
+            keep_leftovers=_opt_bool(raw, "keep_leftovers"),
         )
 
 
@@ -575,6 +583,12 @@ class ReclaimResult:
     reason: str
     blockers: tuple[str, ...] = ()
     branch_kept: str | None = None
+    # keep_leftovers: the HEAD the worktree had when it went (its leftovers committed), and the commits of it no remote
+    # branch has, as a base64 git bundle; None when there were none.
+    kept_head: str | None = None
+    bundle: str | None = None
+    # Set by the hub: the node that answered.
+    runner_id: str | None = None
     schema_version: str = SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -582,7 +596,7 @@ class ReclaimResult:
             raise ProtocolValidationError(f"invalid reclaim status: {self.status}")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "schema_version": self.schema_version,
             "reclaimed": self.reclaimed,
             "status": self.status,
@@ -590,6 +604,10 @@ class ReclaimResult:
             "blockers": list(self.blockers),
             "branch_kept": self.branch_kept,
         }
+        for key, value in (("kept_head", self.kept_head), ("bundle", self.bundle), ("runner_id", self.runner_id)):
+            if value is not None:
+                out[key] = value
+        return out
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> ReclaimResult:
@@ -602,6 +620,9 @@ class ReclaimResult:
             reason=_req_str(raw, "reason", allow_empty=True),
             blockers=tuple(str(b) for b in blockers_raw),
             branch_kept=_opt_str(raw, "branch_kept"),
+            kept_head=_opt_str(raw, "kept_head"),
+            bundle=_opt_str(raw, "bundle"),
+            runner_id=_opt_str(raw, "runner_id"),
         )
 
 

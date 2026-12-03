@@ -7,7 +7,7 @@ Hibernaut 的 SDE 角色列进 `[runner.sde] roles` 后，它的开发轮派到�
 | Hibernaut 配置 | `[runner]` relay + `[executors.remote-claude]` | 同一个 `[runner]` relay + `[runner.sde]` |
 | 节点服务、配置、launchd 标签 | `runner.agent_service`、`agent-runner.toml`、`com.hibernaut.runner-agent` | `runner.worker_service`、`worker-runner.toml`、`com.hibernaut.runner-worker` |
 | 槽位 | 1 | 可多个 |
-| 工作区 | `.readonly/`，跑完即删 | `hb-*` 写 worktree，PR 合并后回收 |
+| 工作区 | `.readonly/`，跑完即删 | `hb-*` 写 worktree，PR 合并、交付放弃、任务停掉或会话关闭后回收 |
 | 工具 | `Read, Grep, Glob` | 再加 `Edit, Write, MultiEdit, NotebookEdit, Bash`（与本机 SDE 同一组，不问人）；文件工具只能动本任务 worktree，`Bash` 与本机 SDE 一样按策略判定，其中的 `git push` 被拦 |
 | GitHub 凭据 | 无 | 无：提交以 bundle 交回，由 Hibernaut 推 |
 | 节点不在 | 等 `node_wait_seconds` 后失败 | 任务等节点（每 5 分钟重试），不算失败、不发卡 |
@@ -87,6 +87,7 @@ Hibernaut 的 SDE 角色列进 `[runner.sde] roles` 后，它的开发轮派到�
 3. 本机任务工作区的 HEAD 是节点的提交（节点上 `git -C <hb-* worktree> rev-parse HEAD` 相同）；评审在本机跑；交付时由 Hibernaut 推，`git ls-remote origin 'hb/*'` 才有该任务分支。
 4. PR 从同一条 `hb/*` 分支开，回复里有 `Developed on runner mm5`；合并后回复有 `Runner worktree: reclaimed on mm5`，节点上 `git -C ~/runner-worker/hibernaut worktree list` 不再有它。
 5. **断网再连**。在第二个任务开发时断开节点网络，或在节点上执行 `launchctl bootout gui/$(id -u)/com.hibernaut.runner-worker` 停掉服务。确认回复里有 `waiting for a runner node, retry in 300s`，任务等节点，不发卡、不记失败。断网的恢复网络，停服务的在节点上执行 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.hibernaut.runner-worker.plist` 启回服务。确认任务在下一次自动重试时（每 5 分钟一次）仍派到 `mm5`。
+6. **放弃后回收**。再派一单，等它的第一个开发轮在节点上跑完（或停在审批上），在 Hibernaut 主机上依次调 `hibernaut_close_session`、`hibernaut_abandon_delivery`。确认 Hibernaut 日志有 `[hibernaut] [node-reclaim] reclaimed <work_key> on mm5`，`hibernaut_list_workspaces` 的 `node_workspaces` 里没有它；节点上 `git -C ~/runner-worker/hibernaut worktree list` 不再有它的 `hb-*` 目录，`sqlite3 <state_dir>/runner_workspaces.db "select work_key, status from workspaces"` 里也没有它。节点工作区有没提交的改动时，Hibernaut 主机的项目检出里多一个 `refs/hb-abandoned/mm5/<分支>`（`git for-each-ref refs/hb-abandoned/mm5`）。节点离线时放弃，`node_workspaces` 里它是 `pending`、结果写 `runner_offline`；节点重连后被回收。
 
 ## 回退
 

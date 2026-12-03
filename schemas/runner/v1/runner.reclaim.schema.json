@@ -15,7 +15,8 @@
         "project_key": { "type": "string", "minLength": 1 },
         "owner_scope": { "type": "string", "minLength": 1 },
         "work_key": { "type": "string", "minLength": 1 },
-        "merged_head_sha": { "type": ["string", "null"] }
+        "merged_head_sha": { "type": ["string", "null"] },
+        "keep_leftovers": { "type": "boolean" }
       }
     },
     {
@@ -29,7 +30,10 @@
         "status": { "enum": ["reclaimed", "blocked", "not_found", "error"] },
         "reason": { "type": "string" },
         "blockers": { "type": "array", "items": { "type": "string" } },
-        "branch_kept": { "type": ["string", "null"] }
+        "branch_kept": { "type": ["string", "null"] },
+        "kept_head": { "type": "string" },
+        "bundle": { "type": "string" },
+        "runner_id": { "type": "string" }
       }
     }
   ]

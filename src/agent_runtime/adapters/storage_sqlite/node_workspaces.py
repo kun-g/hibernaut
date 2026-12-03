@@ -1,0 +1,109 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal, TypeAlias, cast
+
+from agent_runtime.adapters.storage_sqlite.db import SQLiteDatabase
+from agent_runtime.core.models import utc_now_iso
+
+NodeWorkspaceStatus: TypeAlias = Literal["active", "pending", "reclaimed"]
+
+_COLUMNS = ("owner_scope, work_key, project_key, runner_id, status, cause, result, kept_ref, attempts, created_at, "
+            "updated_at")
+
+
+@dataclass(frozen=True, slots=True)
+class NodeWorkspaceRecord:
+    owner_scope: str
+    work_key: str
+    project_key: str
+    runner_id: str
+    status: NodeWorkspaceStatus
+    # Why it is to go (who abandoned, stopped or closed the task), and what the last attempt said.
+    cause: str
+    result: str
+    kept_ref: str
+    attempts: int
+    created_at: str
+    updated_at: str
+
+
+class SQLiteNodeWorkspaceStore:
+    # work_key is the workspaces-table key the SDE sends the node, owner_scope the task's inbox ("-" without one).
+    def __init__(self, db: SQLiteDatabase) -> None:
+        self._db = db
+
+    @staticmethod
+    def _record(row: object) -> NodeWorkspaceRecord:
+        r = cast(dict[str, object], row)
+        return NodeWorkspaceRecord(
+            owner_scope=str(r["owner_scope"]), work_key=str(r["work_key"]), project_key=str(r["project_key"]),
+            runner_id=str(r["runner_id"]), status=cast(NodeWorkspaceStatus, str(r["status"])), cause=str(r["cause"]),
+            result=str(r["result"]), kept_ref=str(r["kept_ref"]), attempts=int(str(r["attempts"])),
+            created_at=str(r["created_at"]), updated_at=str(r["updated_at"]),
+        )
+
+    def note(self, *, owner_scope: str, work_key: str, project_key: str, runner_id: str = "") -> None:
+        # A development turn is going to a node, or came back from one: the task uses the worktree there again.
+        now = utc_now_iso()
+        with self._db.transaction() as conn:
+            conn.execute(
+                f"""
+                INSERT INTO node_workspaces ({_COLUMNS})
+                VALUES (?, ?, ?, ?, 'active', '', '', '', 0, ?, ?)
+                ON CONFLICT(owner_scope, work_key) DO UPDATE SET
+                    project_key = excluded.project_key,
+                    runner_id = CASE WHEN excluded.runner_id <> '' THEN excluded.runner_id ELSE runner_id END,
+                    status = 'active', cause = '', attempts = 0, updated_at = excluded.updated_at
+                """,
+                (owner_scope, work_key, project_key, runner_id, now, now),
+            )
+
+    def request(self, work_key: str, *, owner_scope: str | None, cause: str) -> int:
+        # The task ended: its worktree on a node is to be reclaimed. Returns how many rows were waiting for that.
+        scope = "" if owner_scope is None else " AND owner_scope = ?"
+        params: tuple[str, ...] = (cause, utc_now_iso(), work_key) + (() if owner_scope is None else (owner_scope,))
+        with self._db.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE node_workspaces SET status = 'pending', cause = ?, updated_at = ? "
+                f"WHERE work_key = ? AND status IN ('active', 'pending'){scope}",
+                params,
+            )
+            return cur.rowcount
+
+    def settle(
+        self, record: NodeWorkspaceRecord, *, reclaimed: bool, result: str, runner_id: str = "", kept_ref: str = "",
+    ) -> bool:
+        # Only while the row is as it was read: a turn that went to the node meanwhile made it active again.
+        status = "reclaimed" if reclaimed else record.status
+        with self._db.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE node_workspaces
+                SET status = ?, result = ?, attempts = attempts + 1, updated_at = ?,
+                    runner_id = CASE WHEN ? <> '' THEN ? ELSE runner_id END,
+                    kept_ref = CASE WHEN ? <> '' THEN ? ELSE kept_ref END
+                WHERE owner_scope = ? AND work_key = ? AND status = ?
+                """,
+                (status, result, utc_now_iso(), runner_id, runner_id, kept_ref, kept_ref, record.owner_scope,
+                 record.work_key, record.status),
+            )
+            return cur.rowcount == 1
+
+    def get(self, owner_scope: str, work_key: str) -> NodeWorkspaceRecord | None:
+        row = self._db.fetchone(f"SELECT {_COLUMNS} FROM node_workspaces WHERE owner_scope = ? AND work_key = ?",
+                                (owner_scope, work_key))
+        return self._record(row) if row is not None else None
+
+    def pending(self) -> list[NodeWorkspaceRecord]:
+        rows = self._db.fetchall(f"SELECT {_COLUMNS} FROM node_workspaces WHERE status = 'pending' ORDER BY updated_at")
+        return [self._record(r) for r in rows]
+
+    def unreclaimed(self) -> list[NodeWorkspaceRecord]:
+        rows = self._db.fetchall(
+            f"SELECT {_COLUMNS} FROM node_workspaces WHERE status <> 'reclaimed' ORDER BY created_at, work_key")
+        return [self._record(r) for r in rows]
+
+    def all(self) -> list[NodeWorkspaceRecord]:
+        rows = self._db.fetchall(f"SELECT {_COLUMNS} FROM node_workspaces ORDER BY created_at, work_key")
+        return [self._record(r) for r in rows]

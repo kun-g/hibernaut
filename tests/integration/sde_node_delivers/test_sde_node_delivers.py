@@ -37,6 +37,10 @@ class TestSDENodeDelivers(DeliveryCase):
                 sde = world.sde(world.remote(), delivery=self.delivery(auto_merge=True), reviewer=reviewer)
                 outcome = await sde.execute([task()], None, caps(AllowExcept()))
                 assert isinstance(outcome, Emit), outcome
+                # The node worktree is recorded while the task uses it and settled by the merge's reclaim.
+                [row] = world.node_workspaces.all()
+                assert (row.status, row.runner_id) == ("reclaimed", NODE), row
+                assert row.result.startswith("PR merged: "), row.result
                 return outcome
             finally:
                 await world.close()

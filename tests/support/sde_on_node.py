@@ -14,6 +14,7 @@ from agent_runtime.adapters.executor_cli.claude_code import ClaudeCodeProfile
 from agent_runtime.adapters.executor_cli.remote_dev import BashPolicy, RemoteDevelopment
 from agent_runtime.adapters.executor_cli.sde import SDEExecutor, SDEOptions
 from agent_runtime.adapters.storage_sqlite import SQLiteDatabase, SQLiteSessionStoreAdapter
+from agent_runtime.adapters.storage_sqlite.node_workspaces import SQLiteNodeWorkspaceStore
 from agent_runtime.adapters.storage_sqlite.tasks import SQLiteTaskMetadataStore
 from agent_runtime.adapters.storage_sqlite.workspaces import SQLiteWorkspaceStore
 from agent_runtime.core.models import Event, PermissionDecision, SessionRef, Suspend
@@ -190,6 +191,7 @@ class NodeWorld:
         self.agent: RunnerRelayAgent | None = None
         self.db = SQLiteDatabase(":memory:")
         self.workspaces = SQLiteWorkspaceStore(self.db)
+        self.node_workspaces = SQLiteNodeWorkspaceStore(self.db)
 
     def set_plan(self, *turns: dict[str, Any]) -> None:
         self.plan.write_text(json.dumps(list(turns)))
@@ -224,7 +226,7 @@ class NodeWorld:
 
     def remote(self, *, bash: BashPolicy = "policy", node_wait_seconds: float = 2.0) -> RemoteDevelopment:
         return RemoteDevelopment(runner=self.hub, executor_id="sde", project_key=PROJECT, timeout_seconds=60.0,
-                                 node_wait_seconds=node_wait_seconds, bash=bash)
+                                 node_wait_seconds=node_wait_seconds, bash=bash, ledger=self.node_workspaces)
 
     def sde(self, remote: RemoteDevelopment, delivery: PRDelivery | None = None,
             reviewer: PassingReviewer | None = None) -> SDEExecutor:
