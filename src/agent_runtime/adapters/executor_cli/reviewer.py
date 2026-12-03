@@ -27,6 +27,7 @@ from agent_runtime.adapters.executor_cli.process import task_work_key
 from agent_runtime.adapters.executor_cli.process import join_text, last_text, relayed_work_key, target_events
 from agent_runtime.adapters.executor_cli.quota import quota_hit
 from agent_runtime.adapters.executor_cli.review_scope import BASES, INTRODUCED, UNFIXED, ReviewScope
+from agent_runtime.adapters.executor_cli.role_spec import BUILTIN_ROLE_SPECS
 from agent_runtime.adapters.executor_cli.run_state import TurnSlot
 from agent_runtime.adapters.executor_cli.project_guidance import (
     GuidancePin,
@@ -50,19 +51,11 @@ from agent_runtime.core.models import (
 from agent_runtime.core.ports import RunCapabilities
 
 CODE_REVIEWER_ROLE = "code-reviewer"
+_SPEC = BUILTIN_ROLE_SPECS[CODE_REVIEWER_ROLE]
 # The permission tool every reviewer launch passes; coder_reviewer.launch is its old name.
-REVIEW_LAUNCH_TOOL = "code_reviewer.launch"
-_READ_ONLY_TOOLS = (
-    "Read",
-    "Grep",
-    "Glob",
-    "Bash(git diff:*)",
-    "Bash(git log:*)",
-    "Bash(git show:*)",
-    "Bash(git status:*)",
-    "Bash(git blame:*)",
-)
-_WRITE_TOOLS = ("Edit", "Write", "NotebookEdit", "MultiEdit")
+REVIEW_LAUNCH_TOOL = _SPEC.launch_tool
+_READ_ONLY_TOOLS = _SPEC.tools
+_WRITE_TOOLS = _SPEC.denied_tools
 _MAX_DIFF_CHARS = 200_000
 # A summary that says the review has not happened yet: a marker word first, or a verdict still to come. The bare word
 # "placeholder" elsewhere is real text (#33: "placeholder rules", #34: "the placeholder domain").
@@ -72,33 +65,8 @@ _PLACEHOLDER_SUMMARY = re.compile(
 )
 _REVIEW_TURN = "review"
 
-REVIEW_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "verdict": {"type": "string", "enum": ["pass", "changes_requested"]},
-        "summary": {"type": "string"},
-        "blocking": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "location": {"type": "string"},
-                    "trigger": {"type": "string"},
-                    "impact": {"type": "string"},
-                    "fix": {"type": "string"},
-                    "guidance_path": {"type": "string"},
-                    "guidance_clause": {"type": "string"},
-                    "basis": {"type": "string", "enum": list(BASES)},
-                    "previous_item": {"type": "integer"},
-                },
-                "required": ["location", "trigger", "impact"],
-            },
-        },
-        "notes": {"type": "array", "items": {"type": "string"}},
-        "developer_messages": {"type": "array", "items": {"type": "string"}},
-    },
-    "required": ["verdict", "summary", "blocking"],
-}
+# skills/code-reviewer/report.schema.json; its basis enum is review_scope.BASES.
+REVIEW_SCHEMA: dict[str, Any] = _SPEC.report
 
 _ROLE_ARGS = (
     "--no-session-persistence",

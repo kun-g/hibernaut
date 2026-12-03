@@ -1,0 +1,21 @@
+# The sde role as data: what it is told, which tools it gets, which permission tool every launch passes and the
+# report it hands back. Hibernaut's code runs the rest (review rounds, delivery) and holds the gates.
+description = "Software development engineer: implements a task in its own git worktree and commits it; Hibernaut reviews and delivers it."
+instructions = ["SKILL.md"]
+checkout = "worktree"
+interactive = true
+launch_tool = "sde.launch"
+report = "report.schema.json"
+tools = ["Read", "Grep", "Glob", "Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"]
+# Force-pushing rewrites shared branch history; a reviewer is its own task, never a subagent the developer starts.
+denied_tools = [
+  "Bash(git push --force*)",
+  "Bash(git push * --force*)",
+  "Bash(git push -f)",
+  "Bash(git push -f *)",
+  "Bash(git push * -f)",
+  "Bash(git push * -f *)",
+  "Bash(git push * +*)",
+  "Agent",
+  "Task",
+]

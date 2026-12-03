@@ -204,7 +204,9 @@ def _build_node_executors(
         if name not in hb_config.roles or hb_config.roles[name].sde is None:
             raise ValueError(f"hibernaut.roles: '{name}' must be a configured SDE executor")
     names = (*role_filter, *executor_filter) or hb_config.runner.autonomous.selected or tuple(
-        name for name, agent in hb_config.agents.items() if agent.role != STEWARD_ROLE
+        # A Steward needs the hub's state; a [roles] role runs only on the hub.
+        name for name, agent in hb_config.agents.items()
+        if agent.role != STEWARD_ROLE and (agent.role is None or hb_config.role_specs[agent.role].builtin)
     )
     for name in names:
         validate_node_executor(name, hb_config.agents)

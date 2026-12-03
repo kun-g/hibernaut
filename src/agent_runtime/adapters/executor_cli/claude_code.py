@@ -246,6 +246,7 @@ def parse_profile(
     credential_proxy_url: str,
     extra_keys: frozenset[str] = frozenset(),
     base_dir: Path | None = None,
+    default_skills: tuple[Path, ...] | None = None,
 ) -> ClaudeCodeProfile:
     where = f"executors.{name}"
     unknown = sorted(set(item) - PROFILE_KEYS - extra_keys - {"role"})
@@ -266,7 +267,7 @@ def parse_profile(
         timeout_seconds=float(item.get("timeout_seconds", defaults.timeout_seconds)),
         env=_str_env(where, item.get("env", {})),
         credential_proxy_url=credential_proxy_url,
-        skills=parse_skills(where, role, item.get("skills"), base_dir or Path.cwd()),
+        skills=parse_skills(where, role, item.get("skills"), base_dir or Path.cwd(), default=default_skills),
         quota_errors=parse_quota_errors(where, item.get("quota_errors")),
     )
 

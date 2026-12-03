@@ -42,10 +42,13 @@ def resolve_skill(where: str, role: str, entry: str, base_dir: Path) -> Path:
     return path
 
 
-def parse_skills(where: str, role: str, raw: object, base_dir: Path) -> tuple[Path, ...]:
-    # Relative entries resolve against the directory of the deployment file that declares them.
+def parse_skills(
+    where: str, role: str, raw: object, base_dir: Path, *, default: tuple[Path, ...] | None = None
+) -> tuple[Path, ...]:
+    # Relative entries resolve against the directory of the deployment file that declares them. default: the
+    # instructions of a role declared in [roles], used when the agent lists no skills.
     if raw is None:
-        return (builtin_skill(role),)
+        return default if default is not None else (builtin_skill(role),)
     items = cast(list[object], raw) if isinstance(raw, list) else None
     if items is None or not all(isinstance(s, str) and s.strip() for s in items):
         raise ValueError(f"{where}: skills must be a list of SKILL.md files or directories that contain one")
