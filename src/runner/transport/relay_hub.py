@@ -134,7 +134,9 @@ class RunnerRelayHub:
         self._affinity = affinity
         self._registry = registry or NodeRegistry()
         for caps in affinity.known_nodes():
-            self._registry.remember(caps)
+            # A node taken off [runner.nodes] could not connect again: it is no one to wait for.
+            if not self._nodes or caps.runner_id in self._nodes:
+                self._registry.remember(caps)
         self._router = RunnerRouter(self._registry, self._affinity)
         self._path = path
         self._auth_timeout = auth_timeout_seconds

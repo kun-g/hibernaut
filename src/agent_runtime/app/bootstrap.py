@@ -53,7 +53,7 @@ from agent_runtime.app.config import (
     runner_driver,
 )
 from agent_runtime.core.models import Event, SessionRef
-from agent_runtime.core.ports import ChannelPort, RunCapabilities
+from agent_runtime.core.ports import ChannelPort, ExecutorPort, RunCapabilities
 from agent_runtime.engine import (
     AgentWorker,
     EventHandler,
@@ -231,7 +231,7 @@ class RunnerHandle:
 
     def autonomous_bridge(
         self, executor_id: str, project: ProjectConfig, *, interactive: bool = False, legacy: PreviousOwner | None = None,
-        readonly: bool = False, portable: bool = False,
+        local: ExecutorPort | None = None, readonly: bool = False, portable: bool = False,
         work_key_for: Callable[[Sequence[Event], SessionRef | None], str] = task_work_key,
         reclaimer: NodeWorkspaceReclaimer | None = None,
     ) -> AutonomousRunnerBridge | None:
@@ -243,7 +243,7 @@ class RunnerHandle:
             executor_id=executor_id,
             project_key=project.name,
             on_workspace_finished=reclaimer.finished if reclaimer else None,
-            legacy=legacy, readonly=readonly, portable=portable, work_key_for=work_key_for,
+            legacy=legacy, local=local, readonly=readonly, portable=portable, work_key_for=work_key_for,
             thin=self.remote_development(project, resume=True) if legacy is not None else None,
             timeout_seconds=auto.timeout_seconds,
             node_wait_seconds=self._link.node_wait_seconds,

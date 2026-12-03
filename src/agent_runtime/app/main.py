@@ -1732,7 +1732,7 @@ def build_daemon_from_config(
                     role = config.roles.get(name)
                     template = config.executors.get(name)
                     bridge = daemon.runner.autonomous_bridge(
-                        name, proj, legacy=local if isinstance(local, PreviousOwner) else None,
+                        name, proj, local=local, legacy=local if isinstance(local, PreviousOwner) else None,
                         interactive=role.interactive if role else bool(template and template.orca_agent
                                                                        and proj.worktree_backend == "orca"),
                         reclaimer=daemon.node_reclaimer, readonly=name in config.workspace_free,

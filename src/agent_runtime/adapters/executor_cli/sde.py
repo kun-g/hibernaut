@@ -677,20 +677,13 @@ class SDEExecutor:
         return executor
 
     def handover(self, session: SessionRef) -> str:
-        state = _State.load(session.checkpoint)
-        work_key = (state.work_key if state is not None else "") or session.work_key or session.correlation_key or ""
+        work_key = session.work_key or session.correlation_key or ""
         record = (self._worktrees.workspace_record(self._worktrees.workspace_key(session.inbox_id, work_key))
                   if work_key else None)
-        workdir = state.workdir if state is not None else (record.workdir if record is not None else "")
-        lines: list[str] = []
-        if workdir:
-            branch = f" on branch {record.branch}" if record is not None and record.branch else ""
-            lines.append(f"Its work was in {workdir}{branch} on the control host. That worktree stays there: only "
-                         "what was pushed to the remote reaches you (look for the branch with git ls-remote).")
-        if state is not None:
-            lines.append(f"It stopped at the {state.stage} stage" + (f": {state.reason}" if state.reason else "."))
-            lines.append(f"The task as it stood:\n{state.requirements}")
-        return "\n\n".join(lines)
+        if record is None:
+            return ""
+        return (f"Its work was in {record.workdir} on branch {record.branch} on the control host. That worktree stays "
+                "there: only what was pushed to the remote reaches you (look for the branch with git ls-remote).")
 
     async def execute(
         self,

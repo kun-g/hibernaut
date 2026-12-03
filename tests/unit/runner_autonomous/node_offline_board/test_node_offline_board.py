@@ -67,8 +67,8 @@ async def _exercise(tmp_path, restarted):
 
 
 @pytest.mark.parametrize(("checkpoint", "label"), [
-    ({"offline_nodes": ["mbp-auto"], "busy_nodes": ["codex-lab-auto"]}, "等 mbp-auto 上线或等 codex-lab-auto 空出槽位"),
-    ({"busy_nodes": ["mbp-auto"]}, "等 mbp-auto 空出槽位"),
+    ({"offline_nodes": ["mbp-auto"], "busy_nodes": ["codex-lab-auto"]}, "等 mbp-auto 上线或等 codex-lab-auto 忙完"),
+    ({"busy_nodes": ["mbp-auto"]}, "等 mbp-auto 忙完"),
     ({}, "等能跑 sde 的节点上线"),
 ])
 def test_wait_label_says_what_the_task_waits_for(checkpoint, label):
@@ -78,3 +78,59 @@ def test_wait_label_says_what_the_task_waits_for(checkpoint, label):
 def test_other_suspensions_keep_the_approval_label():
     assert node_wait_label({"kind": "autonomous_checkpoint", "waiting_node": False}, "sde") == ""
     assert node_wait_label({"sde": {"stage": "needs_input"}}, "sde") == ""
+
+
+def _router(tmp_path, *nodes):
+    from runner.registry import NodeRegistry, RunnerRouter
+
+    registry = NodeRegistry()
+    for runner_id, online, executors in nodes:
+        daemon = AutonomousNodeDaemon(runner_id=runner_id, max_concurrent=1,
+                                      executors_by_project={"demo": {name: NodeSDE() for name in executors}})
+        registry.register(runner_id, registry.next_epoch(runner_id), daemon.capabilities_sync())
+        if not online:
+            registry.mark_offline(runner_id, 1)
+        daemon.close()
+    return RunnerRouter(registry, WorkspaceAffinityStore(tmp_path / "router.db"))
+
+
+def test_a_node_that_refused_for_lack_of_a_slot_is_the_one_to_wait_for(tmp_path):
+    from runner.registry import NoEligibleRunnerError
+    from tests.support.autonomous_runner import autonomous_request
+
+    router = _router(tmp_path, ("mbp-auto", True, ["sde"]), ("mm5-auto", False, ["sde"]), ("codex-lab-auto", True, ["gpt"]))
+    with pytest.raises(NoEligibleRunnerError) as caught:
+        router.select_node(autonomous_request(), exclude={"mbp-auto"})
+    assert (caught.value.offline, caught.value.busy) == (("mm5-auto",), ("mbp-auto",))
+
+
+def test_a_pinned_node_that_no_longer_serves_the_executor_is_not_called_busy(tmp_path):
+    from dataclasses import replace
+
+    from runner.protocol import PINNED_RUNNER_KEY
+    from runner.registry import NoEligibleRunnerError
+    from tests.support.autonomous_runner import autonomous_request
+
+    router = _router(tmp_path, ("mbp-auto", True, ["gpt"]))
+    req = autonomous_request()
+    req = replace(req, metadata={**req.metadata, PINNED_RUNNER_KEY: "mbp-auto"})
+    with pytest.raises(NoEligibleRunnerError) as caught:
+        router.select_node(req)
+    assert (caught.value.offline, caught.value.busy) == ((), ())
+
+
+def test_a_node_taken_off_the_config_is_not_waited_for_after_a_restart(tmp_path):
+    from runner.transport.relay_hub import RelayNode
+
+    affinity = WorkspaceAffinityStore(tmp_path / "aff.db")
+    for runner_id in ("mbp-auto", "retired-auto"):
+        daemon = AutonomousNodeDaemon(runner_id=runner_id, max_concurrent=1, executors_by_project={"demo": {"sde": NodeSDE()}})
+        affinity.remember_node(daemon.capabilities_sync())
+        daemon.close()
+    hub = RunnerRelayHub(affinity=affinity, nodes={"mbp-auto": RelayNode(token="t-mbp")})
+    try:
+        assert [rec.runner_id for rec in hub.registry.list_all()] == ["mbp-auto"]
+        assert not hub.registry.list_online()
+    finally:
+        asyncio.run(hub.stop())
+        affinity.close()

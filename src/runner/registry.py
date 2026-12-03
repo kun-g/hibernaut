@@ -324,8 +324,10 @@ class RunnerRouter:
             ):
                 return pinned
             online = rec is not None and rec.online
+            # Online but unable to take it at all (reconfigured) is neither: no wait would help.
+            busy = online and rec is not None and self._matches(rec, req)
             raise NoEligibleRunnerError(f"run is pinned to runner {pinned!r}, which cannot take it now",
-                                        offline=() if online else (pinned,), busy=(pinned,) if online else ())
+                                        offline=() if online else (pinned,), busy=(pinned,) if busy else ())
         bound = self._affinity.lookup(
             namespace=req.namespace,
             project_key=req.project_key,
@@ -348,7 +350,8 @@ class RunnerRouter:
             if rec.runner_id not in excluded and self._matches(rec, req) and rec.effective_available > 0
         ]
         if not candidates:
-            able = [rec for rec in self._registry.list_all() if rec.runner_id not in excluded and self._matches(rec, req)]
+            # Excluded ones included: a node that just refused for lack of a slot is the one to wait for.
+            able = [rec for rec in self._registry.list_all() if self._matches(rec, req)]
             raise NoEligibleRunnerError(
                 f"no online runner matches project={req.project_key!r} executor={req.executor_id!r} interactive={req.interactive}",
                 offline=[rec.runner_id for rec in able if not rec.online],

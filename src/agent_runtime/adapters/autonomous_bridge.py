@@ -88,13 +88,11 @@ def _answers(events: Sequence[Event], request_id: str | None) -> list[Event]:
 class PreviousOwner(Protocol):
     def owns_checkpoint(self, checkpoint: str | None) -> bool: ...
     def previous_owner(self, session: SessionRef, thin: Any) -> ExecutorPort: ...
-    # What a node needs to know about a task this host's session began: where its work was and where it stopped.
+    # What a node needs to know about a finished task this host's session ran: where its work was.
     def handover(self, session: SessionRef) -> str: ...
 
 
 def _handover_event(events: Sequence[Event], session: SessionRef, executor_id: str, details: str) -> Event:
-    answered = [e for e in events if session.pending_request_id
-                and e.payload.get("approval_request_id") == session.pending_request_id and "approved" in e.payload]
     lines = [
         "## Moved from the control host",
         f"This task began in a {executor_id} session on the control host"
@@ -105,9 +103,6 @@ def _handover_event(events: Sequence[Event], session: SessionRef, executor_id: s
     ]
     if details:
         lines.append(details)
-    if answered:
-        verdict = "approved" if all(e.payload.get("approved") is True for e in answered) else "declined"
-        lines.append(f"A person has since {verdict} the request it was waiting on ({session.pending_request_id}).")
     first = events[0]
     return Event(inbox_id=first.inbox_id, source=HANDOVER_SOURCE, external_id=f"handover:{session.session_id}",
                  payload={"text": "\n\n".join(lines)}, session_id=session.session_id,
@@ -131,6 +126,7 @@ class AutonomousRunnerBridge:
         readonly: bool = False,
         portable: bool = False,
         work_key_for: Callable[[Sequence[Event], SessionRef | None], str] = task_work_key,
+        local: ExecutorPort | None = None,
         legacy: PreviousOwner | None = None,
         thin: Any = None,
     ) -> None:
@@ -147,6 +143,7 @@ class AutonomousRunnerBridge:
         self._readonly = readonly
         self._portable = portable
         self._work_key_for = work_key_for
+        self._local = local
         self._legacy = legacy
         self._thin = thin
         self._spent: set[str] = set()
@@ -154,14 +151,6 @@ class AutonomousRunnerBridge:
     @property
     def executor_id(self) -> str:
         return self._executor_id
-
-    def _writable_node_owner(self, session: SessionRef) -> ExecutorPort | None:
-        # A session whose development turns ran on a writable node ([runner.sde]) keeps its review and delivery here;
-        # None for a session this host ran itself.
-        if self._legacy is None:
-            return None
-        owner = self._legacy.previous_owner(session, self._thin)
-        return None if cast(object, owner) is self._legacy else owner
 
     async def execute(
         self,
@@ -191,15 +180,21 @@ class AutonomousRunnerBridge:
             native = session.executor_session_id or ""
             if not session.checkpoint and native.startswith("autonomous:"):
                 session = replace(session, executor_session_id=native.removeprefix("autonomous:"))
-            elif (owner := self._writable_node_owner(session)) is not None:
-                return await owner.execute(events, session, caps)
-            else:
-                # A session this host began before the executor moved to nodes. The host no longer runs it, so the
-                # task goes on in a new session on a node, told what the old one left behind.
+            elif not session.checkpoint:
+                # A finished task this host ran before the executor moved to nodes: the host no longer runs it, so
+                # the next message goes on in a new session on a node, told what the old one left behind.
                 details = self._legacy.handover(session) if self._legacy is not None else ""
                 handover = _handover_event(events, session, self._executor_id, details)
-                session = replace(session, executor_session_id=None, checkpoint=None, pending_request_id=None,
-                                  status="active")
+                session = replace(session, executor_session_id=None, pending_request_id=None, status="active")
+            elif self._legacy is not None:
+                # A task suspended mid-way keeps its owner, which knows what the open request and stage mean: delivery
+                # and decisions stay on this host, development turns of a writable node go back to it.
+                return await self._legacy.previous_owner(session, self._thin).execute(events, session, caps)
+            elif self._local is not None:
+                return await self._local.execute(events, session, caps)
+            else:
+                return Emit(messages=("Original session owner unavailable",), status="failed",
+                            session_id=session.session_id)
         work_key = checkpoint.work_key if checkpoint else self._work_key_for(events, session)
 
         pinned_runner: str | None = None
@@ -390,7 +385,9 @@ class AutonomousRunnerBridge:
             )
 
         native = _tag_runner_suffix(outcome.executor_session_id, res.runner_id)
-        owned_native = f"autonomous:{native}" if native else None
+        # After a handover "" records that nodes own the session even without a continuation, so the host's old
+        # CLI session ID is not kept in its place.
+        owned_native = f"autonomous:{native}" if native else ("" if handover is not None else None)
         if isinstance(outcome, Emit):
             should_reclaim = outcome.close_session or (
                 outcome.delivery is not None and outcome.delivery.state in ("merged", "abandoned")

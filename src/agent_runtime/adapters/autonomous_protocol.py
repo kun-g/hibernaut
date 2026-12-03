@@ -52,7 +52,8 @@ class AutonomousCheckpoint:
     deferred_id: str | None = None
     waiting_node: bool = False
     pending_events: tuple[Event, ...] = ()
-    # While waiting_node: the nodes able to take the run that were away, and those that were online but full.
+    # While waiting_node: the nodes able to take the run that were away, and those online but busy (no free slot, or
+    # the task's worktree in use).
     offline_nodes: tuple[str, ...] = ()
     busy_nodes: tuple[str, ...] = ()
 

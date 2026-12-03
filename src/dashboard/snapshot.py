@@ -91,7 +91,7 @@ def node_wait_label(checkpoint: dict[str, Any], executor_id: str | None) -> str:
         return ""
     offline = [str(n) for n in cast(list[Any], checkpoint.get("offline_nodes") or []) if n]
     busy = [str(n) for n in cast(list[Any], checkpoint.get("busy_nodes") or []) if n]
-    parts = ([f"等 {'、'.join(offline)} 上线"] if offline else []) + ([f"等 {'、'.join(busy)} 空出槽位"] if busy else [])
+    parts = ([f"等 {'、'.join(offline)} 上线"] if offline else []) + ([f"等 {'、'.join(busy)} 忙完"] if busy else [])
     if parts:
         return "或".join(parts)
     return f"等能跑 {executor_id} 的节点上线" if executor_id else "等节点上线"
