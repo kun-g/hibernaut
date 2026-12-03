@@ -5,12 +5,13 @@ import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
 from agent_runtime.adapters.delivery import DeliveryRecord
 from agent_runtime.adapters.executor_cli.reclaim_sweep import SweepTarget
-from agent_runtime.adapters.executor_cli.sde import escalation
+from agent_runtime.adapters.executor_cli.sde import escalation, unattended
 from agent_runtime.adapters.executor_cli.worktree import CommandRunner, _default_runner  # pyright: ignore[reportPrivateUsage]
 from agent_runtime.adapters.storage_sqlite.deliveries import SQLiteDeliveryStore
 from agent_runtime.adapters.storage_sqlite.workspaces import SQLiteWorkspaceStore, WorkspaceRecord
@@ -21,6 +22,9 @@ LOOK_AROUND_ACTOR = "look-around"
 _DRIVE = re.compile(r"gdrive:([A-Za-z0-9_-]+)")
 _ISSUE = re.compile(r"(?<![\w-])github:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)")
 _PR_URL = re.compile(r"^https?://[^/\s]+/([^/\s]+/[^/\s]+)/pull/\d+")
+# An approval younger than this is left to its card, as is one whose card has not reached the person yet (held for
+# the digest or paced by Switchboard): handing it over then would put it before both.
+_HANDOVER_AFTER_SECONDS = 3600
 # Shown per worktree when it is left to a person: enough to recognise the work, not a full log.
 _SHOWN_COMMITS = 5
 
@@ -106,6 +110,13 @@ class LookAroundTriage:
         # (MCP tool name, arguments) -> its structured result.
         call: Callable[[str, dict[str, Any]], dict[str, Any]],
         runner: CommandRunner = _default_runner,
+        # (suspended session, brief, question) -> the dispatcher inbox the approval went to, and "sent" now, "queued"
+        # there already, or "answered" before; None when the task has no dispatcher. Without it approvals are only
+        # reported once escalated.
+        consult: Callable[[SessionRef, str, str], tuple[str, str] | None] | None = None,
+        # request id -> the latest approval card for it, and whether it is done travelling (not pending).
+        card: Callable[[str], tuple[str, bool] | None] = lambda _request: None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._workspaces = workspaces
         self._deliveries = deliveries
@@ -114,6 +125,9 @@ class LookAroundTriage:
         self._activity = activity
         self._call = call
         self._runner = runner
+        self._consult = consult
+        self._card = card
+        self._clock = clock
 
     def run(self) -> TriageResult:
         found = _Round()
@@ -125,6 +139,7 @@ class LookAroundTriage:
                 _log.exception("Look-around triage failed for %s", record.work_key)
                 found.notes.append(f"{Path(record.workdir).name}：检查出错（{exc}），没有处理")
         found.decisions += self._escalated()
+        self._unattended(found)
         found.notes += self._waiting_on_nodes()
         return TriageResult(tuple(found.handled), tuple(found.decisions), tuple(found.notes))
 
@@ -153,6 +168,46 @@ class LookAroundTriage:
             asked.append(ForDecision(f"{found['title'] or session.work_key}（审批 {session.pending_request_id}）",
                                      f"{tried[:300]}（在审批卡上批准或拒绝）", found["recommendation"] or "见审批卡"))
         return asked
+
+    def _unattended(self, found: _Round) -> None:
+        # Approvals a person was shown that no dispatcher has taken up (issue #210 only routed new ones): each goes
+        # to its dispatcher now, through the same consultation a new one gets; one with none is the person's.
+        if self._consult is None:
+            return
+        for session in self._sessions.list_sessions(status="suspended"):
+            request = session.pending_request_id
+            waiting = unattended(session.checkpoint) if request else None
+            if request is None or waiting is None:
+                continue
+            waited = self._waited(session.updated_at)
+            if waited is not None and waited < _HANDOVER_AFTER_SECONDS:
+                continue
+            card = self._card(request)
+            if card is not None and not card[1]:
+                continue
+            task = f"{waiting['title'] or session.work_key}（审批 {request}，等了 {_age(waited)}）"
+            try:
+                sent = self._consult(session, waiting["brief"], card[0] if card is not None else waiting["why"])
+            except Exception as exc:  # noqa: BLE001
+                _log.exception("Look-around could not hand %s to a dispatcher", request)
+                sent, failed = None, f"交给派活方时出错（{exc}）"
+            else:
+                failed = "没有派活方接得住"
+            if sent is None or sent[1] == "answered":
+                # One consulted when it suspended had no card; the host sends one along with this answer.
+                why = f"{sent[0]} 已经处理过，审批仍挂着" if sent is not None else failed
+                found.decisions.append(ForDecision(task, f"{why}：{waiting['why'][:300]}（在审批卡上批准或拒绝）",
+                                                   waiting["recommendation"] or "见审批卡"))
+            elif sent[1] == "queued":
+                found.notes.append(f"{task}：咨询还在 {sent[0]} 处理中")
+            else:
+                found.notes.append(f"{task}：没经过派活方，已交给 {sent[0]} 处理")
+
+    def _waited(self, updated_at: str) -> float | None:
+        try:
+            return (self._clock() - datetime.fromisoformat(updated_at)).total_seconds()
+        except (TypeError, ValueError):
+            return None
 
     def _triage(self, record: WorkspaceRecord, found: _Round) -> None:
         target = self._target_for(record)
@@ -291,3 +346,9 @@ def _ask(label: str, changes: list[str], evidence: tuple[str, ...]) -> ForDecisi
     else:
         advice = "保留并继续交付：这些改动还没进 main，也没有找到同一任务已合并的 PR。"
     return ForDecision(label, question, advice)
+
+
+def _age(seconds: float | None) -> str:
+    if seconds is None:
+        return "不知多久"
+    return f"{seconds / 86400:.0f} 天" if seconds >= 86400 else f"{seconds / 3600:.0f} 小时"
