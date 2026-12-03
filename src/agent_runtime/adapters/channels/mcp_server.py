@@ -128,7 +128,8 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "worktree has uncommitted changes. Records the reason, actor and HEAD; never pushes or touches the remote. "
         "The reclaim then keeps that HEAD in refs/hb-abandoned/<branch>. A worktree of the task on a writable "
         "node is reclaimed too (at once, or when the node reconnects); what only the node had is kept in "
-        "refs/hb-abandoned/<node>/<branch>.",
+        "refs/hb-abandoned/<node>/<branch>. For an autonomous write workspace the hub closes the task and queues "
+        "reclaim on its node. An active writer or reader delays removal until the lease is released.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -599,6 +600,19 @@ class MCPServerAdapter:
             raise ValueError("delivery records are not attached to MCPServerAdapter")
         work_key = str(args["work_key"])
         actor = str(args.get("actor") or "").strip() or ("mcp (remote)" if remote else "mcp")
+        reason = str(args["reason"]).strip()
+        if self._node_reclaim is not None and reason:
+            owners = [r for r in self._node_reclaim.unreclaimed() if r.work_key == work_key and r.routed_work_key]
+            if len(owners) > 1:
+                return {"abandoned": False, "reason": "ambiguous workspace; close its session by ID"}
+            if owners:
+                row = owners[0]
+                self._node_reclaim.request(work_key, owner_scope=row.owner_scope,
+                                           cause=f"delivery abandoned by {actor}: {reason}")
+                for sid in self._sessions.list_active_by_work_key(row.routed_work_key or work_key, row.owner_scope):
+                    self._close_session(sid)
+                return {"abandoned": True, "reason": f"abandoned by {actor}: {reason}; queued for node reclaim",
+                        "head": "", "workdir": None}
         res = abandon_delivery(work_key, reason=str(args["reason"]), actor=actor,
                                manager=self._manager_for(None, work_key), deliveries=self._deliveries,
                                activity=self._usage.activity)

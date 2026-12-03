@@ -17,6 +17,7 @@ from typing import Any, Final, cast
 from urllib.parse import urlsplit
 
 from agent_runtime.adapters.autonomous_node import AutonomousNodeDaemon, notice_run_id
+from agent_runtime.adapters.autonomous_reclaim import ManagedNodeWorkspaces
 from agent_runtime.adapters.delivery.pr_delivery import PRDelivery
 from agent_runtime.adapters.executor_cli.cli_reviewer import CLIReviewer
 from agent_runtime.adapters.executor_cli.executor import DEFAULT_CLI_TEMPLATES
@@ -198,7 +199,7 @@ def _build_node_executors(
     project_filter: tuple[str, ...],
     role_filter: tuple[str, ...],
     executor_filter: tuple[str, ...] = (),
-) -> tuple[dict[str, dict[str, ExecutorPort]], SQLiteDatabase]:
+) -> tuple[dict[str, dict[str, ExecutorPort]], SQLiteDatabase, ManagedNodeWorkspaces]:
     for name in role_filter:
         if name not in hb_config.roles or hb_config.roles[name].sde is None:
             raise ValueError(f"hibernaut.roles: '{name}' must be a configured SDE executor")
@@ -211,6 +212,7 @@ def _build_node_executors(
         raise ValueError(f"unknown autonomous projects: {', '.join(sorted(unknown))}")
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     db = SQLiteDatabase(state_dir / "node_runtime.db")
+    managed = ManagedNodeWorkspaces(db)
     workspaces = SQLiteWorkspaceStore(db)
     sessions = SQLiteSessionStoreAdapter(db)
     tasks = SQLiteTaskMetadataStore(db)
@@ -309,12 +311,12 @@ def _build_node_executors(
                 )
         if names:
             executors_by_project[proj.name] = node_project_executors(
-                hb_config, proj, names, roles=proj_execs, worktrees=wt_mgr, visible=terminal_runner,
+                hb_config, proj, names, roles=proj_execs, worktrees=wt_mgr, visible=terminal_runner, managed=managed,
             )
 
     if not executors_by_project:
         raise ValueError("no autonomous executors matched the configured projects and roles")
-    return executors_by_project, db
+    return executors_by_project, db, managed
 
 
 def _lock_state_dir(state_dir: Path) -> int:
@@ -330,7 +332,7 @@ def _lock_state_dir(state_dir: Path) -> int:
 
 def _build_daemon(config: AutonomousNodeServiceConfig) -> tuple[AutonomousNodeDaemon, SQLiteDatabase]:
     hb_config = load_config(config.hibernaut_config_path)
-    executors_by_project, db = _build_node_executors(
+    executors_by_project, db, managed = _build_node_executors(
         hb_config,
         state_dir=config.state_dir,
         project_filter=config.projects,
@@ -342,7 +344,7 @@ def _build_daemon(config: AutonomousNodeServiceConfig) -> tuple[AutonomousNodeDa
         executors_by_project=executors_by_project, workspace_free=hb_config.workspace_free,
         worktree_backend=config.worktree_backend,
         interactive_surface=config.interactive_surface,
-        labels=config.labels,
+        labels=config.labels, reclaim_handler=managed.reclaim,
         state_dir=config.state_dir,
     )
     return daemon, db

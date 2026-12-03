@@ -225,11 +225,15 @@ class RunnerHandle:
         # Work held back for a node that was away goes out when it connects.
         if isinstance(self._port, RunnerRelayHub):
             self._port.on_node_online = reclaimer.node_online
+            self._port.on_run_finished = reclaimer.wake
+            self._port.on_workspace_write = reclaimer.register_write
+            self._port.on_ready_workspaces = reclaimer.restore
 
     def autonomous_bridge(
         self, executor_id: str, project: ProjectConfig, *, interactive: bool = False, legacy: PreviousOwner | None = None,
         local: ExecutorPort | None = None, readonly: bool = False, portable: bool = False,
         work_key_for: Callable[[Sequence[Event], SessionRef | None], str] = task_work_key,
+        reclaimer: NodeWorkspaceReclaimer | None = None,
     ) -> AutonomousRunnerBridge | None:
         if not self._nodes or executor_id not in self._link.autonomous.selected:
             return None
@@ -238,6 +242,7 @@ class RunnerHandle:
             runner=self._port,
             executor_id=executor_id,
             project_key=project.name,
+            on_workspace_finished=reclaimer.finished if reclaimer else None,
             legacy=legacy, local=local, readonly=readonly, portable=portable, work_key_for=work_key_for,
             thin=self.remote_development(project, resume=True) if legacy is not None else None,
             timeout_seconds=auto.timeout_seconds,

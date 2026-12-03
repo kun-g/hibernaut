@@ -8,7 +8,7 @@ import ssl
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from typing import Any, cast
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 
 from runner.bundle_retention import RecentBundles
 from runner.protocol import (
@@ -125,6 +125,9 @@ class RunnerRelayHub:
         self.notice_sink: Callable[[str, str, dict[str, Any], dict[str, Any]], None] | None = None
         # Told the runner_id of each node that connects (and reconciles its workspaces), so work held back while it was
         # away is sent now.
+        self.on_ready_workspaces: Callable[[RunnerCapabilities, Sequence[Mapping[str, str]]], None] | None = None
+        self.on_workspace_write: Callable[[RunRequest, str], None] | None = None
+        self.on_run_finished: Callable[[], None] | None = None
         self.on_node_online: Callable[[str], None] | None = None
         self._admit = admit
         self._token = shared_token
@@ -175,7 +178,14 @@ class RunnerRelayHub:
         epoch = self._registry.next_epoch(caps.runner_id)
         self._local_daemons[caps.runner_id] = (epoch, daemon)
         self._registry.register(caps.runner_id, epoch, caps)
-        self._affinity.reconcile_runner(caps.runner_id, daemon.worktrees.list_ready_work_keys())
+        self._reconcile(caps, daemon.worktrees.list_ready_work_keys())
+        if self.on_node_online is not None:
+            self.on_node_online(caps.runner_id)
+
+    def _reconcile(self, caps: RunnerCapabilities, ready: Sequence[Mapping[str, str]]) -> None:
+        self._affinity.reconcile_runner(caps.runner_id, ready)
+        if self.on_ready_workspaces is not None:
+            self.on_ready_workspaces(caps, ready)
 
     def refresh_local_node(self, runner_id: str) -> None:
         epoch, daemon = self._local_daemons[runner_id]
@@ -283,12 +293,14 @@ class RunnerRelayHub:
             self._registry.release_slot(runner_id)
             if runner_id in self._local_daemons:
                 self.refresh_local_node(runner_id)
+            if self.on_run_finished is not None and not req.remote_readonly_ok:
+                self.on_run_finished()
 
-    async def _enter_dispatch_gate(self, req: RunRequest) -> _DispatchGate | None:
+    async def _enter_dispatch_gate(self, req: RunRequest | ReclaimRequest) -> _DispatchGate | None:
         # Writes to one workspace are dispatched one at a time, up to the node's acknowledgement: while a claim is
         # unconfirmed nobody else may lean on it, so a rejection proves that no request on that node uses the
         # workspace and the claim can be released.
-        if req.readonly:
+        if isinstance(req, RunRequest) and req.readonly:
             return None
         key = (req.namespace, req.project_key, req.owner_scope, req.work_key)
         gate = self._dispatch_gates.get(key)
@@ -302,7 +314,7 @@ class RunnerRelayHub:
             raise
         return gate
 
-    def _leave_dispatch_gate(self, req: RunRequest, gate: _DispatchGate | None) -> None:
+    def _leave_dispatch_gate(self, req: RunRequest | ReclaimRequest, gate: _DispatchGate | None) -> None:
         if gate is None:
             return
         gate.lock.release()
@@ -409,6 +421,12 @@ class RunnerRelayHub:
             return runner_id, res_fut
 
     def _claim_workspace(self, req: RunRequest, runner_id: str) -> bool:
+        if self.on_workspace_write is not None:
+            try:
+                self.on_workspace_write(req, runner_id)
+            except Exception:
+                self._registry.release_slot(runner_id)
+                raise
         if self._affinity.lookup(
             namespace=req.namespace,
             project_key=req.project_key,
@@ -502,6 +520,20 @@ class RunnerRelayHub:
                 reason="no affinity binding found for work_key",
                 blockers=(),
             )
+        return await self._reclaim_on_node(req, runner_id, caller_id=caller_id)
+
+    async def reclaim_pending(self, req: ReclaimRequest, runner_id: str, *, still_pending: Callable[[], bool]) -> ReclaimResult:
+        # A new dispatch can reopen a row while a sweep is working through its list. Recheck under its dispatch lock.
+        gate = await self._enter_dispatch_gate(req)
+        try:
+            if not still_pending():
+                return ReclaimResult(reclaimed=False, status="blocked", reason="task reopened or reclaim superseded")
+            return await self._reclaim_on_node(req, runner_id, caller_id="hibernaut")
+        finally:
+            self._leave_dispatch_gate(req, gate)
+
+    async def _reclaim_on_node(self, req: ReclaimRequest, runner_id: str, *, caller_id: str) -> ReclaimResult:
+        # A retry after a lost result can still ask the original owner after its hello dropped the binding.
         local_entry = self._local_daemons.get(runner_id)
         if local_entry is not None:
             result = await local_entry[1].reclaim_workspace(req, caller_id=caller_id)
@@ -524,12 +556,12 @@ class RunnerRelayHub:
             )
             result = ReclaimResult.from_dict(cast(Mapping[str, Any], resp["result"]))
         result = replace(result, runner_id=runner_id)
-        if result.reclaimed:
+        if result.reclaimed or result.status == "not_found":
             self._affinity.unbind(
                 namespace=req.namespace,
                 project_key=req.project_key,
                 owner_scope=req.owner_scope,
-                work_key=req.work_key,
+                work_key=req.work_key, runner_id=runner_id,
             )
         return result
 
@@ -612,7 +644,7 @@ class RunnerRelayHub:
             self._registry.register(runner_id, epoch, caps)
             ready_keys = hello.get("ready_work_keys")
             if isinstance(ready_keys, list):
-                self._affinity.reconcile_runner(runner_id, cast(list[Mapping[str, str]], ready_keys))
+                self._reconcile(caps, cast(list[Mapping[str, str]], ready_keys))
 
             await self._send(
                 conn,

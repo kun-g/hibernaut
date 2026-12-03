@@ -124,7 +124,7 @@ def isolated_sde(root):
     raw["projects"]["demo"].update(inbox_id=["demo:main", "demo:task-[0-9]+"], checkout=str(checkout),
                                    worktree_backend="git", terminal_backend="none")
     raw["executors"]["sde"]["interactive"] = False
-    executors, db = _build_node_executors(parse_config(raw), state_dir=root / "state", project_filter=(), role_filter=())
+    executors, db, _ = _build_node_executors(parse_config(raw), state_dir=root / "state", project_filter=(), role_filter=())
     return executors["demo"]["sde"], db
 
 

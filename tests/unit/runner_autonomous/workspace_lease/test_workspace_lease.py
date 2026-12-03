@@ -21,7 +21,8 @@ async def _exercise():
             await asyncio.to_thread(finish.wait, 5)
             return Silent()
 
-    def reclaim(req):
+    def reclaim(req, registered):
+        assert registered
         reclaiming.set()
         release.wait(5)
         return ReclaimResult(reclaimed=False, status="blocked", reason="unmerged work")

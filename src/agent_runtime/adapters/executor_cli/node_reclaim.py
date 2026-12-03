@@ -11,13 +11,15 @@ import os
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from agent_runtime.adapters.delivery.pr_delivery import remote_env
 from agent_runtime.adapters.storage_sqlite.node_workspaces import NodeWorkspaceRecord, SQLiteNodeWorkspaceStore
-from runner.protocol import ReclaimRequest, ReclaimResult, RunnerPort
+from runner.protocol import ReclaimRequest, ReclaimResult, RunnerCapabilities, RunnerPort, RunRequest
+from runner.registry import AffinityBusyError
+from runner.transport.relay_hub import RunnerRelayHub
 
 NAMESPACE = "hb"
 ABANDONED_REFS = "refs/hb-abandoned"
@@ -83,8 +85,10 @@ class NodeWorkspaceReclaimer:
         store: SQLiteNodeWorkspaceStore,
         runner: RunnerPort,
         target_for: Callable[[str], NodeReclaimTarget | None],
+        storage_key: Callable[[str, str, str], str] = lambda project, inbox, key: key,
         log: Callable[[str], None] = _stderr,
     ) -> None:
+        self._storage_key = storage_key
         self._store = store
         self._runner = runner
         self._target_for = target_for
@@ -92,6 +96,35 @@ class NodeWorkspaceReclaimer:
         self._reported: dict[tuple[str, str], str] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wakeup: asyncio.Event | None = None
+
+    def restore(self, caps: RunnerCapabilities, keys: Sequence[Mapping[str, str]]) -> None:
+        if not caps.executors or not all(executor.autonomous for executor in caps.executors):
+            return
+        for entry in keys:
+            project, inbox, key = entry["project_key"], entry["owner_scope"], entry["work_key"]
+            if entry["namespace"] != NAMESPACE or project not in caps.projects:
+                continue
+            try:
+                storage_key = self._storage_key(project, inbox, key)
+            except KeyError:
+                continue  # the hub no longer serves the node's project
+            self._store.restore(owner_scope=inbox, project_key=project, runner_id=caps.runner_id,
+                                work_key=storage_key, routed_work_key=key)
+
+    def register_write(self, req: RunRequest, runner_id: str) -> None:
+        if req.autonomous and not req.readonly:
+            key = self._storage_key(req.project_key, req.owner_scope, req.work_key)
+            if not self._store.note(owner_scope=req.owner_scope, project_key=req.project_key, runner_id=runner_id,
+                                    work_key=key, routed_work_key=req.work_key):
+                raise AffinityBusyError(f"workspace {key!r} is still being reclaimed")
+
+    def finished(self, req: RunRequest) -> None:
+        key = self._storage_key(req.project_key, req.owner_scope, req.work_key)
+        self.request(key, owner_scope=req.owner_scope, cause="autonomous task finished")
+
+    def owns(self, owner: str | None, storage_key: str) -> bool:
+        row = self._store.get(owner, storage_key) if owner else None
+        return row is not None and row.routed_work_key is not None and row.status != "reclaimed"
 
     def request(self, work_key: str, *, owner_scope: str | None, cause: str) -> int:
         # Any thread. owner_scope None: every inbox's row of this workspaces-table key.
@@ -154,10 +187,16 @@ class NodeWorkspaceReclaimer:
             return NodeReclaimOutcome(row.work_key, runner_id or row.runner_id, False, reason)
 
         try:
-            res = await self._runner.reclaim_workspace(ReclaimRequest(
-                namespace=NAMESPACE, project_key=row.project_key, owner_scope=row.owner_scope, work_key=row.work_key,
+            req = ReclaimRequest(
+                namespace=NAMESPACE, project_key=row.project_key, owner_scope=row.owner_scope,
+                work_key=row.routed_work_key or row.work_key,
                 keep_leftovers=True,
-            ))
+            )
+            if row.routed_work_key and isinstance(self._runner, RunnerRelayHub):
+                res = await self._runner.reclaim_pending(req, row.runner_id,
+                    still_pending=lambda: self._store.get(row.owner_scope, row.work_key) == row)
+            else:
+                res = await self._runner.reclaim_workspace(req)
         except Exception as exc:  # noqa: BLE001 -- the node went away mid-call; the row waits for it
             outcome = waiting(f"{type(exc).__name__}: {exc}")
             await asyncio.to_thread(self._store.settle, row, reclaimed=False, result=outcome.reason)
@@ -175,6 +214,9 @@ class NodeWorkspaceReclaimer:
                                     runner_id=runner_id)
             return outcome
         kept_ref, kept = await asyncio.to_thread(self._keep, row, res, runner_id)
+        if row.routed_work_key and res.bundle and not kept_ref:
+            await asyncio.to_thread(self._store.settle, row, reclaimed=False, result=kept, runner_id=runner_id)
+            return waiting(kept, runner_id)
         reason = f"{res.reason}; {kept}" if kept else res.reason
         if not await asyncio.to_thread(self._store.settle, row, reclaimed=True, result=reason, runner_id=runner_id,
                                        kept_ref=kept_ref):

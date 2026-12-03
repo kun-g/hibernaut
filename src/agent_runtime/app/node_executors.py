@@ -5,6 +5,7 @@ from importlib import import_module
 from pathlib import Path
 from typing import Protocol, cast
 
+from agent_runtime.adapters.autonomous_reclaim import ManagedNodeWorkspaces
 from agent_runtime.adapters.executor_cli.executor import LocalCLIExecutor
 from agent_runtime.adapters.executor_cli.orca import OrcaVisibleRunner
 from agent_runtime.adapters.executor_cli.reviewer import CoderReviewerExecutor
@@ -20,9 +21,11 @@ class NodeExecutorFactory(Protocol):
 
 def node_project_executors(
     config: HibernautConfig, project: ProjectConfig, names: Sequence[str], *, roles: Mapping[str, ExecutorPort],
-    worktrees: OrcaWorktreeManager, visible: OrcaVisibleRunner,
+    worktrees: OrcaWorktreeManager, visible: OrcaVisibleRunner, managed: ManagedNodeWorkspaces,
 ) -> dict[str, ExecutorPort]:
     checkouts = ProjectRouter([project]).inbox_map(lambda p: p.checkout)
+    managed.register(project.name, checkout=Path(project.checkout), backend=project.worktree_backend,
+                     storage_key=worktrees.workspace_key, remote=project.delivery.remote if project.delivery else "origin")
     built: dict[str, ExecutorPort] = {}
     for name in names:
         if target := config.factories.get(name):

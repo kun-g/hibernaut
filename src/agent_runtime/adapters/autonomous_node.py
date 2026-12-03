@@ -53,7 +53,7 @@ from runner.protocol import (
 
 notice_run_id: ContextVar[str] = ContextVar("autonomous_notice_run", default="")
 
-ReclaimHandler = Callable[[ReclaimRequest], ReclaimResult]
+ReclaimHandler = Callable[[ReclaimRequest, bool], ReclaimResult]
 
 
 class AutonomousWorktreeRegistry:
@@ -104,6 +104,13 @@ class AutonomousWorktreeRegistry:
             with self._lock, self._conn:
                 self._conn.execute("INSERT OR REPLACE INTO autonomous_receipts VALUES (?, ?, ?)",
                                    (result.run_id, json.dumps(identity), json.dumps(result.to_dict())))
+
+    def contains(self, key: tuple[str, str, str, str]) -> bool:
+        with self._lock:
+            if self._conn is None:
+                return key in self._mem
+            return self._conn.execute("SELECT 1 FROM autonomous_worktrees WHERE namespace=? AND project_key=? "
+                                      "AND owner_scope=? AND work_key=?", key).fetchone() is not None
 
     def register(self, *, namespace: str, project_key: str, owner_scope: str, work_key: str) -> None:
         with self._lock:
@@ -335,6 +342,7 @@ class AutonomousNodeDaemon:
         # Each active run has already captured its executor. Keep its lease, result and cancellation state.
         if self._runner_id != next_node._runner_id:
             raise ValueError("changing host runner_id requires a restart")
+        self._reclaim_handler = next_node._reclaim_handler
         self._executors = next_node._executors
         self._max_concurrent = next_node._max_concurrent
         self._interactive_surface = next_node._interactive_surface
@@ -400,15 +408,16 @@ class AutonomousNodeDaemon:
 
     async def reclaim_workspace(self, req: ReclaimRequest, *, caller_id: str = "hibernaut") -> ReclaimResult:
         key = (req.namespace, req.project_key, req.owner_scope, req.work_key)
+        logging.getLogger(__name__).info("workspace reclaim requested key=%s", key)
         if key in self._busy_workspaces or self._workspace_readers[key]:
             return ReclaimResult(reclaimed=False, status="blocked", reason="workspace is in use", blockers=("run_active",))
         self._busy_workspaces.add(key)
 
         async def reclaim() -> ReclaimResult:
             try:
-                result = (await asyncio.to_thread(self._reclaim_handler, req) if self._reclaim_handler is not None
-                          else ReclaimResult(reclaimed=True, status="reclaimed", reason="autonomous workspace released"))
-                if result.reclaimed:
+                result = (await asyncio.to_thread(self._reclaim_handler, req, self._worktrees.contains(key)) if self._reclaim_handler is not None
+                          else ReclaimResult(reclaimed=False, status="error", reason="no workspace manager registered"))
+                if result.reclaimed or result.status == "not_found":
                     self._worktrees.remove(namespace=req.namespace, project_key=req.project_key,
                                            owner_scope=req.owner_scope, work_key=req.work_key)
                 return result

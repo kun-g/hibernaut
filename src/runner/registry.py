@@ -122,15 +122,16 @@ class WorkspaceAffinityStore:
         project_key: str,
         owner_scope: str,
         work_key: str,
+        runner_id: str | None = None,
     ) -> None:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             self._conn.execute(
                 """
                 DELETE FROM workspace_affinity
-                WHERE namespace = ? AND project_key = ? AND owner_scope = ? AND work_key = ?
+                WHERE namespace = ? AND project_key = ? AND owner_scope = ? AND work_key = ? AND (? IS NULL OR runner_id = ?)
                 """,
-                (namespace, project_key, owner_scope, work_key),
+                (namespace, project_key, owner_scope, work_key, runner_id, runner_id),
             )
             self._conn.commit()
 

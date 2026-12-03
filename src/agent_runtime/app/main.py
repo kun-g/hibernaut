@@ -94,6 +94,7 @@ from agent_runtime.adapters.executor_whitebox import (
     WhiteboxExecutor,
 )
 from agent_runtime.adapters.autonomous_bridge import PreviousOwner, receipt_hold
+from agent_runtime.adapters.autonomous_reclaim import ManagedNodeWorkspaces
 from agent_runtime.adapters.autonomous_protocol import WorkspaceRoute
 from agent_runtime.adapters.autonomous_node import AutonomousNodeDaemon
 from agent_runtime.adapters.memory_bridge import (
@@ -1339,6 +1340,7 @@ def build_daemon_from_config(
     if not demo:
         daemon.sessions.on_closed = attempts.session_closed
 
+    wt_mgr_by_project: dict[str, OrcaWorktreeManager] = {}
     if config.runner.enabled and not demo:
         # A reload passes the running one, whose settings cannot change without a restart.
         daemon.runner = runner if runner is not None else open_runner(config)
@@ -1354,8 +1356,11 @@ def build_daemon_from_config(
                 return NodeReclaimTarget(Path(project.checkout),
                                          project.delivery.remote if project.delivery is not None else "origin")
 
+            def _storage_key(project: str, inbox: str, key: str) -> str:
+                return wt_mgr_by_project[project].workspace_key(inbox, key)
+
             daemon.node_reclaimer = NodeWorkspaceReclaimer(store=node_workspaces, runner=node_port,
-                                                           target_for=_node_target)
+                                                           target_for=_node_target, storage_key=_storage_key)
         if daemon.runner is not None and not stage_host_node:
             daemon.runner.attach_notice_outbox(daemon.outbox)
             if daemon.node_reclaimer is not None:
@@ -1616,7 +1621,7 @@ def build_daemon_from_config(
 
         executors_by_project: dict[str, dict[str, ExecutorPort]] = {}
         host_autonomous_executors: dict[str, dict[str, ExecutorPort]] = {}
-        wt_mgr_by_project: dict[str, OrcaWorktreeManager] = {}
+        managed_host = ManagedNodeWorkspaces(daemon.db) if config.runner.autonomous.include_host_node else None
         for proj in config.projects.values():
             wt_mgr = OrcaWorktreeManager(
                 workspace_store=daemon.workspaces,
@@ -1624,6 +1629,7 @@ def build_daemon_from_config(
                 backend=proj.worktree_backend,
                 create_terminal=proj.orca_create_terminal,
                 usage=usage.blockers,
+                node_owned=daemon.node_reclaimer.owns if managed_host and daemon.node_reclaimer else None,
                 primary_inbox_id=proj.inbox_id,
                 isolate_inboxes=proj.serves_multiple_inboxes,
                 settle=attempts.settle,
@@ -1655,9 +1661,9 @@ def build_daemon_from_config(
             executors_by_project[proj.name].update(role_execs)
             selected = config.runner.autonomous.selected
             if daemon.runner is not None and selected:
-                if config.runner.autonomous.include_host_node:
+                if managed_host is not None:
                     host_autonomous_executors[proj.name] = node_project_executors(
-                        config, proj, selected, roles=role_execs, worktrees=wt_mgr, visible=terminal_runner,
+                        config, proj, selected, roles=role_execs, worktrees=wt_mgr, visible=terminal_runner, managed=managed_host,
                     )
                 for name in selected:
                     local = executors_by_project[proj.name].get(name)
@@ -1667,7 +1673,7 @@ def build_daemon_from_config(
                         name, proj, local=local, legacy=local if isinstance(local, PreviousOwner) else None,
                         interactive=role.interactive if role else bool(template and template.orca_agent
                                                                        and proj.worktree_backend == "orca"),
-                        readonly=name in config.workspace_free,
+                        reclaimer=daemon.node_reclaimer, readonly=name in config.workspace_free,
                         portable=name in config.workspace_free and not isinstance(local, WorkspaceRoute),
                         work_key_for=local.work_key_for if isinstance(local, WorkspaceRoute) else task_work_key,
                     )
@@ -1678,6 +1684,7 @@ def build_daemon_from_config(
             daemon.runner is not None
             and config.runner.autonomous.selected
             and config.runner.autonomous.include_host_node
+            and managed_host is not None
             and host_autonomous_executors
         ):
             host_runner_id = config.runner.runner_id if config.runner.runner_id != "local" else "host"
@@ -1692,7 +1699,9 @@ def build_daemon_from_config(
                         executors_by_project=host_autonomous_executors, workspace_free=config.workspace_free,
                         worktree_backend=config.runner.worktree_backend,
                         interactive_surface=host_surface,
-                        state_dir=(Path(config.runner.state_dir) if config.runner.state_dir else None),
+                        reclaim_handler=managed_host.reclaim,
+                        state_dir=(Path(config.runner.state_dir) if config.runner.state_dir else
+                                   Path(config.runtime.db_path).resolve().parent / "runner"),
                     )
                 )
 
