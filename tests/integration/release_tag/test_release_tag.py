@@ -2,12 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import json
-import subprocess
-import tempfile
 import unittest
-from collections.abc import Callable, Sequence
-from pathlib import Path
 from typing import Any
 
 from agent_runtime.adapters.executor_cli.steward_git import ToolError
@@ -15,79 +10,8 @@ from agent_runtime.adapters.executor_cli.steward_tools import HELD_RELEASE, Plan
 from agent_runtime.adapters.permissions import AutoModePermissionAdapter
 from agent_runtime.app.release_tools import PRODUCTION, STAGING, ReleaseConfig, ReleaseTagTools, parse_release
 from agent_runtime.core.models import Event
-from tests.support.new_project import done
-
-
-def git(cwd: Path, *args: str) -> str:
-    return subprocess.run(["git", "-c", "maintenance.auto=false", *args], cwd=cwd, check=True, capture_output=True,
-                          text=True).stdout.strip()
-
-
-KUN = "ou_kun"
-
-
-class FakeRemoteTools:
-    # gh and orca in this process; git runs for real against a bare repository standing in for GitHub.
-    def __init__(self) -> None:
-        self.runs: list[dict[str, Any]] = []
-        self.calls: list[list[str]] = []
-
-    def __call__(self, argv: Sequence[str], cwd: str) -> subprocess.CompletedProcess[str]:
-        args = list(argv)
-        if args[0] == "gh":
-            self.calls.append(args)
-            return done(args, out=json.dumps(self.runs))
-        if args[0] == "orca":
-            self.calls.append(args)
-            return done(args, out="sent")
-        return subprocess.run(args, cwd=cwd, capture_output=True, text=True, check=False)
-
-
-class Fixture(unittest.TestCase):
-    def setUp(self) -> None:
-        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.origin = self.dir / "origin.git"
-        git(self.dir, "init", "-q", "--bare", "-b", "main", str(self.origin))
-        seed = self.dir / "seed"
-        git(self.dir, "clone", "-q", str(self.origin), str(seed))
-        (seed / "a.txt").write_text("one\n")
-        self.version_file = seed / "backend/internal/version/version.go"
-        self.version_file.parent.mkdir(parents=True)
-        self.version_file.write_text('package version\nvar Version = "v0.9.47"\n')
-        git(seed, "add", ".")
-        git(seed, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-m", "one")
-        git(seed, "push", "-q", "origin", "HEAD:main")
-        self.main = git(seed, "rev-parse", "HEAD")
-        self.checkout = self.dir / "checkout"
-        git(self.dir, "clone", "-q", str(self.origin), str(self.checkout))
-        git(self.checkout, "config", "user.name", "hb")
-        git(self.checkout, "config", "user.email", "hb@e")
-        self.remote = FakeRemoteTools()
-        self.health: dict[str, int] = {}
-        self.reported: list[Event] = []
-        self.started: list[Callable[[], None]] = []
-        self.now = 0.0
-        self.config = ReleaseConfig(
-            staging_health_url="https://pre.example/health", production_health_url="https://pro.example/health",
-            deploy_timeout_seconds=60, poll_seconds=1, pretest_inbox="sys:exploratory-testing",
-            production_approvers=(KUN,),
-        )
-        self.tools = self.make()
-
-    def make(self, config: ReleaseConfig | None = None, repo: str = "LambdaTheory/auradesk") -> ReleaseTagTools:
-        return ReleaseTagTools(
-            project="auradesk", repo=repo, checkout=str(self.checkout), inbox_id="proj:auradesk",
-            config=config or self.config, events_url="http://127.0.0.1:8080/events", run=self.remote,
-            fetch_status=lambda url: self.health.get(url, 503), report=self.reported.append,
-            start=self.started.append, sleep=self.wait, clock=lambda: self.now,
-        )
-
-    def wait(self, seconds: float) -> None:
-        self.now += seconds
-
-    def remote_tags(self) -> dict[str, str]:
-        out = git(self.dir, "ls-remote", "--tags", str(self.origin))
-        return {line.split("\t")[1]: line.split("\t")[0] for line in out.splitlines()}
+from tests.support.release_repo import KUN, git
+from tests.support.release_repo import ReleaseRepoCase as Fixture
 
 
 class PlanTests(Fixture):
@@ -305,40 +229,6 @@ class StewardTests(Fixture):
         self.assertTrue(tools.run_held(pending, approved=True, decided_by=KUN).startswith("approved and made"))
         for prefix in ("c", "v"):
             self.assertEqual(self.remote_tags()[f"refs/tags/{prefix}0.9.54^{{}}"], current)
-
-    def test_a_python_version_file_is_read_the_same_way(self) -> None:
-        seed = self.dir / "seed"
-        (seed / "pkg").mkdir()
-        (seed / "pkg/__init__.py").write_text('"""pkg"""\n__version__ = "1.2.3"\n')
-        git(seed, "add", ".")
-        git(seed, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "python package")
-        git(seed, "push", "-q", "origin", "HEAD:main")
-        tools = self.make(dataclasses.replace(self.config, version_file="pkg/__init__.py"))
-        with self.assertRaisesRegex(ToolError, r"does not match the product version '1\.2\.3'"):
-            tools.run(tools.plan("c1.2.4"))
-        self.assertNotIn("refs/tags/c1.2.4", self.remote_tags())
-        self.assertIn("pushed", tools.run(tools.plan("c1.2.3")))
-
-    def test_an_old_version_in_a_comment_is_not_read_and_two_versions_get_no_tag(self) -> None:
-        seed = self.dir / "seed"
-        tools = self.make(dataclasses.replace(self.config, version_file="backend/internal/version/version.go"))
-        self.version_file.write_text('package version\n// was: Version = "0.9.53"\nconst Version = "0.9.54"\n')
-        git(seed, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qam", "comment above")
-        git(seed, "push", "-q", "origin", "HEAD:main")
-        with self.assertRaisesRegex(ToolError, "does not match the product version '0.9.54'"):
-            tools.run(tools.plan("c0.9.53"))
-        self.version_file.write_text('package version\nconst Version = "0.9.54"\nvar Version = "0.9.55"\n')
-        git(seed, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qam", "two")
-        git(seed, "push", "-q", "origin", "HEAD:main")
-        with self.assertRaisesRegex(ToolError, "more than one version: 0.9.54, 0.9.55"):
-            tools.run(tools.plan("c0.9.54"))
-        self.assertFalse({"refs/tags/c0.9.53", "refs/tags/c0.9.54"} & set(self.remote_tags()))
-
-    def test_a_commit_without_the_version_line_gets_no_tag(self) -> None:
-        tools = self.make(dataclasses.replace(self.config, version_file="no/such/file.go"))
-        with self.assertRaisesRegex(ToolError, "no/such/file.go at [0-9a-f]+ has no version declaration"):
-            tools.run(tools.plan("c0.9.47"))
-        self.assertNotIn("refs/tags/c0.9.47", self.remote_tags())
 
     def test_without_release_tools_the_tool_is_not_offered(self) -> None:
         tools = StewardTools(caps=_Caps(), checkout=self.checkout, inbox_id="proj:x", sessions=None,  # type: ignore[arg-type]

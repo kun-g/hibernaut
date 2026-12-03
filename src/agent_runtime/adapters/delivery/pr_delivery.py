@@ -40,11 +40,22 @@ _ISSUE_REF = re.compile(rf"(?P<repo>{_REPO})#(?P<number>[1-9][0-9]*)")
 OPEN_PR_TOOL = "delivery.open_pr"
 MERGE_TOOL = "delivery.merge"
 # The version declaration of a version file, a whole line of its own: Python `__version__ = "X.Y.Z"`, Go
-# `const Version = "X.Y.Z"` (or "vX.Y.Z", or `Version = ...` inside a const block); a comment that mentions one is not.
+# `const Version = "X.Y.Z"` (or `Version string = ...`, "vX.Y.Z", `Version = ...` inside a const block). A line comment
+# that mentions one is not; one inside a block comment or a triple-quoted string is masked by version_declarations().
 # `quoted` is the string as written, `version` the X.Y.Z alone, so a bump keeps whatever surrounds it.
 VERSION_LINE = re.compile(
-    r"""^[ \t]*(?:(?:const|var)[ \t]+)?(?:__version__|Version)[ \t]*=[ \t]*["'](?P<quoted>v?(?P<version>[0-9]+\.[0-9]+\.[0-9]+))["']"""
-    r"""[ \t]*(?:(?:#|//).*)?$""", re.MULTILINE)
+    r"""^[ \t]*(?:(?:const|var)[ \t]+)?(?:__version__|Version(?:[ \t]+string)?)[ \t]*=[ \t]*"""
+    r"""["'](?P<quoted>v?(?P<version>[0-9]+\.[0-9]+\.[0-9]+))["'][ \t]*(?:(?:#|//).*)?$""", re.MULTILINE)
+# Go block comments and Python triple-quoted strings, each to its end or the end of the file. A stray opener masks
+# more than it should, which can only leave a declaration unread (refused), never make a masked one count.
+_NOT_CODE = re.compile(r"/\*.*?(?:\*/|\Z)|\"{3}.*?(?:\"{3}|\Z)|'{3}.*?(?:'{3}|\Z)", re.DOTALL)
+
+
+def version_declarations(text: str) -> list[re.Match[str]]:
+    # The declarations outside block comments and triple-quoted strings. Masking keeps every offset, so a match's
+    # positions index `text` itself.
+    code = _NOT_CODE.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text)
+    return list(VERSION_LINE.finditer(code))
 # Tokens in the daemon environment never reach git, gh or the checks: remote calls authenticate through the host's
 # own credential store (gh auth login, a git credential helper, an SSH agent) or a trusted wrapper in
 # gh_command / git_command, outside this process.
@@ -1056,8 +1067,8 @@ class PRDelivery:
     def same_but_version(self, before: str, after: str) -> bool:
         # Whether a version file's two texts differ in the version alone, as the delivery step leaves it.
         def rest(text: str) -> tuple[str, str] | None:
-            m = VERSION_LINE.search(text)
-            return (text[:m.start("version")], text[m.end("version"):]) if m is not None else None
+            found = version_declarations(text)
+            return (text[:found[0].start("version")], text[found[0].end("version"):]) if len(found) == 1 else None
 
         return rest(before) is not None and rest(before) == rest(after)
 
@@ -1163,7 +1174,11 @@ class PRDelivery:
         return True
 
     def _read_version(self, text: str, where: str) -> tuple[str, re.Match[str]]:
-        m = VERSION_LINE.search(text)
+        found = version_declarations(text)
+        if len(found) > 1:
+            raise _Problem(f"more than one version line in {where}: {', '.join(m.group('quoted') for m in found)}",
+                           "设置交付版本时发现不止一个版本号")
+        m = found[0] if found else None
         if m is None:
             raise _Problem(f"no version line (__version__ = \"X.Y.Z\" or Version = \"X.Y.Z\") in {where}",
                            "设置交付版本时找不到匹配的版本号")

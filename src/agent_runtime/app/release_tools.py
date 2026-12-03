@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any, cast
 
-from agent_runtime.adapters.delivery.pr_delivery import VERSION_LINE, remote_env
+from agent_runtime.adapters.delivery.pr_delivery import remote_env, version_declarations
 from agent_runtime.adapters.executor_cli.steward_git import ToolError
 from agent_runtime.adapters.executor_cli.steward_tools import PlannedCall, ReleaseApproval
 from agent_runtime.core.models import Event
@@ -289,7 +289,7 @@ class ReleaseTagTools:
             # Before the push: a tag on the remote cannot be taken back, and its number cannot be used again.
             vf = self._config.version_file
             shown = self._run([self._git, "show", f"{commit}:{vf}"], self._checkout)
-            found: set[str] = ({m.group("quoted") for m in VERSION_LINE.finditer(shown.stdout)}
+            found: set[str] = ({m.group("quoted") for m in version_declarations(shown.stdout)}
                                if shown.returncode == 0 else set())
             if len(found) != 1:
                 raise ToolError(f"release_tag: {vf} at {commit[:12]} has "

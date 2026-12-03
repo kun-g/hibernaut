@@ -16,6 +16,7 @@ from agent_runtime.adapters.delivery.pr_delivery import (
     parse_delivery,
     source_issue,
     VERSION_LINE,
+    version_declarations,
 )
 
 __all__ = [
@@ -36,4 +37,5 @@ __all__ = [
     "parse_delivery",
     "source_issue",
     "VERSION_LINE",
+    "version_declarations",
 ]
