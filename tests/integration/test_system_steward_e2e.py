@@ -470,9 +470,6 @@ class EndToEndTests(ServedCase):
     async def test_c5_an_edit_while_the_new_version_is_built_keeps_it_out_of_force(self) -> None:
         await self.race(main_module, "build_daemon_from_config", "not = [valid\n")
 
-    async def test_c5_an_edit_while_the_relay_is_opened_keeps_it_out_of_force(self) -> None:
-        await self.race(main_module, "next_runner_pilot", self.mine())
-
     async def test_c5_an_edit_while_the_old_services_end_keeps_it_out_of_force(self) -> None:
         await self.race(main_module._Generation, "stop_services", "not = [valid\n")
 

@@ -501,7 +501,7 @@ gh_command = "gh"
 # allowed_peers = ["100.64.0.2"]         # 只接这些来源 IP；其他地址不做 TLS 握手即断开
 # listen_port = 8790
 # token_env = "HIBERNAUT_RUNNER_TOKEN"   # 节点共享 token 所在的环境变量，启动时取出并从环境里删除
-# token_file = "~/.config/hibernaut/runner-agent.token"   # 与 token_env 二选一：本用户所有、0600、至少 32 个字符；不能与试点共用
+# token_file = "~/.config/hibernaut/runner-agent.token"   # 与 token_env 二选一：本用户所有、0600、至少 32 个字符
 # affinity_db_path = "runner/affinity.db"   # 不填 = runtime.db_path 所在目录下的 runner/affinity.db
 # [runner.nodes.mm5]                     # 多个节点时每个一枚令牌（代替 token_env / token_file）：只能以这个 runner_id、
 # token_file = "~/.config/hibernaut/runner-mm5.token"   # 从 address 连入；allowed_peers 不写时取各节点的 address
@@ -588,16 +588,3 @@ gh_command = "gh"
 # [experts.architect]                    # 共享专家；项目里写 experts = ["architect"] 抽调，
 # agent = "pool:architect"               # 须有 [agents."pool:architect"]；项目可再写 expert_readonly_projects = ["workshop"] 只读挂载别的项目记忆
 # max_concurrency = 2
-
-# Runner 只读试点（默认关闭，docs/runner.md §9；启用、验证与回退步骤见 deploy/runner/README.md）。打开后只有 inbox_id 这一个
-# 任务级 Inbox 改由独立 Runner 上的固定校验程序执行，任务须带 payload.candidate_commit；其他 Inbox 不受影响。
-# Relay 只监听 127.0.0.1。令牌文件须为本用户所有、权限 0600。运行中只能改 enabled，改其他项先关闭。
-# 与上面的 [runner] 互不依赖，可只开其一；[runner] 为 relay 时两者的端口不能相同。
-# [runner_pilot]
-# enabled = false
-# inbox_id = "hibernaut:runner-pilot"
-# runner_id = "mac-pilot"
-# project_key = "hibernaut"
-# port = 8791
-# token_file = "~/.config/hibernaut/runner-relay.token"
-# timeout_seconds = 120              # 单次校验上限，最多 600

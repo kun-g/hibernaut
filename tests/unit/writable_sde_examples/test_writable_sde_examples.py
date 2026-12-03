@@ -11,7 +11,7 @@ from agent_runtime.app.config import parse_config
 from runner.orca_terminal import OrcaCLIDriver
 from runner.worker_service import load_worker_service_config
 from tests.support.runner_composition import raw_config, relay
-from tests.support.runner_pilot_support import ROOT
+from tests.support.runner_support import ROOT
 
 
 def _host_example() -> dict[str, Any]:

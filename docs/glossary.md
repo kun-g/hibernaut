@@ -87,14 +87,11 @@
 - **群入口**：`[[feishu_groups]]` 把一个飞书群（`chat_id`）绑到一个系统 Inbox 或一个项目 Inbox，并列出算数的人（`members`，飞书 open_id）。名单上的人在群里发的消息直接进该 Inbox，答复回群；名单外的人的消息丢弃不回。一个 Inbox 只绑一个群。系统 Inbox 的审批卡发到这个群，只认名单上的人在这个群里的点击。
 - **项目群**：绑到项目 Inbox 的群入口，名单可含**合作方**（不是 Kun 的人）。群里谁说的都只算对这个项目的请求，转不出项目；群 Inbox（默认 `proj:<p>:chat`）只由项目 Steward 处理、只收这个群。项目所有 Inbox 的审批只认 **`approvers`**（一般是 Kun），卡片发到 Switchboard 的审批聊天，不发群里。需求见 [`requirements/project-group.md`](requirements/project-group.md)。
 - **运行状态**（`runtime_status`）：系统 Steward 和全局 Steward 共用的只读工具（同一份实现），给出一段时间内失败和挂起的任务（挂起带等什么：`approval` 审批、`answer` 人回答、`user_away` 用户离开电脑、`retry` 到点重试）、交付结果、发不出去的 Outbox 消息、各 `[[timers]]` 最近的触发和结果，以及查不到的范围；只有摘要，不带 payload 和密钥。
-- **Runner Relay**：Hibernaut 进程内的 Runner 反向 WebSocket 端点（`RunnerRelayHub`），Runner 主动连入，凭共享令牌鉴权后接单。`[runner]` 的 `relay` 模式与试点路由各开各的。与 Switchboard 的 relay 无关。
-- **Runner 试点路由**：`[runner_pilot]` 配置的一条默认关闭的路由：只把一个任务级 Inbox 交给一台单槽位的独立 Runner，执行器固定为 `runner-protocol-check`（无工具的协议文件校验）。关闭时该 Inbox 按原路由执行。
-- **远端 Agent 节点**：经 `[runner]` 的 `relay` 模式连入的单槽位、单项目、只读 Runner（`python -m runner.agent_service`），只带一个 CLI 执行器，只执行显式指名该 agent 的事件。与只带协议校验程序的试点节点是两种服务，配置互不通用。
+- **Runner Relay**：Hibernaut 进程内的 Runner 反向 WebSocket 端点（`RunnerRelayHub`），Runner 主动连入，凭共享令牌鉴权后接单。与 Switchboard 的 relay 无关。
+- **远端 Agent 节点**：经 `[runner]` 的 `relay` 模式连入的单槽位、单项目、只读 Runner（`python -m runner.agent_service`），只带一个 CLI 执行器，只执行显式指名该 agent 的事件。
 - **可写 SDE 节点**：`python -m runner.worker_service` 启动的 Runner，可多槽、在 `hb-*` worktree 里改代码，把新提交打成 git bundle 经 Relay 交回主控，由主控推 `hb/*`；节点不持有 GitHub 凭据。`[runner.sde]` 列出的 SDE 角色把开发轮派给它，评审与交付仍在主控。与只读的远端 Agent 节点是两种服务，配置互不通用。
 - **自治执行节点**：`python -m agent_runtime.app.autonomous_node` 启动的统一 Runner 节点，通过 `[runner.autonomous].executors` 承接开发（SDE）、独立评审、只读/通用 CLI 与自定义工厂执行器。节点声明自身环境与安全上限，主控按任务需求派发；开发、评审与 `PRDelivery` 在节点原地跑完，权限与挂起断点由主控托管，`include_host_node = true` 时主控本机亦以平权节点加入调度。需求见 [`requirements/autonomous-runner-v2.md`](requirements/autonomous-runner-v2.md)。
 - **开发后端**：SDE 的开发轮在哪里跑：本机（缺省），或经 `[runner.sde]` 在可写 SDE 节点上（`RemoteDevelopment`）。换后端不改评审、交付与审批。
-- **候选提交（`candidate_commit`）**：试点任务载荷里要核验的 40 位完整提交号。与 SDE 交付中的候选分支无关。
-- **汇总摘要（manifest digest）**：试点核验的五份 Runner 协议文件按路径排序的 `<sha256>  <路径>` 清单（`shasum -a 256` 格式）的 SHA-256，用 git 与 `shasum` 即可独立复算。
 
 ## 测试分层
 

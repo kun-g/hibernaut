@@ -19,9 +19,6 @@ max_concurrency = 5  # how many Inboxes run at once
 command = ["/opt/homebrew/bin/uv", "run", "/Users/someone/workspace/runtime/tools/x.py"]
 helper = "/opt/homebrew/bin/gh"
 
-[runner_pilot]
-enabled = true
-
 [projects.demo]
 checkout = "/Users/someone"
 max_concurrency = 1
@@ -68,7 +65,6 @@ def test_convert_moves_paths_and_runtime_settings(make_config: ModuleType) -> No
     assert data["launchers"]["claude"]["command"][:3] == [
         "/home/hibernaut/.local/bin/uv", "run", "/home/hibernaut/workspace/runtime/tools/x.py"]
     assert data["launchers"]["claude"]["helper"] == "/usr/bin/gh"
-    assert data["runner_pilot"]["enabled"] is False
     assert data["projects"]["demo"] == {"checkout": "/home/hibernaut", "max_concurrency": 1}
     assert make_config.leftovers(out) == []
 

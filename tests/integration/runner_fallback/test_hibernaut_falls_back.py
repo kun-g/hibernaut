@@ -5,9 +5,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from tests.support.runner_pilot import OTHER
 from tests.support.runner_tool_gate import plan
-from tests.support.runner_remote import AGENT, INBOX, REMOTE_ID, RemoteDeployment, _fake_claude
+from tests.support.runner_remote import AGENT, INBOX, OTHER, REMOTE_ID, RemoteDeployment, _fake_claude
 from tests.support.runner_remote import remote  # noqa: F401 -- pytest fixture, requested by parameter name
 
 HERE = "hb-host"
@@ -24,7 +23,6 @@ def test_the_agent_runs_here_while_no_node_is_online_and_on_the_node_once_it_is(
     command = _fake_claude(remote.root / "here-bin", here_log)
     remote.write(node_wait_seconds=0.2, extra=f'runner_id = "{HERE}"\nfallback_command = "{command}"\n')
     remote.start_hb()
-    remote.start_runner()
 
     remote.finished(remote.ask(("Read", {"file_path": "README.md"})))
     (run,) = remote.runs(INBOX)

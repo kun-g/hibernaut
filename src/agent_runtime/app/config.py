@@ -67,7 +67,6 @@ from memory_hub import BaselineBudgetConfig, KnowledgeMountConfig, MemoryHubConf
 from memory_hub.models import AccessRole
 from memory_hub.partition import sanitize_segment
 from runner.cli_drivers import TemplateCLIDriver, ToolHookStyle
-from runner.protocol_check import PROTOCOL_CHECK_EXECUTOR_ID
 
 _log = logging.getLogger(__name__)
 
@@ -644,19 +643,6 @@ class CollaborationConfig:
 
 
 @dataclass(frozen=True, slots=True)
-class RunnerPilotConfig:
-    # One task inbox checked by one standalone Runner (docs/runner.md §8); off unless a deployment turns it on.
-    enabled: bool = False
-    inbox_id: str = ""
-    runner_id: str = ""
-    project_key: str = ""
-    # The Relay listens on 127.0.0.1 only; the address is not configurable.
-    port: int = 8791
-    token_file: str = ""
-    timeout_seconds: float = 120.0
-
-
-@dataclass(frozen=True, slots=True)
 class HibernautConfig:
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
     channels: ChannelsConfig = field(default_factory=ChannelsConfig)
@@ -677,7 +663,6 @@ class HibernautConfig:
     runner: RunnerLinkConfig = field(default_factory=RunnerLinkConfig)
     memory_hub: MemoryHubLinkConfig = field(default_factory=MemoryHubLinkConfig)
     collaboration: CollaborationConfig = field(default_factory=CollaborationConfig)
-    runner_pilot: RunnerPilotConfig = field(default_factory=RunnerPilotConfig)
     onboarding: OnboardingConfig = field(default_factory=OnboardingConfig)
     repo_tools: RepoToolsConfig = field(default_factory=RepoToolsConfig)
     ops_tools: OpsToolsConfig = field(default_factory=OpsToolsConfig)
@@ -980,49 +965,6 @@ def parse_switchboard_link(raw: Any, *, base_dir: Path | None = None) -> Switchb
     )
 
 
-_PILOT_KEYS = frozenset({"enabled", "inbox_id", "runner_id", "project_key", "port", "token_file", "timeout_seconds"})
-# <project>:<task>: a user's or a project's main inbox would put ordinary work on the pilot route.
-_TASK_INBOX_RE = re.compile(r"(?!user:|proj:)[^\s:]+:[^\s:]+")
-
-
-def parse_runner_pilot(raw: Any, *, base_dir: Path | None = None) -> RunnerPilotConfig:
-    defaults = RunnerPilotConfig()
-    if raw is None:
-        return defaults
-    if not isinstance(raw, dict):
-        raise ValueError("[runner_pilot] must be a table")
-    section = cast(dict[str, Any], raw)
-    unknown = sorted(set(section) - _PILOT_KEYS)
-    if unknown:
-        raise ValueError(f"[runner_pilot] has unknown keys: {', '.join(unknown)}")
-    enabled = section.get("enabled", False)
-    if not isinstance(enabled, bool):
-        raise ValueError("runner_pilot.enabled must be true or false")
-    texts: dict[str, str] = {}
-    for key in ("inbox_id", "runner_id", "project_key", "token_file"):
-        value = section.get(key, "")
-        if not isinstance(value, str) or value != value.strip() or (enabled and not value):
-            raise ValueError(f"runner_pilot.{key} must be a non-empty string when the route is enabled")
-        texts[key] = value
-    port = section.get("port", defaults.port)
-    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
-        raise ValueError("runner_pilot.port must be a port number")
-    timeout = section.get("timeout_seconds", defaults.timeout_seconds)
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= 600:
-        raise ValueError("runner_pilot.timeout_seconds must be a number above 0 and at most 600")
-    if enabled and _TASK_INBOX_RE.fullmatch(texts["inbox_id"]) is None:
-        raise ValueError('runner_pilot.inbox_id must be one task inbox ("<project>:<task>", not "proj:" or "user:")')
-    return RunnerPilotConfig(
-        enabled=enabled,
-        inbox_id=texts["inbox_id"],
-        runner_id=texts["runner_id"],
-        project_key=texts["project_key"],
-        port=port,
-        token_file=_resolve_path(texts["token_file"], base_dir) if texts["token_file"] else "",
-        timeout_seconds=float(timeout),
-    )
-
-
 _OWNER_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 
 
@@ -1086,30 +1028,6 @@ def parse_ops_tools(raw: Any, runtime: RuntimeConfig, base_dir: Path | None) -> 
     return OpsToolsConfig(dokploy_script=script, staging_environments=tuple(dict.fromkeys(staging)),
                           timeout_seconds=float(timeout), dokploy_proxy_url=proxy_url,
                           dokploy_proxy_token_file=token_file)
-
-
-def _validate_runner_pilot(config: HibernautConfig) -> None:
-    pilot = config.runner_pilot
-    if not pilot.enabled:
-        return
-    if pilot.inbox_id == config.gdrive.default_inbox_id:
-        raise ValueError("runner_pilot.inbox_id is gdrive.default_inbox_id; use a task inbox of its own")
-    for project in config.projects.values():
-        if project.inbox_id == pilot.inbox_id:
-            raise ValueError(
-                f"runner_pilot.inbox_id is the primary inbox of projects.{project.name}; use a task inbox of its own"
-            )
-    if config.runtime.default_agent not in config.agents:
-        raise ValueError("runner_pilot.enabled needs runtime.default_agent to be a declared agent (no run starts without it)")
-    if pilot.port == config.channels.port:
-        raise ValueError("runner_pilot.port is channels.port")
-    if config.runner.enabled and config.runner.mode == "relay" and pilot.port == config.runner.listen_port:
-        raise ValueError("runner_pilot.port is runner.listen_port; each relay needs its own port")
-    runner_tokens = {config.runner.token_file, *(n.token_file for n in config.runner.nodes)}
-    if config.runner.enabled and config.runner.mode == "relay" and pilot.token_file in runner_tokens:
-        raise ValueError("runner_pilot.token_file is a [runner] token file; each relay needs its own token")
-    if config.memory_hub.http.enabled and pilot.port == config.memory_hub.http.listen_port:
-        raise ValueError("runner_pilot.port is memory_hub.http.listen_port")
 
 
 def tool_hook_style(agent: AgentConfig, template: CLITemplate) -> ToolHookStyle | None:
@@ -1752,10 +1670,9 @@ def _validate_collaboration(config: HibernautConfig) -> None:
                              f"'{plan.project_key}'")
     if not link.hub.enabled or not link.hub.listen_port:
         return
-    http, pilot = config.memory_hub.http, config.runner_pilot
+    http = config.memory_hub.http
     for used, port, where in (
         (http.enabled, http.listen_port, "memory_hub.http.listen_port"),
-        (pilot.enabled, pilot.port, "runner_pilot.port"),
         (True, config.channels.port, "channels.port"),
     ):
         if used and port == link.hub.listen_port:
@@ -1845,7 +1762,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     root = _Table(raw, "hibernaut", frozenset({
         "runtime", "channels", "credential_proxy", "launchers", "executors", "agents", "projects", "gdrive",
         "timers", "feishu_groups", "switchboard", "peer", "runner", "memory_hub", "collaboration", "experts",
-        "runner_pilot", "onboarding", "repo_tools", "ops_tools", "availability",
+        "onboarding", "repo_tools", "ops_tools", "availability",
     }))
     rt = root.table("runtime", frozenset(f.name for f in dataclasses.fields(RuntimeConfig)) |
                     {"poll_mode", "poll_interval_seconds"})
@@ -1912,10 +1829,6 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     )
     # Launchers come only from this trusted deployment file; events cannot name a command.
     launchers = parse_launchers(root.table("launchers").raw)
-
-    for table in ("executors", "agents"):
-        if PROTOCOL_CHECK_EXECUTOR_ID in root.table(table).raw:
-            raise ValueError(f"{table}.{PROTOCOL_CHECK_EXECUTOR_ID}: the name is reserved for [runner_pilot]")
 
     executors: dict[str, CLITemplate] = {}
     factories: dict[str, str] = {}
@@ -2220,14 +2133,12 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
         runner=runner,
         memory_hub=memory_hub,
         collaboration=collaboration,
-        runner_pilot=parse_runner_pilot(raw.get("runner_pilot"), base_dir=base_dir),
         onboarding=parse_onboarding(raw.get("onboarding")),
         repo_tools=parse_repo_tools(raw.get("repo_tools"), runtime, gdrive),
         ops_tools=parse_ops_tools(raw.get("ops_tools"), runtime, base_dir),
         availability=parse_availability(raw.get("availability"), base_dir=base_dir),
         config_dir=str(base_dir) if base_dir is not None else "",
     )
-    _validate_runner_pilot(config)
     _validate_collaboration(config)
     for timer in config.timers:
         if timer.name == LOOK_AROUND and timer.enabled:
