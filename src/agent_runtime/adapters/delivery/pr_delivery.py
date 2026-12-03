@@ -51,6 +51,7 @@ _SHRINKABLE = (("evidence", 500), ("summary", 1_000), ("review", 1_000), ("ratio
 # No CI result for this long while the base has moved past the PR: GitHub may never run CI for it.
 _EMPTY_CHECKS_GRACE = 300.0
 CIResult = Literal["passed", "stale"]
+MergeStep = Literal["merged", "moved", "held"]
 _RUN_ID = re.compile(r"/actions/runs/([0-9]+)")
 # gh run view --log-failed prefixes each line with the job, the step and a timestamp.
 _LOG_PREFIX = re.compile(r"^[^\t\n]*\t[^\t\n]*\t[0-9TZ:.-]+ ?", re.M)
@@ -331,6 +332,8 @@ class DeliveryRecord:
     # When the wait for CI on ci_head began (epoch seconds), so a wait resumed after a restart keeps its deadline.
     ci_head: str = ""
     ci_since: float = 0.0
+    # The head whose CI passed; merge refuses any other head.
+    ci_passed_sha: str = ""
     # The one re-run of failed CI jobs a head gets: which head, the failed links it replaced, and what happened.
     ci_rerun_head: str = ""
     ci_rerun_links: list[str] = field(default_factory=_strs)
@@ -709,6 +712,25 @@ class PRDelivery:
             rec.notes.append("not pushed: this project does not authorize opening pull requests "
                              "(delivery.open_pr = false)")
             return False
+        if not self.open_pr(req, rec, permissions=permissions, approved=approved, is_interrupted=is_interrupted):
+            return False
+        if rec.state != "pr_open":
+            return True
+        if not cfg.auto_merge:
+            rec.notes.append("not merged: this project does not authorize merging (delivery.auto_merge = false)")
+            return True
+        self._merge(req, rec, permissions, approved, is_interrupted)
+        return True
+
+    # --- delivery tools: each step holds its own gates, so it is safe whoever calls it and in whatever order ---
+
+    def open_pr(
+        self, req: DeliveryRequest, rec: DeliveryRecord, *, permissions: PermissionPort,
+        approved: frozenset[str] = frozenset(), is_interrupted: Callable[[], bool] = _never,
+    ) -> bool:
+        # Merges the latest base in, sets the version, runs the checks, pushes without force, opens or reuses the PR
+        # and confirms GitHub reports the pushed head. Gate: the permission table's tier for delivery.open_pr. False
+        # when the gate stops it; rec says why.
         if not self._gate(OPEN_PR_TOOL, req, rec, permissions, approved):
             return False
         if rec.pushed_sha and self._merged_elsewhere(req, rec):
@@ -723,13 +745,69 @@ class PRDelivery:
             self._push(req, rec)
             self._open_pr(req, rec)
         self._confirm(req, rec)
-        if rec.state != "pr_open":
-            return True
-        if not cfg.auto_merge:
-            rec.notes.append("not merged: this project does not authorize merging (delivery.auto_merge = false)")
-            return True
-        self._merge(req, rec, permissions, approved, is_interrupted)
         return True
+
+    def wait_ci(
+        self, req: DeliveryRequest, rec: DeliveryRecord, *, is_interrupted: Callable[[], bool] = _never
+    ) -> CIResult:
+        # Waits for the CI of the PR's head: "passed" (recorded in ci_passed_sha, which merge requires) or "stale"
+        # (the PR must be brought up to its base first). A failure goes back to the developer, a wait that needs a
+        # GitHub event raises DeliveryWaiting, a timeout is a problem to approve.
+        ci = self._wait_for_ci(req, rec, req.workdir, is_interrupted)
+        if ci == "passed":
+            rec.ci_passed_sha = rec.head_sha
+        return ci
+
+    def merge(
+        self, req: DeliveryRequest, rec: DeliveryRecord, *, permissions: PermissionPort,
+        approved: frozenset[str] = frozenset(),
+    ) -> MergeStep:
+        # Merges the PR at its recorded head. Gates, all checked here: a passing independent review (require_review),
+        # the permission table's tier for delivery.merge, CI passed on this very head, and GitHub's own review
+        # decision. "held": a gate stopped it (rec says which); "moved": the base moved or conflicts, so the PR must
+        # be brought up to date (open_pr) and its CI waited for again.
+        cfg, cwd = self._config, req.workdir
+        if not self._merge_gates(req, rec, permissions, approved):
+            return "held"
+        if not rec.head_sha or rec.ci_passed_sha != rec.head_sha:
+            self._hold(rec, "ci", f"merging needs CI passed on the PR head {rec.head_sha[:12] or '(none)'}")
+            return "held"
+        if rec.wait_id and rec.review_decision in ("REVIEW_REQUIRED", "CHANGES_REQUESTED"):
+            remaining = self._deadline(req, rec) - self._clock()
+            reason = f"PR #{rec.pr_number} review: {rec.review_decision}"
+            if remaining <= 0:
+                rec.ci_since = 0.0
+                raise _Problem(reason, "等待合并时，GitHub 评审未在规定时间内通过")
+            raise DeliveryWaiting(rec.wait_id, remaining, reason)
+        with self._repo_lock(cwd):
+            base_sha = self._fetch_base(cwd)
+            if base_sha != rec.base_sha and bool(cfg.version_file) and self._version_at(cwd, base_sha) != rec.base_version:
+                return "moved"
+            method = f"--{cfg.merge_method}"
+            merged = self._gh(cwd, "pr", "merge", str(rec.pr_number), method, "--match-head-commit",
+                              rec.head_sha, check=False)
+            refusal = merged.stderr or merged.stdout
+            if merged.returncode != 0 and (_CONFLICT_REFUSAL.search(refusal) or (
+                    _NOT_MERGEABLE.search(refusal) and self._conflicting(cwd, rec.pr_number))):
+                # The base moved into a conflict after CI passed; GitHub's mergeability was not known yet.
+                rec.history.append(f"PR #{rec.pr_number} could not be merged into {cfg.remote}/"
+                                   f"{cfg.base_branch}; merging {cfg.remote}/{cfg.base_branch} again")
+                return "moved"
+            if merged.returncode != 0:
+                raise _remote_problem("gh pr merge failed", merged)
+            view = self._gh(cwd, "pr", "view", str(rec.pr_number), "--json", "state,mergeCommit")
+            try:
+                data = cast(dict[str, Any], json.loads(view.stdout))
+            except (json.JSONDecodeError, TypeError):
+                raise _Problem(f"gh pr view returned no JSON: {_tail(view.stdout, 300)}",
+                               "核对 PR 时无法读取 GitHub 返回的状态") from None
+            if data.get("state") != "MERGED":
+                raise _Problem(f"PR #{rec.pr_number} is {data.get('state')} after merging",
+                               "请求合并后，GitHub 尚未确认 PR 已合并")
+            rec.state, rec.merge_sha = "merged", self._merge_oid(data)
+            rec.verified_sha = rec.pushed_sha
+            rec.history.append(f"PR #{rec.pr_number} merged as {rec.merge_sha[:12]}")
+            return "merged"
 
     def outcome(self, rec: DeliveryRecord) -> DeliveryOutcome:
         # What the Outbox shows a person: an authorized merge that did not happen always names a reason.
@@ -1158,58 +1236,30 @@ class PRDelivery:
 
     # --- merge ---
 
+    def _merge_gates(
+        self, req: DeliveryRequest, rec: DeliveryRecord, permissions: PermissionPort, approved: frozenset[str]
+    ) -> bool:
+        if self._config.require_review and req.review != "pass":
+            self._hold(rec, "review", f"merging needs a passing independent review (review={req.review})")
+            return False
+        return self._gate(MERGE_TOOL, req, rec, permissions, approved)
+
     def _merge(
         self, req: DeliveryRequest, rec: DeliveryRecord, permissions: PermissionPort, approved: frozenset[str],
         is_interrupted: Callable[[], bool],
     ) -> None:
+        # The delivery step's own order of the tools: the merge gates before any wait (an approval is asked for
+        # first), then CI and merge until the PR is merged or the base keeps moving.
         cfg, cwd = self._config, req.workdir
-        if cfg.require_review and req.review != "pass":
-            self._hold(rec, "review", f"merging needs a passing independent review (review={req.review})")
-            return
-        if not self._gate(MERGE_TOOL, req, rec, permissions, approved):
+        if not self._merge_gates(req, rec, permissions, approved):
             return
         while rec.base_moves < _MAX_MAIN_MOVES:
-            ci = self._wait_for_ci(req, rec, cwd, is_interrupted)
-            if rec.wait_id and ci == "passed" and rec.review_decision in ("REVIEW_REQUIRED", "CHANGES_REQUESTED"):
-                remaining = self._deadline(req, rec) - self._clock()
-                reason = f"PR #{rec.pr_number} review: {rec.review_decision}"
-                if remaining <= 0:
-                    rec.ci_since = 0.0
-                    raise _Problem(reason, "等待合并时，GitHub 评审未在规定时间内通过")
-                raise DeliveryWaiting(rec.wait_id, remaining, reason)
-            with self._repo_lock(cwd):
-                base_sha = self._fetch_base(cwd)
-                moved = ci == "stale" or (
-                    base_sha != rec.base_sha and bool(cfg.version_file)
-                    and self._version_at(cwd, base_sha) != rec.base_version
-                )
-                if not moved:
-                    method = f"--{cfg.merge_method}"
-                    merged = self._gh(cwd, "pr", "merge", str(rec.pr_number), method, "--match-head-commit",
-                                      rec.head_sha, check=False)
-                    refusal = merged.stderr or merged.stdout
-                    if merged.returncode != 0 and (_CONFLICT_REFUSAL.search(refusal) or (
-                            _NOT_MERGEABLE.search(refusal) and self._conflicting(cwd, rec.pr_number))):
-                        # The base moved into a conflict after CI passed; GitHub's mergeability was not known yet.
-                        moved = True
-                        rec.history.append(f"PR #{rec.pr_number} could not be merged into {cfg.remote}/"
-                                           f"{cfg.base_branch}; merging {cfg.remote}/{cfg.base_branch} again")
-                    elif merged.returncode != 0:
-                        raise _remote_problem("gh pr merge failed", merged)
-                if not moved:
-                    view = self._gh(cwd, "pr", "view", str(rec.pr_number), "--json", "state,mergeCommit")
-                    try:
-                        data = cast(dict[str, Any], json.loads(view.stdout))
-                    except (json.JSONDecodeError, TypeError):
-                        raise _Problem(f"gh pr view returned no JSON: {_tail(view.stdout, 300)}",
-                                       "核对 PR 时无法读取 GitHub 返回的状态") from None
-                    if data.get("state") != "MERGED":
-                        raise _Problem(f"PR #{rec.pr_number} is {data.get('state')} after merging",
-                                       "请求合并后，GitHub 尚未确认 PR 已合并")
-                    rec.state, rec.merge_sha = "merged", self._merge_oid(data)
-                    rec.verified_sha = rec.pushed_sha
-                    rec.history.append(f"PR #{rec.pr_number} merged as {rec.merge_sha[:12]}")
+            if self.wait_ci(req, rec, is_interrupted=is_interrupted) == "passed":
+                if self.merge(req, rec, permissions=permissions, approved=approved) != "moved":
                     return
+            else:
+                with self._repo_lock(cwd):
+                    self._fetch_base(cwd)
             # The base's version changed after this PR computed its own (a concurrent PR merged first), or the PR
             # conflicts with the base: GitHub will not run CI for it or refused the merge. A conflict that git cannot
             # resolve here goes back to the developer as a hand-back.
