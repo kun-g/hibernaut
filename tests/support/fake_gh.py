@@ -54,10 +54,6 @@ def run(command, *, env, cwd):
         if argv[2] not in logs:
             return result(code=1, stderr=f"fake gh: no log for run {argv[2]}\n")
         return result(logs[argv[2]])
-    if argv[:2] == ["repo", "view"]:
-        allowed = state.get("merge_allowed", ["squash", "merge", "rebase"])
-        keys = {"squash": "squashMergeAllowed", "merge": "mergeCommitAllowed", "rebase": "rebaseMergeAllowed"}
-        return result(json.dumps({key: method in allowed for method, key in keys.items()}))
     if len(argv) < 2 or argv[0] != "pr":
         return result(code=2, stderr="fake gh: unsupported\n")
     cmd = argv[1]

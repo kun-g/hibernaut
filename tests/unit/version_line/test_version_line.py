@@ -32,7 +32,7 @@ def test_other_assignments_are_not_the_version_line(text: str) -> None:
 def test_the_version_file_and_the_merge_method_are_deployment_wiring() -> None:
     d = parse_delivery("projects.p.delivery", {"version_file": "backend/version.go", "merge_method": "merge"}, repo="o/r")
     assert (d.version_file, d.merge_method) == ("backend/version.go", "merge")
-    assert parse_delivery("projects.p.delivery", {}, repo="o/r").merge_method == ""
+    assert parse_delivery("projects.p.delivery", {}, repo="o/r").merge_method == "squash"
     assert parse_release("projects.p.release", {"version_file": "backend/version.go"}).version_file == "backend/version.go"
     assert parse_release("projects.p.release", {}).version_file == ""
 

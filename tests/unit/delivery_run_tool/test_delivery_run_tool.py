@@ -82,8 +82,7 @@ def case() -> Any:
     with (patch.object(d, "_gh", c.gh), patch.object(d, "_git", c.git),
           patch.object(d, "_conflicting", return_value=False), patch.object(d, "_fetch_base", return_value=BASE),
           patch.object(d, "_merge_gates", return_value=True), patch.object(d, "_delete_remote_branch"),
-          patch.object(d, "_repo_lock", return_value=contextlib.nullcontext()),
-          patch.object(d, "_merge_method", return_value="squash")):
+          patch.object(d, "_repo_lock", return_value=contextlib.nullcontext())):
         yield c
 
 

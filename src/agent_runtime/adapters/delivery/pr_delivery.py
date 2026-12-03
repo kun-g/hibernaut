@@ -25,9 +25,6 @@ Bump = Literal["major", "minor", "patch", "skip"]
 BUMP_FOR_KIND: dict[str, Bump] = {"breaking": "major", "feature": "minor", "fix": "patch", "test_docs": "skip"}
 MergeMethod = Literal["squash", "merge", "rebase"]
 MERGE_METHODS: tuple[MergeMethod, ...] = ("squash", "merge", "rebase")
-# With no merge_method in the deployment file, the first of these the repository's GitHub settings allow.
-_ALLOWED_FIELDS: tuple[tuple[MergeMethod, str], ...] = (
-    ("squash", "squashMergeAllowed"), ("merge", "mergeCommitAllowed"), ("rebase", "rebaseMergeAllowed"))
 IssueLink = Literal["closes", "refs", "none"]
 ISSUE_LINKS: tuple[IssueLink, ...] = ("closes", "refs", "none")
 # Who calls the delivery tools: Hibernaut's code in its fixed order, or the developer session itself ("" = the sde
@@ -105,8 +102,7 @@ class DeliveryConfig:
     require_ci: bool = True
     ci_timeout_seconds: float = 1800.0
     ci_poll_seconds: float = 30.0
-    # "" = the first method the repository's GitHub settings allow (squash, merge, rebase).
-    merge_method: MergeMethod | Literal[""] = ""
+    merge_method: MergeMethod = "squash"
     git_command: str = "git"
     gh_command: str = "gh"
     # Release the resumable SDE terminal after verified PR delivery or a verified no-change result.
@@ -186,7 +182,7 @@ def parse_delivery(where: str, raw: object, *, repo: str) -> DeliveryConfig:
             raise ValueError(f"{where}: checks must be a list of commands, each a non-empty list of strings")
         checks.append(tuple(str(a) for a in argv))
     method = item.get("merge_method", d.merge_method)
-    if method != "" and method not in MERGE_METHODS:
+    if method not in MERGE_METHODS:
         raise ValueError(f"{where}: merge_method must be one of {', '.join(MERGE_METHODS)}")
     issue_link = item.get("issue_link", d.issue_link)
     if not isinstance(issue_link, str) or issue_link not in ISSUE_LINKS:
@@ -482,8 +478,6 @@ _REMOTE_TRANSIENT = re.compile(
 def _operation(argv: Sequence[str]) -> str:
     if argv[1] == "run":
         return "重跑失败的 CI 检查"
-    if argv[1] == "repo":
-        return "查询仓库的合并方式"
     if argv[1] == "pr":
         return {"checks": "查询合并前的检查状态", "create": "创建 PR", "edit": "更新 PR", "list": "查询 PR",
                 "view": "核对 PR 状态", "merge": "合并 PR", "comment": "在 PR 上发评论"}.get(argv[2], "访问 GitHub")
@@ -836,7 +830,7 @@ class PRDelivery:
             base_sha = self._fetch_base(cwd)
             if base_sha != rec.base_sha and bool(cfg.version_file) and self._version_at(cwd, base_sha) != rec.base_version:
                 return "moved"
-            method = f"--{self._merge_method(cwd)}"
+            method = f"--{cfg.merge_method}"
             merged = self._gh(cwd, "pr", "merge", str(rec.pr_number), method, "--match-head-commit",
                               rec.head_sha, check=False)
             refusal = merged.stderr or merged.stdout
@@ -1263,24 +1257,6 @@ class PRDelivery:
 
     def _title(self, req: DeliveryRequest) -> str:
         return " ".join(req.title.split())[:120] or f"Task {req.work_key}"
-
-    def _merge_method(self, cwd: Path) -> str:
-        cfg = self._config
-        if cfg.merge_method:
-            return cfg.merge_method
-        view = self._run([cfg.gh_command, "repo", "view", *([cfg.repo] if cfg.repo else []), "--json",
-                          ",".join(key for _, key in _ALLOWED_FIELDS)], cwd)
-        if view.returncode != 0:
-            raise _remote_problem("gh repo view failed", view)
-        try:
-            allowed = cast(dict[str, Any], json.loads(view.stdout))
-        except (json.JSONDecodeError, TypeError):
-            raise _Problem(f"gh repo view returned no JSON: {_tail(view.stdout, 300)}",
-                           "查询仓库的合并方式时无法读取 GitHub 返回的设置") from None
-        method = next((m for m, key in _ALLOWED_FIELDS if allowed.get(key) is True), None)
-        if method is None:
-            raise _Problem(f"{cfg.repo or 'the repository'} allows no merge method", "仓库设置不允许任何合并方式")
-        return method
 
     def _issue_line(self, issue: str) -> str:
         # GitHub closes the issue on merge for "Closes", and only links it for "Refs".

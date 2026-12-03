@@ -70,7 +70,6 @@ def tools(request: pytest.FixtureRequest) -> Any:
     with (patch.object(delivery, "_gh", side_effect=gh) as gh_mock,
           patch.object(delivery, "_git", side_effect=AssertionError("unexpected git call")) as git_mock,
           patch.object(delivery, "_conflicting", return_value=False),
-          patch.object(delivery, "_merge_method", return_value="squash"),
           patch.object(delivery, "_fetch_base", return_value=BASE),
           patch.object(delivery, "_repo_lock", return_value=contextlib.nullcontext())):
         yield Tools(delivery, gh_mock, git_mock, record, req, checks)
