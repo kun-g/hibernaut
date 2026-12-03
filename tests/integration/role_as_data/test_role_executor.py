@@ -76,6 +76,8 @@ def test_a_role_written_as_data_runs_with_its_instructions_tools_and_report(setu
     argv = call["argv"]
     assert Path(call["cwd"]).resolve() == setup.checkout.resolve()
     assert argv[argv.index("--allowedTools") + 1] == "Read,Grep,Glob"
+    # The session has exactly these built-in tools and no MCP server Hibernaut did not pass.
+    assert argv[argv.index("--tools") + 1] == "Read,Grep,Glob" and "--strict-mcp-config" in argv
     assert set(argv[argv.index("--disallowedTools") + 1].split(",")) >= {"Edit", "Write", "MultiEdit",
                                                                           "NotebookEdit", "Agent", "Task"}
     assert json.loads(argv[argv.index("--json-schema") + 1]) == REPORT
@@ -142,7 +144,7 @@ def test_a_tool_the_table_blocks_for_the_role_is_refused_to_the_agent(setup: Set
               [event()])
     assert isinstance(out, Emit) and out.status == "done"
     argv = calls(setup.log)[0]["argv"]
-    assert argv[argv.index("--allowedTools") + 1] == "Read,Grep"
+    assert argv[argv.index("--allowedTools") + 1] == "Read,Grep" == argv[argv.index("--tools") + 1]
     assert "Glob" in argv[argv.index("--disallowedTools") + 1].split(",")
 
 
@@ -150,6 +152,18 @@ def test_a_tool_the_table_leaves_to_a_person_makes_the_launch_wait(setup: Setup)
     out = run(setup.config({"roles": {"tester": {"allow": ["tester.launch", "Read", "Grep"], "person": ["Glob"]}}}),
               [event()])
     assert isinstance(out, Suspend) and "Glob" in out.prompt and calls(setup.log) == []
+
+
+def test_an_approval_is_for_the_tiers_it_was_asked_under(setup: Setup) -> None:
+    # Asked with Glob blocked (withheld); the table then leaves Glob to a person: the approval does not cover it.
+    asked = setup.config({"roles": {"tester": {"allow": ["Read", "Grep"], "block": ["Glob"]}}})
+    waiting = run(asked, [event()])
+    assert isinstance(waiting, Suspend)
+    session = SessionRef(session_id=waiting.session_id or "s", inbox_id="proj:demo", executor_id="tester-1",
+                         checkpoint=waiting.session_checkpoint, pending_request_id=waiting.request_id)
+    later = setup.config({"roles": {"tester": {"allow": ["Read", "Grep"], "person": ["Glob"]}}})
+    again = run(later, [event("ok", approval_request_id=waiting.request_id, approved=True)], session)
+    assert isinstance(again, Suspend) and calls(setup.log) == []
 
 
 def test_staging_an_existing_edit_is_a_changed_checkout(setup: Setup, monkeypatch: pytest.MonkeyPatch) -> None:

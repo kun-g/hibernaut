@@ -104,7 +104,7 @@ class RoleExecutor:
         if checkout is None or not Path(checkout).expanduser().is_dir():
             return self._emit(session_id, f"no project checkout for inbox '{inbox_id}'", "failed")
         workdir = Path(checkout).expanduser().resolve()
-        args = self._launch_args(workdir)
+        args = self._launch_args(workdir, caps)
         pending = session.pending_request_id if session is not None else None
         waiting = _waiting(session.checkpoint) if session is not None and pending else None
         approved: dict[str, Any] | None = None
@@ -145,10 +145,13 @@ class RoleExecutor:
         return Emit(messages=(f"[{self._profile.name}] {self._spec.name} report\n{text}",), session_id=session_id,
                     executor_session_id=native)
 
-    def _launch_args(self, workdir: Path) -> dict[str, Any]:
+    def _launch_args(self, workdir: Path, caps: RunCapabilities) -> dict[str, Any]:
         p = self._profile
+        # Each tool with its tier now: an approval is for these tools at these tiers, so a table changed while the
+        # launch waited asks again.
+        tools = {t: self._tier(caps, t) for t in self._spec.tools}
         return {"executor": p.name, "role": self._spec.name, "launch_tool": self._spec.launch_tool,
-                "tools": list(self._spec.tools), "workdir": str(workdir), "harness": p.harness,
+                "tools": tools, "workdir": str(workdir), "harness": p.harness,
                 "launcher": p.launcher.name, "billing": p.billing, "model": p.model, "effort": p.effort}
 
     def _gate(self, caps: RunCapabilities, args: dict[str, Any]) -> PermissionDecision:
@@ -171,13 +174,20 @@ class RoleExecutor:
         spec = self._spec
         # A tool the project's table blocks for this role is refused even though the role lists it. A read-only role
         # never gets a file-writing tool or a subagent, whatever it lists.
-        blocked = [t for t in spec.tools if caps.permissions.check(t, {}).action == "block"]
+        blocked = [t for t in spec.tools if self._tier(caps, t) == "block"]
         allowed = [t for t in spec.tools if t not in blocked]
         denied = tuple(dict.fromkeys((*spec.denied_tools, *blocked, *WRITE_TOOLS, *SUBAGENT_TOOLS)))
-        args = ["--disallowedTools", ",".join(denied)]
+        # --tools is the whole set of built-in tools the session has (allowedTools only skips asking, and the user's
+        # own settings could allow more); --strict-mcp-config keeps out every MCP server Hibernaut does not pass.
+        args = ["--tools", ",".join(allowed), "--strict-mcp-config", "--disallowedTools", ",".join(denied)]
         if allowed:
             args = ["--allowedTools", ",".join(allowed), *args]
         return args
+
+    @staticmethod
+    def _tier(caps: RunCapabilities, tool: str) -> str:
+        decision = caps.permissions.check(tool, {})
+        return decision.ask if decision.action == "defer" else decision.action
 
     def _prompt(self, inbox_id: str, events: Sequence[Event]) -> str:
         return f"You are agent '{self._profile.name}' in inbox '{inbox_id}'.\n\n{self._events(events)}"

@@ -11,7 +11,8 @@ from agent_runtime.adapters.delivery import CHANGE_KINDS
 from agent_runtime.adapters.executor_cli.reviewer import REVIEW_SCHEMA, CoderReviewerExecutor
 from agent_runtime.adapters.executor_cli.review_scope import BASES
 from agent_runtime.adapters.executor_cli.role_executor import RoleExecutor
-from agent_runtime.adapters.executor_cli.role_spec import BUILTIN_ROLE_SPECS
+from agent_runtime.adapters.executor_cli.peer_handoff import RESULT_IDS
+from agent_runtime.adapters.executor_cli.role_spec import BUILTIN_ROLE_SPECS, RESERVED_FIELDS
 from agent_runtime.adapters.executor_cli.sde import SDE_SCHEMA, SDEExecutor
 from agent_runtime.adapters.executor_cli.steward import STEWARD_SCHEMA, StewardExecutor
 from agent_runtime.app.config import parse_config
@@ -65,6 +66,14 @@ def test_the_role_s_permission_table_tiers_its_launch_tool(root: Path) -> None:
     ({"instructions": ["roles/SKILL.md"], "report": {"type": "object", "properties": {"turn": {"type": "string"}}}},
      "turn is reserved"),
     ({"instructions": ["roles/SKILL.md"], "report": {"type": "object", "required": ["turn"]}}, "turn is reserved"),
+    ({"instructions": ["roles/SKILL.md"], "report": {"type": "object", "if": {}, "then": {"required": ["turn"]}}},
+     "turn is reserved"),
+    ({"instructions": ["roles/SKILL.md"], "report": {"type": "object", "required": ["task_id"]}},
+     "task_id is reserved"),
+    ({"instructions": ["roles/SKILL.md"], "report": {"type": "object", "properties": {"s": {"pattern": 17}}}},
+     "pattern must be a string"),
+    ({"instructions": ["roles/SKILL.md"], "report": {"type": "object", "required": [[]]}},
+     "required must be a list of strings"),
     ({"instructions": ["roles/SKILL.md"], "report": {"type": "object", "properties": {"b": {"enum": [True]}}}},
      "enum must be a list of strings"),
     ({"instructions": ["roles/SKILL.md"], "report": {"type": "object", "properties": {"s": {"pattern": "("}}}},
@@ -110,6 +119,8 @@ def test_the_built_in_roles_are_the_same_kind_of_data() -> None:
     assert REVIEW_SCHEMA["properties"]["blocking"]["items"]["properties"]["basis"]["enum"] == list(BASES)
     assert sde.checkout == "worktree" and reviewer.checkout == steward.checkout == "readonly"
     assert "Edit" in sde.tools and "Edit" in reviewer.denied_tools and steward.tools == ()
+    # The fields a transport sets beside the report stay reserved.
+    assert set(RESULT_IDS) <= set(RESERVED_FIELDS)
 
 
 def test_an_autonomous_node_named_a_data_role_says_it_runs_only_on_the_hub(root: Path) -> None:
