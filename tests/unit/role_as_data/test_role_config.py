@@ -56,6 +56,14 @@ def test_the_role_s_permission_table_tiers_its_launch_tool(root: Path) -> None:
 @pytest.mark.parametrize(("role", "error"), [
     ({"instructions": ["roles/SKILL.md"], "report": "roles/report.json", "tools": ["Edit"]}, "can change the checkout"),
     ({"instructions": ["roles/SKILL.md"], "report": "roles/report.json", "tools": ["Bash"]}, "can change the checkout"),
+    ({"instructions": ["roles/SKILL.md"], "report": "roles/report.json", "tools": ["Bash(npm run fmt:*)"]},
+     "can change the checkout"),
+    ({"instructions": ["roles/SKILL.md"], "report": {"type": "object", "properties": {"n": {"type": "number"}}}},
+     "type must be one of"),
+    ({"instructions": ["roles/SKILL.md"], "report": {"type": "object", "properties": {"s": {"minLength": 3}}}},
+     "minLength cannot be checked"),
+    ({"instructions": ["roles/SKILL.md"], "report": {"type": "object", "properties": {"turn": {"type": "string"}}}},
+     "turn is reserved"),
     ({"instructions": ["roles/SKILL.md"], "report": "roles/report.json", "checkout": "worktree"}, "read-only"),
     ({"instructions": ["roles/missing.md"], "report": "roles/report.json"}, "no file at"),
     ({"instructions": ["roles/SKILL.md"]}, "report is required"),
@@ -97,3 +105,12 @@ def test_the_built_in_roles_are_the_same_kind_of_data() -> None:
     assert REVIEW_SCHEMA["properties"]["blocking"]["items"]["properties"]["basis"]["enum"] == list(BASES)
     assert sde.checkout == "worktree" and reviewer.checkout == steward.checkout == "readonly"
     assert "Edit" in sde.tools and "Edit" in reviewer.denied_tools and steward.tools == ()
+
+
+def test_an_autonomous_node_named_a_data_role_says_it_runs_only_on_the_hub(root: Path) -> None:
+    from agent_runtime.app.autonomous_node import _build_node_executors  # pyright: ignore[reportPrivateUsage]
+
+    cfg = parse_config(raw(root, root / "checkout"), base_dir=root)
+    with pytest.raises(ValueError, match="runs only on the hub"):
+        _build_node_executors(cfg, state_dir=root / "node", project_filter=(), role_filter=(),
+                              executor_filter=("tester-1",))

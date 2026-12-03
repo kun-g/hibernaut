@@ -19,6 +19,15 @@ ROLE_KEYS = frozenset({"description", "instructions", "tools", "denied_tools", "
                        "interactive"})
 # Tools that write files; a read-only role may neither list them nor leave them out of denied_tools by accident.
 WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+# The only shell a read-only role may name: git commands that read the repository. Any other command could write.
+READ_ONLY_BASH = tuple(f"Bash(git {cmd}:*)" for cmd in ("diff", "log", "show", "status", "blame", "grep", "ls-files"))
+# The JSON Schema keywords Hibernaut checks a report against (handoff_mcp.schema_errors); a schema that relies on any
+# other one could pass a report Hibernaut cannot check.
+_SCHEMA_TYPES = ("object", "array", "string", "boolean")
+_SCHEMA_KEYS = frozenset({"type", "enum", "required", "properties", "items", "pattern", "if", "then", "description",
+                          "title"})
+# The interactive handoff names each turn with this argument beside the report's own fields.
+_RESERVED_FIELDS = ("turn",)
 _NAME = re.compile(r"[a-z][a-z0-9-]*")
 
 
@@ -76,6 +85,22 @@ def _report(where: str, raw: object, base_dir: Path) -> dict[str, Any]:
     return cast(dict[str, Any], raw)
 
 
+def _check_schema(where: str, schema: object) -> None:
+    if not isinstance(schema, dict):
+        raise ValueError(f"{where} must be a JSON schema object")
+    node = cast(dict[str, Any], schema)
+    unknown = sorted(set(node) - _SCHEMA_KEYS)
+    if unknown:
+        raise ValueError(f"{where}: {', '.join(unknown)} cannot be checked (supported: {', '.join(sorted(_SCHEMA_KEYS))})")
+    if "type" in node and node["type"] not in _SCHEMA_TYPES:
+        raise ValueError(f"{where}.type must be one of {', '.join(_SCHEMA_TYPES)}")
+    for key, sub in cast(dict[str, Any], node.get("properties", {})).items():
+        _check_schema(f"{where}.properties.{key}", sub)
+    for key in ("items", "if", "then"):
+        if key in node:
+            _check_schema(f"{where}.{key}", node[key])
+
+
 def parse_role_spec(name: str, raw: Mapping[str, Any], *, base_dir: Path, where: str, builtin: bool = False) -> RoleSpec:
     # Relative paths (instructions, report) resolve against base_dir: the role's directory or the deployment file's.
     if not _NAME.fullmatch(name):
@@ -108,13 +133,17 @@ def parse_role_spec(name: str, raw: Mapping[str, Any], *, base_dir: Path, where:
         if checkout != "readonly":
             # Writing needs a task worktree, its lease and a delivery: only the built-in sde has them.
             raise ValueError(f"{where}.checkout: a role declared in [roles] works read-only in the project's checkout")
-        if writes := [t for t in tools if t in WRITE_TOOLS or t == "Bash"]:
+        if writes := [t for t in tools if t in WRITE_TOOLS or (t.startswith("Bash") and t not in READ_ONLY_BASH)]:
             raise ValueError(f"{where}.tools: {', '.join(writes)} can change the checkout of a read-only role; "
-                             "name read-only commands instead, such as \"Bash(git log:*)\"")
+                             f"the shell commands it may name are {', '.join(READ_ONLY_BASH)}")
+    report = _report(where, raw["report"], base_dir)
+    if not builtin:
+        _check_schema(f"{where}.report", report)
+        if taken := [f for f in _RESERVED_FIELDS if f in report.get("properties", {})]:
+            raise ValueError(f"{where}.report: the field {', '.join(taken)} is reserved for the interactive handoff")
     return RoleSpec(
         name=name, description=description.strip(), instructions=instructions, tools=tools, denied_tools=denied,
-        launch_tool=launch_tool.strip(), report=_report(where, raw["report"], base_dir), checkout=checkout,
-        interactive=interactive, builtin=builtin,
+        launch_tool=launch_tool.strip(), report=report, checkout=checkout, interactive=interactive, builtin=builtin,
     )
 
 

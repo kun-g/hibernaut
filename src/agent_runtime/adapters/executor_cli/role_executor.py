@@ -18,7 +18,7 @@ from agent_runtime.adapters.executor_cli.handoff_mcp import schema_errors
 from agent_runtime.adapters.executor_cli.orca import OrcaVisibleRunner, TerminalUnavailable, terminal_title
 from agent_runtime.adapters.executor_cli.peer import SUBAGENT_TOOLS
 from agent_runtime.adapters.executor_cli.process import is_approval
-from agent_runtime.adapters.executor_cli.reviewer import ReviewAborted, worktree_fingerprint
+from agent_runtime.adapters.executor_cli.reviewer import ReviewAborted, git_output, worktree_fingerprint
 from agent_runtime.adapters.executor_cli.role_spec import WRITE_TOOLS, RoleSpec
 from agent_runtime.core.models import Emit, EmitStatus, Event, RunOutcome, SessionRef, Suspend, new_id
 from agent_runtime.core.ports import RunCapabilities
@@ -34,6 +34,15 @@ delete nothing. A change to it voids your result.
 - Hand back exactly one result in the JSON schema you are given; it is what Hibernaut delivers for this run.
 
 Role instructions below come from the Hibernaut deployment and describe how this role works."""
+
+
+def _checkpoint(launch: dict[str, Any], prompt: str) -> str:
+    return json.dumps({_CHECKPOINT_KEY: {"launch": launch, "prompt": prompt}}, ensure_ascii=False)
+
+
+def _fingerprint(workdir: Path) -> tuple[str, str]:
+    # The files (tracked and untracked) and what is staged: staging an existing edit changes no file.
+    return worktree_fingerprint(workdir), git_output(workdir, "diff", "--cached", "--binary")
 
 
 def _waiting(state: str | None) -> dict[str, Any] | None:
@@ -94,29 +103,28 @@ class RoleExecutor:
         if waiting is not None:
             assert session is not None
             answers = [e for e in events if e.payload.get("approval_request_id") == pending]
+            arrived = [e for e in events if not is_approval(e)]
+            prompt = str(waiting.get("prompt", "")) + (f"\n\n{self._events(arrived)}" if arrived else "")
             if not answers:
-                return Suspend(request_id=pending or new_id("req"), prompt="",
-                               session_checkpoint=session.checkpoint or "{}", session_id=session_id)
+                # What arrived meanwhile goes into the launch the person is deciding on; the worker settles it now.
+                return Suspend(request_id=pending or new_id("req"), prompt="", session_id=session_id,
+                               session_checkpoint=_checkpoint(cast(dict[str, Any], waiting.get("launch")), prompt))
             if answers[-1].payload.get("approved") is not True:
                 return self._emit(session_id, "launch declined", "stopped")
             approved = cast(dict[str, Any], waiting.get("launch"))
-            arrived = [e for e in events if not is_approval(e)]
-            prompt = str(waiting.get("prompt", "")) + (f"\n\n{self._events(arrived)}" if arrived else "")
         # Judged at every launch: an approval answers one wait for this same launch and never lifts a block.
         decision = caps.permissions.check(self._spec.launch_tool, args)
         if decision.action == "block":
             return self._emit(session_id, decision.reason, "refused")
         if decision.action == "defer" and approved != args:
             return Suspend(request_id=decision.request_id or new_id("req"), prompt=decision.reason,
-                           session_checkpoint=json.dumps({_CHECKPOINT_KEY: {"launch": args, "prompt": prompt}},
-                                                         ensure_ascii=False),
-                           session_id=session_id)
+                           session_checkpoint=_checkpoint(args, prompt), session_id=session_id)
         if isinstance(self._terminal, TerminalUnavailable):
             return self._emit(session_id, f"interactive run not started: {self._terminal.reason}", "failed")
         try:
-            before = await asyncio.to_thread(worktree_fingerprint, workdir)
+            before = await asyncio.to_thread(_fingerprint, workdir)
             report, native = await self._run(workdir, prompt, caps, inbox_id)
-            after = await asyncio.to_thread(worktree_fingerprint, workdir)
+            after = await asyncio.to_thread(_fingerprint, workdir)
         except (ClaudeCodeError, ReviewAborted) as exc:
             return self._emit(session_id, str(exc), "failed")
         if after != before:
@@ -130,16 +138,20 @@ class RoleExecutor:
 
     def _launch_args(self, workdir: Path) -> dict[str, Any]:
         p = self._profile
-        return {"executor": p.name, "role": self._spec.name, "workdir": str(workdir), "harness": p.harness,
+        return {"executor": p.name, "role": self._spec.name, "launch_tool": self._spec.launch_tool,
+                "tools": list(self._spec.tools), "workdir": str(workdir), "harness": p.harness,
                 "launcher": p.launcher.name, "billing": p.billing, "model": p.model, "effort": p.effort}
 
-    def _role_args(self) -> list[str]:
+    def _role_args(self, caps: RunCapabilities) -> list[str]:
         spec = self._spec
-        # A read-only role never gets a file-writing tool or a subagent, whatever it lists.
-        denied = tuple(dict.fromkeys((*spec.denied_tools, *WRITE_TOOLS, *SUBAGENT_TOOLS)))
+        # A tool the project's table blocks for this role is refused even though the role lists it. A read-only role
+        # never gets a file-writing tool or a subagent, whatever it lists.
+        blocked = [t for t in spec.tools if caps.permissions.check(t, {"role": spec.name}).action == "block"]
+        allowed = [t for t in spec.tools if t not in blocked]
+        denied = tuple(dict.fromkeys((*spec.denied_tools, *blocked, *WRITE_TOOLS, *SUBAGENT_TOOLS)))
         args = ["--disallowedTools", ",".join(denied)]
-        if spec.tools:
-            args = ["--allowedTools", ",".join(spec.tools), *args]
+        if allowed:
+            args = ["--allowedTools", ",".join(allowed), *args]
         return args
 
     def _prompt(self, inbox_id: str, events: Sequence[Event]) -> str:
@@ -161,13 +173,13 @@ class RoleExecutor:
         if isinstance(terminal, OrcaVisibleRunner):
             reply = await terminal.converse(
                 p, title=terminal_title(p.name, spec.name, inbox_id), workdir=workdir, prompt=prompt,
-                schema=spec.report, role_args=(*self._role_args(), "--append-system-prompt", system),
+                schema=spec.report, role_args=(*self._role_args(caps), "--append-system-prompt", system),
                 is_interrupted=caps.is_interrupted, schema_name=spec.name, inbox_id=inbox_id,
             )
             return reply.data, reply.native_session_id
         result = await run_claude_code(
             p, cwd=workdir, prompt=prompt, permission_mode="dontAsk",
-            role_args=("--no-session-persistence", *self._role_args(), "--json-schema", json.dumps(spec.report),
+            role_args=("--no-session-persistence", *self._role_args(caps), "--json-schema", json.dumps(spec.report),
                        "--append-system-prompt", system),
             env=child_env(p, os.environ), is_interrupted=caps.is_interrupted, poll_interval=self._interrupt_poll_interval,
         )

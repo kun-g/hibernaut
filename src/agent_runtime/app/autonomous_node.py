@@ -210,6 +210,9 @@ def _build_node_executors(
     )
     for name in names:
         validate_node_executor(name, hb_config.agents)
+        role = hb_config.agents[name].role
+        if role is not None and not hb_config.role_specs[role].builtin:
+            raise ValueError(f"autonomous executor '{name}' has role '{role}' from [roles], which runs only on the hub")
     if unknown := set(project_filter) - hb_config.projects.keys():
         raise ValueError(f"unknown autonomous projects: {', '.join(sorted(unknown))}")
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
