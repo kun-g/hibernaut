@@ -112,9 +112,10 @@ class ToolTests(unittest.TestCase):
             self.assertNotIn(phrase, text)
         self.assertIn("continues", text)
 
-    def test_a_project_steward_s_tools_are_what_they_were(self) -> None:
+    def test_a_project_steward_adds_to_an_open_task_of_its_project(self) -> None:
         text = self.text(False)
-        self.assertNotIn("continues", text)
+        self.assertIn("The key of an open task in target_inbox", text)
+        self.assertIn("One task per inbox", text)
         self.assertIn("An inbox of this project", text)
         self.assertEqual(StewardTools.definitions(), StewardTools.definitions(projectless=False))
 

@@ -202,6 +202,8 @@ curl -sS http://127.0.0.1:8080/events -H 'Content-Type: application/json' -d '{
   "payload": {"agent_id": "remote-claude", "title": "只读仓库查询", "body": "读 README.md，列出提交前要跑的检查命令，并写明依据的文件与行。"}}'
 ```
 
+主 Inbox 默认 agent 是 `steward` 的项目会分诊外部事件（[`docs/inbox-conventions.md`](../../docs/inbox-conventions.md)「入口与分诊」）：这条单改投 `proj:hibernaut`，`agent_id` 只作提示，由 Steward 转投到 `proj:hibernaut:ro:<slug>`。这种项目下面的查询把 `inbox_id = 'proj:hibernaut:runner-agent'` 换成 `inbox_id LIKE 'proj:hibernaut:ro:%'`，回执里的 `inbox_id` 是 `proj:hibernaut`。
+
 1. **账本**（默认与 `db_path` 同目录）：
 
    ```bash

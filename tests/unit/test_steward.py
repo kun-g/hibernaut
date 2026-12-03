@@ -216,11 +216,13 @@ class DaemonReturnTests(DaemonCase):
         self.assertEqual([failed for _, failed in self.answers], [True] * 5)
         self.assertEqual(len(daemon.inbox.list_events()), 1)
 
-    async def test_agent_outside_the_whitelist_is_refused_end_to_end(self) -> None:
+    async def test_an_agent_named_from_outside_is_only_a_hint_to_the_steward(self) -> None:
+        self.steps = iter([{}])
         daemon = await self.run_daemon((MAIN, "feishu:1", {"text": "x", "agent_id": "sde"}))
-        self.assertEqual([e.status for e in daemon.inbox.list_events()], ["failed"])
-        self.assertEqual(self.roles, [])
-        self.assertEqual([m.metadata["kind"] for m in daemon.outbox.fetch_pending(limit=5)], ["agent_refused"])
+        [event] = daemon.inbox.list_events()
+        self.assertEqual((event.status, event.payload["requested_agent"]), ("done", "sde"))
+        self.assertEqual(event.payload["agent_id"], "steward")
+        self.assertEqual(self.roles, ["steward"])
 
 
 if __name__ == "__main__":
