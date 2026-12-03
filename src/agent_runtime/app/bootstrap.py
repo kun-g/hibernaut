@@ -7,7 +7,7 @@ import os
 import socket
 import ssl
 import sys
-from collections.abc import MutableMapping
+from collections.abc import Callable, MutableMapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -40,8 +40,8 @@ from agent_runtime.adapters.storage_sqlite import (
 from agent_runtime.adapters.executor_cli.node_reclaim import NodeWorkspaceReclaimer
 from agent_runtime.adapters.executor_cli.remote_dev import RemoteDevelopment
 from agent_runtime.adapters.storage_sqlite.node_workspaces import SQLiteNodeWorkspaceStore
-from agent_runtime.adapters.executor_cli.sde import SDEExecutor
-from agent_runtime.adapters.autonomous_bridge import AutonomousRunnerBridge
+from agent_runtime.adapters.executor_cli.process import task_work_key
+from agent_runtime.adapters.autonomous_bridge import AutonomousRunnerBridge, PreviousOwner
 from agent_runtime.adapters.autonomous_node import AutonomousNodeDaemon
 from agent_runtime.adapters.runner_bridge import HostSlots, RunnerExecutorBridge
 from agent_runtime.app.config import (
@@ -52,7 +52,8 @@ from agent_runtime.app.config import (
     RunnerLinkConfig,
     runner_driver,
 )
-from agent_runtime.core.ports import ChannelPort, RunCapabilities
+from agent_runtime.core.models import Event, SessionRef
+from agent_runtime.core.ports import ChannelPort, ExecutorPort, RunCapabilities
 from agent_runtime.engine import (
     AgentWorker,
     EventHandler,
@@ -226,17 +227,19 @@ class RunnerHandle:
             self._port.on_node_online = reclaimer.node_online
 
     def autonomous_bridge(
-        self, executor_id: str, project: ProjectConfig, *, interactive: bool = False, legacy: SDEExecutor | None = None,
+        self, executor_id: str, project: ProjectConfig, *, interactive: bool = False, legacy: PreviousOwner | None = None,
+        local: ExecutorPort | None = None, readonly: bool = False, portable: bool = False,
+        work_key_for: Callable[[Sequence[Event], SessionRef | None], str] = task_work_key,
     ) -> AutonomousRunnerBridge | None:
-        if not self._nodes or executor_id not in self._link.autonomous.roles:
+        if not self._nodes or executor_id not in self._link.autonomous.selected:
             return None
         auto = self._link.autonomous
         return AutonomousRunnerBridge(
             runner=self._port,
             executor_id=executor_id,
             project_key=project.name,
-            legacy=legacy,
-            thin=self.remote_development(project, resume=True),
+            legacy=legacy, local=local, readonly=readonly, portable=portable, work_key_for=work_key_for,
+            thin=self.remote_development(project, resume=True) if legacy is not None else None,
             timeout_seconds=auto.timeout_seconds,
             node_wait_seconds=self._link.node_wait_seconds,
             node_wait_retry_seconds=auto.node_wait_retry_seconds,

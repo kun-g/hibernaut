@@ -1,14 +1,9 @@
-# Control Hub executor bridge for v2.0 Autonomous Execution Nodes (N0 + N1-A + N2-A + N3-A).
-# Implements ExecutorPort on the Hub: dispatches full Agent tasks (SDEExecutor + Reviewer + PRDelivery + Orca)
-# to equalized autonomous Runner nodes via RunnerPort (RunnerRelayHub), relays tool/PR permissions through
-# Hub PermissionPort, stores Suspend checkpoints in Hub SQLite while nodes free slots immediately (N1-A),
-# and returns resumed turns strictly to the original node.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from typing import Any, cast
+from typing import Any, Protocol, cast, runtime_checkable
 
 from agent_runtime.adapters.autonomous_protocol import (
     AUTONOMOUS_ENVELOPE_KEY,
@@ -17,15 +12,17 @@ from agent_runtime.adapters.autonomous_protocol import (
     deserialize_outcome,
     pack_envelope,
 )
-from agent_runtime.adapters.executor_cli.remote_dev import RemoteDevelopment
-from agent_runtime.adapters.executor_cli.sde import SDEExecutor, sde_reply_route, sde_work_key, suspended_stage
+from agent_runtime.adapters.executor_cli.process import task_reply_route, task_work_key
 from agent_runtime.adapters.runner_bridge import (
+    Grant,
     ToolPolicy,
+    call_key,
     follow_run,
     run_telemetry,
     submit_waiting,
 )
 from agent_runtime.core.models import (
+    MCP_APPROVAL_SOURCE,
     NODE_RECEIPT_REQUEST,
     Emit,
     Event,
@@ -39,7 +36,7 @@ from agent_runtime.core.models import (
     is_timed_resume,
     new_id,
 )
-from agent_runtime.core.ports import RunCapabilities, SessionStorePort
+from agent_runtime.core.ports import ExecutorPort, RunCapabilities, SessionStorePort
 from runner.protocol import (
     PINNED_RUNNER_KEY,
     ReclaimRequest,
@@ -66,8 +63,6 @@ def _strip_runner_suffix(session_id: str | None) -> tuple[str | None, str | None
 def _tag_runner_suffix(session_id: str | None, runner_id: str) -> str | None:
     if not session_id:
         return None
-    if "@" in session_id:
-        return session_id
     return f"{session_id}@{runner_id}"
 
 
@@ -83,6 +78,17 @@ def receipt_hold(event: Event, sessions: SessionStorePort) -> str | None:
     return None
 
 
+def _answers(events: Sequence[Event], request_id: str | None) -> list[Event]:
+    return [event for event in events if request_id and event.payload.get("approval_request_id") == request_id
+            and (event.payload.get("event_type") == "approval.decided" or event.source == MCP_APPROVAL_SOURCE)]
+
+
+@runtime_checkable
+class PreviousOwner(Protocol):
+    def owns_checkpoint(self, checkpoint: str | None) -> bool: ...
+    def previous_owner(self, session: SessionRef, thin: Any) -> ExecutorPort: ...
+
+
 class AutonomousRunnerBridge:
     def __init__(
         self,
@@ -96,8 +102,12 @@ class AutonomousRunnerBridge:
         interactive: bool = False,
         interrupt_poll_interval: float = 0.05,
         namespace: str = _DEFAULT_NAMESPACE,
-        legacy: SDEExecutor | None = None,
-        thin: RemoteDevelopment | None = None,
+        readonly: bool = False,
+        portable: bool = False,
+        work_key_for: Callable[[Sequence[Event], SessionRef | None], str] = task_work_key,
+        local: ExecutorPort | None = None,
+        legacy: PreviousOwner | None = None,
+        thin: Any = None,
     ) -> None:
         self._runner = runner
         self._executor_id = executor_id
@@ -108,6 +118,10 @@ class AutonomousRunnerBridge:
         self._interactive = interactive
         self._poll = interrupt_poll_interval
         self._namespace = namespace
+        self._readonly = readonly
+        self._portable = portable
+        self._work_key_for = work_key_for
+        self._local = local
         self._legacy = legacy
         self._thin = thin
         self._spent: set[str] = set()
@@ -131,7 +145,7 @@ class AutonomousRunnerBridge:
             # Older sessions may have no binding. The worker selects the holding SDE for a matched approval.
             old_approval = (session.executor_id is None and session.pending_request_id
                             and any(e.payload.get("approval_request_id") == session.pending_request_id for e in events)
-                            and (checkpoint is not None or suspended_stage(session.checkpoint) is not None))
+                            and (checkpoint is not None or (self._legacy and self._legacy.owns_checkpoint(session.checkpoint))))
             if old_approval:
                 session = replace(session, executor_id=self._executor_id)
             else:
@@ -145,10 +159,12 @@ class AutonomousRunnerBridge:
                 session = replace(session, executor_session_id=native.removeprefix("autonomous:"))
             elif self._legacy is not None:
                 return await self._legacy.previous_owner(session, self._thin).execute(events, session, caps)
+            elif self._local is not None:
+                return await self._local.execute(events, session, caps)
             else:
-                return Emit(messages=("Original SDE session owner unavailable",), status="failed",
+                return Emit(messages=("Original session owner unavailable",), status="failed",
                             session_id=session.session_id)
-        work_key = checkpoint.work_key if checkpoint else sde_work_key(events, session)
+        work_key = checkpoint.work_key if checkpoint else self._work_key_for(events, session)
 
         pinned_runner: str | None = None
         inner_checkpoint: str | None = None
@@ -166,7 +182,8 @@ class AutonomousRunnerBridge:
             pending_req_id = session.pending_request_id
 
         forward_events = list(events)
-        if checkpoint is not None and checkpoint.waiting_node and checkpoint.pending_events:
+        answering_defer = checkpoint and checkpoint.deferred_key and _answers(events, pending_req_id)
+        if checkpoint and checkpoint.pending_events and (checkpoint.waiting_node or answering_defer):
             # The worker settled the input batch on Suspend. A node-wait wake only retries that batch.
             saved = {event.event_id: event for event in checkpoint.pending_events}
             for event in events:
@@ -185,7 +202,7 @@ class AutonomousRunnerBridge:
         )
         # Preserve the destination from the hub input, including across approvals with no channel information.
         notice_route = (checkpoint.notice_route if checkpoint and checkpoint.notice_route is not None
-                        else sde_reply_route(forward_events, session))
+                        else task_reply_route(forward_events, session))
         metadata: dict[str, Any] = {
             AUTONOMOUS_ENVELOPE_KEY: envelope,
             "notice_context": {**notice_route, "executor_id": self._executor_id,
@@ -203,7 +220,8 @@ class AutonomousRunnerBridge:
             work_key=work_key,
             executor_id=self._executor_id,
             executor_session_id=inner_exec_sid,
-            readonly=False,
+            readonly=self._readonly,
+            remote_readonly_ok=self._portable,
             interactive=self._interactive,
             prompt=f"[autonomous:{self._executor_id}] {work_key}",
             timeout_seconds=self._timeout,
@@ -214,7 +232,24 @@ class AutonomousRunnerBridge:
 
         policy = ToolPolicy(permissions=caps.permissions, spent=self._spent)
 
+        if checkpoint and checkpoint.deferred_key and pending_req_id:
+            answers = _answers(forward_events, pending_req_id)
+            if answers:
+                if all(e.payload.get("approved") is True for e in answers):
+                    policy.grants.append(Grant(request_id=pending_req_id, key=checkpoint.deferred_key))
+                else:
+                    policy.rejected[checkpoint.deferred_key] = "rejected by the approver"
+
+        def deferred_call() -> tuple[str | None, str | None]:
+            if policy.deferred:
+                call, _ = policy.deferred
+                return call.call_id, call_key(call.tool_name, call.args)
+            if checkpoint:
+                return checkpoint.deferred_id, checkpoint.deferred_key
+            return None, None
+
         def wait_for_node(owner: str | None, unconfirmed: str | None = None) -> Suspend:
+            deferred_id, key = deferred_call()
             wait_cp = AutonomousCheckpoint(
                 work_key=work_key,
                 runner_id=owner,
@@ -222,6 +257,7 @@ class AutonomousRunnerBridge:
                 inner_executor_session_id=inner_exec_sid,
                 pending_request_id=pending_req_id,
                 uncertain_run_id=unconfirmed,
+                deferred_id=deferred_id, deferred_key=key,
                 notice_route=notice_route,
                 waiting_node=True,
                 pending_events=tuple(forward_events),
@@ -285,6 +321,9 @@ class AutonomousRunnerBridge:
         if isinstance(outcome, Suspend):
             # N1-A: Node has already freed its slot; wrap its checkpoint with runner_id so Hub SQLite
             # persists it and routes the approved resume back to the exact original node.
+            # A separate question in the same run cannot authorize an earlier deferred tool.
+            deferred_id, key = deferred_call()
+            bound = deferred_id == outcome.request_id and (policy.deferred is not None or uncertain is not None)
             wrapped_cp = AutonomousCheckpoint(
                 work_key=work_key,
                 runner_id=res.runner_id,
@@ -292,6 +331,8 @@ class AutonomousRunnerBridge:
                 inner_executor_session_id=outcome.executor_session_id,
                 pending_request_id=outcome.request_id,
                 notice_route=notice_route,
+                deferred_id=deferred_id if bound else None, deferred_key=key if bound else None,
+                pending_events=tuple(forward_events) if bound else (),
                 waiting_node=False,
             )
             return replace(
@@ -307,7 +348,7 @@ class AutonomousRunnerBridge:
             should_reclaim = outcome.close_session or (
                 outcome.delivery is not None and outcome.delivery.state in ("merged", "abandoned")
             )
-            if should_reclaim:
+            if should_reclaim and not self._readonly:
                 try:
                     await self._runner.reclaim_workspace(
                         ReclaimRequest(

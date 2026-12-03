@@ -510,6 +510,11 @@ gh_command = "gh"
 #                                        # （Read / Grep / Glob）执行；要求 readonly_only = true，runner_id 写本机名（不能是 local）
 # fallback_model = "sonnet"              # 可选，本机回落用的模型
 # 远端只读 Agent 节点（专用执行器 + 加密隧道）的完整配置、验证与回退见 deploy/runner/REMOTE.md。
+# [runner.autonomous]
+# executors = ["sde", "code-reviewer", "query"]   # 本机与远端节点可独立运行的已声明执行器
+# include_host_node = true
+# 配置示例见 docs/requirements/autonomous-runner-v2.md
+
 # [runner.sde]                           # 可选，要求 relay：这些 SDE 角色的开发轮派到可写节点（runner.worker_service），
 # roles = ["sde"]                        # 评审与交付仍在本机。角色须 interactive = false（节点只跑 headless）。
 #                                        # 只在 [projects.<p>.delivery] open_pr = true 的项目里派到节点，其余项目仍在本机开发

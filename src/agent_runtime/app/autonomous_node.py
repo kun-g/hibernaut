@@ -1,7 +1,3 @@
-# Standalone v2.0 Autonomous Execution Node service (N0 + N1-A + N2-A + N3-A):
-#   python -m agent_runtime.app.autonomous_node --config autonomous-node.toml [--check]
-# Runs full local Agents (SDEExecutor + Reviewer + PRDelivery + Orca/headless) on Mac Mini / MBP
-# and dials out to the Control Hub's RunnerRelayHub over reverse WebSocket.
 from __future__ import annotations
 
 import argparse
@@ -36,7 +32,8 @@ from agent_runtime.adapters.storage_sqlite.stores import SQLiteOutboxAdapter, SQ
 from agent_runtime.adapters.storage_sqlite.tasks import SQLiteTaskMetadataStore
 from agent_runtime.adapters.storage_sqlite.terminals import SQLiteTerminalBindingStore
 from agent_runtime.adapters.storage_sqlite.workspaces import SQLiteWorkspaceStore
-from agent_runtime.app.config import HibernautConfig, ProjectConfig, RoleConfig, load_config
+from agent_runtime.app.config import HibernautConfig, ProjectConfig, RoleConfig, STEWARD_ROLE, load_config, validate_node_executor
+from agent_runtime.app.node_executors import node_project_executors
 from agent_runtime.app.projects import ProjectRouter
 from agent_runtime.core.ports import ExecutorPort
 from runner.protocol import InteractiveSurfaceKind, WorktreeBackendKind
@@ -51,7 +48,7 @@ _TABLES: Final[Mapping[str, frozenset[str]]] = {
         {"runner_id", "max_concurrent", "worktree_backend", "interactive_surface", "state_dir", "labels"}
     ),
     "relay": frozenset({"url", "token_file", "ca_file"}),
-    "hibernaut": frozenset({"config_path", "projects", "roles"}),
+    "hibernaut": frozenset({"config_path", "projects", "roles", "executors"}),
 }
 
 
@@ -69,6 +66,8 @@ class AutonomousNodeServiceConfig:
     hibernaut_config_path: Path
     projects: tuple[str, ...]
     roles: tuple[str, ...]
+
+    executors: tuple[str, ...] = ()
 
     def ssl_context(self) -> ssl.SSLContext | None:
         if self.ca_file is None:
@@ -151,7 +150,11 @@ def parse_autonomous_node_config(raw: Mapping[str, Any], *, base_dir: Path) -> A
     if not isinstance(roles_raw, list) or not all(isinstance(x, str) and x.strip() for x in cast(list[object], roles_raw)):
         raise ValueError("hibernaut.roles must be a list of role names")
 
+    exec_raw = hb.get("executors", [])
+    if not isinstance(exec_raw, list) or not all(isinstance(x, str) and x.strip() for x in cast(list[object], exec_raw)):
+        raise ValueError("hibernaut.executors must be a list of executor names")
     return AutonomousNodeServiceConfig(
+        executors=tuple(str(x).strip() for x in cast(list[object], exec_raw)),
         runner_id=runner_id,
         max_concurrent=max_concurrent,
         worktree_backend=wb_raw,
@@ -194,10 +197,18 @@ def _build_node_executors(
     state_dir: Path,
     project_filter: tuple[str, ...],
     role_filter: tuple[str, ...],
+    executor_filter: tuple[str, ...] = (),
 ) -> tuple[dict[str, dict[str, ExecutorPort]], SQLiteDatabase]:
     for name in role_filter:
         if name not in hb_config.roles or hb_config.roles[name].sde is None:
             raise ValueError(f"hibernaut.roles: '{name}' must be a configured SDE executor")
+    names = (*role_filter, *executor_filter) or hb_config.runner.autonomous.selected or tuple(
+        name for name, agent in hb_config.agents.items() if agent.role != STEWARD_ROLE
+    )
+    for name in names:
+        validate_node_executor(name, hb_config.agents)
+    if unknown := set(project_filter) - hb_config.projects.keys():
+        raise ValueError(f"unknown autonomous projects: {', '.join(sorted(unknown))}")
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     db = SQLiteDatabase(state_dir / "node_runtime.db")
     workspaces = SQLiteWorkspaceStore(db)
@@ -263,9 +274,9 @@ def _build_node_executors(
                 return None
             return CLIReviewer(template=tpl, terminal=cli_terminal if nt is None else TerminalUnavailable(nt))
 
-        proj_execs: dict[str, ExecutorPort] = {}
+        proj_execs: dict[str, ExecutorPort] = dict(reviewers)
         for name, role in hb_config.roles.items():
-            if role_filter and name not in role_filter:
+            if name not in names:
                 continue
             if role.sde is not None:
                 proj_execs[name] = SDEExecutor(
@@ -296,11 +307,13 @@ def _build_node_executors(
                     tasks=tasks,
                     delivery=PRDelivery(proj.delivery, deliveries) if proj.delivery is not None else None,
                 )
-        if proj_execs:
-            executors_by_project[proj.name] = proj_execs
+        if names:
+            executors_by_project[proj.name] = node_project_executors(
+                hb_config, proj, names, roles=proj_execs, worktrees=wt_mgr, visible=terminal_runner,
+            )
 
     if not executors_by_project:
-        raise ValueError("no autonomous SDE/role executors matched the configured projects and roles")
+        raise ValueError("no autonomous executors matched the configured projects and roles")
     return executors_by_project, db
 
 
@@ -315,23 +328,28 @@ def _lock_state_dir(state_dir: Path) -> int:
     return fd
 
 
-async def serve(config: AutonomousNodeServiceConfig, token: str, stop: asyncio.Event) -> int:
+def _build_daemon(config: AutonomousNodeServiceConfig) -> tuple[AutonomousNodeDaemon, SQLiteDatabase]:
     hb_config = load_config(config.hibernaut_config_path)
     executors_by_project, db = _build_node_executors(
         hb_config,
         state_dir=config.state_dir,
         project_filter=config.projects,
-        role_filter=config.roles,
+        role_filter=config.roles, executor_filter=config.executors,
     )
     daemon = AutonomousNodeDaemon(
         runner_id=config.runner_id,
         max_concurrent=config.max_concurrent,
-        executors_by_project=executors_by_project,
+        executors_by_project=executors_by_project, workspace_free=hb_config.workspace_free,
         worktree_backend=config.worktree_backend,
         interactive_surface=config.interactive_surface,
         labels=config.labels,
         state_dir=config.state_dir,
     )
+    return daemon, db
+
+
+async def serve(config: AutonomousNodeServiceConfig, token: str, stop: asyncio.Event) -> int:
+    daemon, db = _build_daemon(config)
     agent = RunnerRelayAgent(
         daemon=daemon,
         hub_url=config.relay_url,
@@ -365,7 +383,7 @@ async def _run(config: AutonomousNodeServiceConfig, token: str) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m agent_runtime.app.autonomous_node",
-        description="Standalone v2.0 Autonomous Execution Node (full SDE + Reviewer + PRDelivery + Orca)",
+        description="Standalone autonomous executor node",
     )
     parser.add_argument("--config", required=True, type=Path, help="Path to autonomous-node.toml")
     parser.add_argument("--check", action="store_true", help="Validate config, print capabilities JSON, exit")
@@ -381,27 +399,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         if args.check:
-            hb_config = load_config(config.hibernaut_config_path)
-            executors_by_project, db = _build_node_executors(
-                hb_config,
-                state_dir=config.state_dir,
-                project_filter=config.projects,
-                role_filter=config.roles,
-            )
-            daemon = AutonomousNodeDaemon(
-                runner_id=config.runner_id,
-                max_concurrent=config.max_concurrent,
-                executors_by_project=executors_by_project,
-                worktree_backend=config.worktree_backend,
-                interactive_surface=config.interactive_surface,
-                labels=config.labels,
-                state_dir=config.state_dir,
-            )
+            daemon, db = _build_daemon(config)
             print(json.dumps(daemon.capabilities_sync().to_dict(), ensure_ascii=False, indent=2))
             daemon.close()
             db.close()
             return 0
         return asyncio.run(_run(config, token))
+    except (ImportError, AttributeError, ValueError, OSError) as exc:
+        print(f"[autonomous-node] {exc}", file=sys.stderr, flush=True)
+        return 2
     finally:
         os.close(lock)
 
