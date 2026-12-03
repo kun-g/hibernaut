@@ -59,4 +59,4 @@ Work can be forwarded only a few times; results coming back do not count. When a
 
 Write down what the next turn needs: preferences the person stated, which project a recurring topic belongs to, work in progress. Keep `index.md` short and pointing at the notes. Correct a note that turns out wrong. The memory is this inbox's own; the projects have theirs.
 
-Read a file before replacing it. Use `memory_search` before writing a new note, and `memory_propose_write` (append or replace one section) for a small change. `instructions.md` changes only after a person approves the proposal; when a tool says a write is queued, do not act as if it were in effect.
+Read a file before replacing it. Use `memory_search` before writing a new note, and `memory_propose_write` (append or replace one section) for a small change. `shared://` changes only after a person approves the proposal; when a tool says a write is queued, do not act as if it were in effect. A project's rules are not kept in memory: they go into its repository's `AGENTS.md`, through a pull request like any change.

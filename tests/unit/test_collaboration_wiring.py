@@ -219,7 +219,7 @@ def test_a_search_finds_nothing_outside_the_mounts(hub: GovernedMemoryHub, roles
 def test_the_startup_context_carries_the_four_layers_within_budget(
     hub: GovernedMemoryHub, roles: RoleSkillMemoryStore
 ) -> None:
-    (hub.project_dir("hibernaut") / "instructions.md").write_text("project rule\n" + "p" * 4000)
+    (hub.project_dir("hibernaut") / "index.md").write_text("project index\n" + "p" * 4000)
     roles.approve_proposal(
         roles.propose_skill_write(
             role_id="architect", content="skill rule\n" + "s" * 4000, reason="r", proposed_by="x"
@@ -227,9 +227,9 @@ def test_the_startup_context_carries_the_four_layers_within_budget(
     )
     memory = expert(hub, roles, budget=2000)
     stable = dict(baseline_segments(memory).stable)
-    assert stable["instructions.md"].startswith("project rule") and len(stable["instructions.md"]) <= 900
+    assert stable["index.md"].startswith("project index") and len(stable["index.md"]) <= 900
     assert stable["skills.md"].startswith("skill rule") and len(stable["skills.md"]) <= 500
-    assert "TRUNCATED" in stable["skills.md"] and "TRUNCATED" in stable["instructions.md"]
+    assert "TRUNCATED" in stable["skills.md"] and "TRUNCATED" in stable["index.md"]
     for line in (
         "`proj://hibernaut/`: read and write", "`role://architect/`: read; changes are proposed",
         "`shared://notes/`: read only", "`kb://pkb/`: read only", "`proj://workshop/`: read only",

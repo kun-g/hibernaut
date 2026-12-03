@@ -292,7 +292,7 @@ def _release_definition() -> dict[str, Any]:
                        "of the matching staging tag and is held "
                        "for a person's approval. The deployment's outcome (workflow run, health check, the pre-release "
                        "test asked for) arrives later as a new event in the project's main inbox.",
-        "inputSchema": _schema(("tag",), tag={**_TEXT, "description": "AuraDesk c0.9.54 / v0.9.54; legacy format c0.9.47-1 / v0.9.47-1"}),
+        "inputSchema": _schema(("tag",), tag={**_TEXT, "description": "c0.9.54 / v0.9.54 when the project names a version file (must match it); otherwise c0.9.47-1 / v0.9.47-1"}),
     }
 
 
@@ -391,13 +391,13 @@ class StewardTools:
             {"name": "read_memory", "description": f"Read a file of {memory}, e.g. notes/release.md.",
              "inputSchema": _schema(("path",), path=_TEXT)},
             {"name": "write_memory",
-             "description": f"Replace a file of {memory}. reported.md is appended to instead; instructions.md "
-                            "waits for a person's approval.",
+             "description": f"Replace a file of {memory}. reported.md is appended to instead. A project's "
+                            "rules are not kept here: they go into its repository's AGENTS.md.",
              "inputSchema": _schema(("path", "content"), path=_TEXT, content=_TEXT)},
             *memory_mcp.tool_definitions(memory=memory, whose=whose, uris="proj://, shared://, global:// or kb://"),
             {"name": "memory_propose_write",
              "description": f"Governed write to {memory if projectless else 'project memory'}: notes/ and progress/ apply at once (near-duplicates are "
-                            "refused unless supersedes or force_new is given), instructions.md and shared:// wait for "
+                            "refused unless supersedes or force_new is given), shared:// waits for "
                             "a person's approval. base_sha256 from memory_read makes it a compare-and-set.",
              "inputSchema": _schema(
                  ("target_uri", "op", "content", "rationale"), target_uri=_TEXT,

@@ -10,9 +10,7 @@ from ledger.log_store import (
 )
 from ledger.memory_gate import (
     MemoryGateError,
-    MemoryPromotionResult,
     create_postmortem_candidate,
-    promote_to_instructions,
 )
 from ledger.models import (
     AUDIT_SCHEMA_VERSION,
@@ -65,7 +63,6 @@ __all__ = [
     "LogTailResult",
     "MCPReadToolHandlers",
     "MemoryGateError",
-    "MemoryPromotionResult",
     "NoopAuditSink",
     "NoopRunStore",
     "PostMortemCandidate",
@@ -85,7 +82,6 @@ __all__ = [
     "extract_usage",
     "magpie_trace_headers",
     "new_ledger_id",
-    "promote_to_instructions",
     "redact_detail",
     "route_error",
     "safe_append_run",

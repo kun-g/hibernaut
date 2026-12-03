@@ -345,7 +345,7 @@ class _SingleFTSDatabase:
                 continue
             bm25_norm = 1.0 / (1.0 + abs(float(rank_val)))
             weight = LAYER_WEIGHTS.get(layer, 1.0)
-            if "/instructions.md" in uri or "/notes/postmortem/" in uri:
+            if "/notes/postmortem/" in uri:
                 weight *= 1.08
             score = bm25_norm * weight
             hit = SearchHit(

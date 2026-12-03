@@ -36,11 +36,7 @@ class TestVersionRules(unittest.TestCase):
         cases = {
             "auto_merge needs open_pr = true": {"auto_merge": True},
             "unknown key": {"open_pr": True, "token": "x"},
-            "version_file must be a path inside the repository": {"version_file": "../VERSION"},
-            "needs a named group": {"version_pattern": "[0-9.]+"},
-            "title_template may use only": {"title_template": "{title} {sha}"},
             "each a non-empty list of strings": {"checks": ["pytest -v"]},
-            "merge_method must be one of": {"merge_method": "fast-forward"},
             "open_pr must be true or false": {"open_pr": "yes"},
             "max_handbacks must be a non-negative integer": {"max_handbacks": -1},
         }

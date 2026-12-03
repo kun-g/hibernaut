@@ -36,12 +36,11 @@ class PostMortemGate:
 
         rule_lines = [ln.strip() for ln in candidate.proposed_rule.strip().splitlines() if ln.strip()][:3]
         concise_rule = "\n".join(rule_lines)
-        should_propose = candidate.recurrence_count >= 2 or candidate.force_propose
-        stage_status = "pending_promotion" if should_propose else "candidate"
 
+        # Staged only: a rule worth keeping goes into the project's own AGENTS.md through a pull request.
         note_content = (
             f"---\n"
-            f"status: {stage_status}\n"
+            f"status: candidate\n"
             f"error_kind: {candidate.error_kind}\n"
             f"recurrence_count: {candidate.recurrence_count}\n"
             f"run_id: {candidate.run_id}\n"
@@ -69,27 +68,8 @@ class PostMortemGate:
                 note_uri=note_uri,
                 message=f"Failed to stage postmortem note: {stage_res.message}",
             )
-
-        if not should_propose:
-            return PostMortemResult(
-                status="staged",
-                note_uri=note_uri,
-                message="Staged in notes/postmortem/; awaiting recurrence >= 2 or manual promotion",
-            )
-
-        promo_res = self._gate.propose_write(
-            WriteProposal(
-                target_uri=f"proj://{pk}/instructions.md",
-                op="append",
-                content=f"- [{candidate.error_kind}] {concise_rule} (ref: `{note_uri}`)",
-                rationale=f"Promote recurring post-mortem ({candidate.error_kind}, recurrence={candidate.recurrence_count})",
-                evidence_ref=candidate.run_id,
-                force_new=True,
-            )
-        )
         return PostMortemResult(
-            status="staged_and_proposed",
+            status="staged",
             note_uri=note_uri,
-            proposal_id=promo_res.proposal_id,
-            message="Staged in notes/postmortem/ and opened instructions.md approval proposal",
+            message="Staged in notes/postmortem/; a rule worth keeping goes into the project's AGENTS.md",
         )

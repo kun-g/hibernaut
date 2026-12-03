@@ -401,9 +401,7 @@ open_pr = true                  # 合并最新 origin/main、按 change_kind 定
 auto_merge = false              # true：仅在独立评审 pass 且 CI 全部通过后合并，回执记录版本与实际合并 SHA；需 open_pr = true
 base_branch = "main"            # 默认 "main"
 remote = "origin"               # 默认 "origin"
-version_file = "src/agent_runtime/__init__.py"   # 版本唯一来源；breaking→major，feature→minor，fix→patch，test_docs→不变
-version_pattern = '__version__\s*=\s*"(?P<version>[0-9]+\.[0-9]+\.[0-9]+)"'   # 默认同时接受单引号和双引号
-title_template = "Hibernaut {version}: {title}"  # 默认 "{title}"；版本未变时只用 title
+version_file = "src/agent_runtime/__init__.py"   # 版本唯一来源；breaking→major，feature→minor，fix→patch，test_docs→不变。`.py` / `.pyw` 读模块级 `__version__ = "X.Y.Z"`，`.go` 读包级 `const Version = "X.Y.Z"`；不写则不改版本号
 checks = [["lint-imports"], ["ruff", "check"], ["pytest", "-n", "auto", "--dist", "worksteal", "-v"], ["pyright"]]   # 仓库门禁，按序在任务 worktree 运行，任一失败则不推送
 check_timeout_seconds = 1800.0  # 默认 1800
 require_review = true           # 默认 true：合并前要求独立评审 pass
@@ -438,6 +436,7 @@ gh_command = "gh"
 # staging_health_url = "https://pre.example.com/health"
 # production_health_url = "https://example.com/health"
 # production_approvers = ["ou_xxx"]
+# version_file = "backend/internal/version/version.go"   # 可选：写了则 tag 为 c0.9.54，推之前核对该提交上这个文件的版本（Python 或 Go 写法），不一致不推；不写用 c0.9.47-1，不核对
 # pretest_inbox = "sys:exploratory-testing"   # 须有下面这样的绑定；旧键 pretest_bot（Orca bot）只在没写本项时照旧交 bot
 #
 # 测试角色：一个命令执行器，在自己的目录里收测试单（最后一个参数是含 ## events 的提示），用无头浏览器测、出报告、投回 report_inbox。
@@ -566,7 +565,6 @@ gh_command = "gh"
 # index_dir = "./memory_index"           # 检索索引目录；不填 = memory_root 下的 .index
 # [memory_hub.budget]                    # 每轮必载基线的预算，单位为估算 token
 # global_instructions = 1500
-# project_instructions = 2500
 # project_index = 1500
 # project_reported = 1000
 # total_max_tokens = 6500

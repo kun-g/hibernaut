@@ -18,7 +18,8 @@ from memory_hub.models import (
 from memory_hub.partition import ParsedUri, parse_memory_uri, safe_join, sanitize_segment
 from memory_hub.ports import AuditHookPort
 
-BASELINE_PROJECT_FILES = ("instructions.md", "index.md", "reported.md")
+# No project instructions.md: a project's rules live in its own repository (AGENTS.md), not in Hibernaut's memory.
+BASELINE_PROJECT_FILES = ("index.md", "reported.md")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 _REPORT_START = re.compile(r"(?m)^(?:- \d{4}-\d{2}-\d{2}|## )")
 
@@ -216,7 +217,6 @@ class MarkdownFileStore:
 
         raw_items: list[tuple[str, str, int, Path]] = [
             ("global://instructions.md", "stable", budget.global_instructions, self._global_dir / "instructions.md"),
-            (f"proj://{safe_pk}/instructions.md", "stable", budget.project_instructions, proj_dir / "instructions.md"),
             (f"proj://{safe_pk}/index.md", "stable", budget.project_index, proj_dir / "index.md"),
             (f"proj://{safe_pk}/reported.md", "volatile", budget.project_reported, proj_dir / "reported.md"),
         ]

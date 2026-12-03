@@ -32,11 +32,12 @@
 | 术语 | 精确定义 | 共享 / 隔离属性 |
 |---|---|---|
 | **Timers（Follow-up / Schedule）** | 独立于 Event Inbox 的持久化定时器表，到期由 Scheduler 转为标准 Event 写入 Event Inbox | 全局共享 1 套表，按 `inbox_id` 分区。**配置定时器**是由 `[[timers]]` 声明、以唯一 `name` 标识的周期任务，事件来源为 `timer:<name>` |
-| **Memory** | 跨 Run 持久化记忆目录，分为每轮必载基线（`instructions.md`、`index.md`、`reported.md`）与按需读取目录（`notes/`、`progress/`） | 按 `project_key` 隔离项目记忆，同一项目的 Inbox 共用；全局 `instructions.md` 只读共享；项目 `instructions.md` 的改动经人批准后生效 |
+| **Memory** | 跨 Run 持久化记忆目录，分为每轮必载基线（全局 `instructions.md`、项目 `index.md`、`reported.md`）与按需读取目录（`notes/`、`progress/`） | 按 `project_key` 隔离项目记忆，同一项目的 Inbox 共用；全局 `instructions.md` 只读共享；项目不在 Memory 里存规矩（项目的规矩写在项目仓库的 AGENTS.md，见「项目说明」） |
 | **project_key** | 项目记忆的分区键，由 `inbox_id` 归并得到（`proj:<key>[:…]`、`<key>:<任务>`，或 `[memory_hub.inbox_projects]` 指定）；`sys:*`、`user:*` 与绑定了 `workdir` 的 Inbox 各自独立 | Memory Hub 的目录名与 `proj://<project_key>/` 的范围；不是队列或租约的键 |
 | **SDE 的记忆工具** | SDE 会话只读本项目记忆的 `memory_search` 与 `memory_read`，按会话令牌经 daemon 的固定 Unix socket 调用，任务结案前一直可用 | 范围与权限同该会话 `inbox_id` 的 Run；评审会话没有 |
 | **任务记录 / 目标名（`attempt_notes`）** | 派活时用 `attempt_notes` 写上目标名的 SDE 任务，结束时由 hb 记下的一条「试了什么、结果如何」：内容是 SDE 在回执里写的记录（对象、文件及其在起点提交的哈希、方法、实测改前改后），同一目标的记在同一个 `notes/attempts/<目标名>.md` | 一次任务一条，只写本项目记忆；只作参考，不是指令，哈希和现在的不同时结论不一定还成立；没写该字段就不记 |
-| **Memory 提案（Proposal）** | 对 `instructions.md` 等受控记忆的待批写入，编号 `prop_<hex>` | 人批准后才写入；过期自动失效 |
+| **项目说明** | 项目自己的规矩所在：项目仓库的 AGENTS.md | `hibernaut.toml` 只写接线和授权（含版本文件路径、合并方式），不重复项目规矩；Memory 不存项目规矩 |
+| **Memory 提案（Proposal）** | 对 `shared://` 等受控记忆的待批写入，编号 `prop_<hex>` | 人批准后才写入；过期自动失效 |
 | **Permissions & Credential Proxy** | 工具调用前置三态门禁（`allow / block / defer`）与外置凭证代理（沙箱内零真实密钥） | 全局共享 1 套安全网关，按项目/工具维度路由策略与凭据 |
 | **角色（role）** | 一个 Agent 干什么活的描述：说明（SKILL.md）、工具、权限（启动先过的权限工具，档位看权限表）、交付格式（JSON Schema），即 `RoleSpec` | 内置 `sde`、`code-reviewer`、`steward`（包内 `skills/<role>/role.toml`）；部署文件 `[roles.<name>]` 再加，由通用执行器在项目主检出里只读跑 | 内置角色另有代码步骤（评审、交付、工具箱）；数据角色只读、只在本机跑 |
 | **权限表（`[projects.<p>.permissions]`）** | `PermissionPort` 的分档：`allow` 直接做、`steward` 先交派活的 Steward（它只能放行这一次或交给人）、`person` 找人、`block` 不做。代码默认名单是默认表，项目表与其 `roles.<role>` 依次覆盖 | 每个项目、每个角色一层；表放不开代码或 `[runner]` 拒绝的工具。`steward` 档在问不到派活方或执行器不认它时按 `person` 处理 |

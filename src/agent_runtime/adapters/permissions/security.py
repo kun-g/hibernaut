@@ -30,7 +30,7 @@ class AutoModePermissionAdapter:
         {
             "read_memory",
             "write_memory",
-            # Within the Run's own project; Memory Hub itself queues what needs a person (instructions.md, shared/).
+            # Within the Run's own project; Memory Hub itself queues what needs a person (shared/).
             "memory_search",
             "memory_read",
             "memory_propose_write",
