@@ -10,6 +10,9 @@ from agent_runtime.core.ports import ChannelPort, OutboxPort
 
 # Same steps as Switchboard's downlink delivery, so a restart of either side is ridden out the same way.
 DEFAULT_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (5.0, 15.0, 45.0, 135.0, 405.0)
+# Further steps for a send that never reached the hub (DNS, TLS, refused, timed out): with them a message rides out
+# a network outage of up to a day instead of ten minutes (2026-11-28: nine messages lost to a 40-minute outage).
+NETWORK_RETRY_TAIL_SECONDS: tuple[float, ...] = (900.0, 1800.0, *(3600.0,) * 23)
 
 
 def _utc_now() -> datetime:
@@ -26,13 +29,15 @@ class OutboxDispatcher:
         max_attempts: int | None = None,
         clock: Callable[[], float] = time.monotonic,
         retry_backoff_seconds: Sequence[float] = DEFAULT_RETRY_BACKOFF_SECONDS,
+        network_retry_tail_seconds: Sequence[float] = NETWORK_RETRY_TAIL_SECONDS,
         utc_clock: Callable[[], datetime] = _utc_now,
     ) -> None:
         backoff = tuple(float(s) for s in retry_backoff_seconds)
-        if any(s < 0 for s in backoff):
+        network = (*backoff, *(float(s) for s in network_retry_tail_seconds)) if backoff else ()
+        if any(s < 0 for s in network or backoff):
             raise ValueError("retry_backoff_seconds must not be negative")
         # One first attempt plus one retry per backoff step, unless the caller caps it explicitly.
-        attempts_cap = len(backoff) + 1 if max_attempts is None else max_attempts
+        attempts_cap = len(network) + 1 if max_attempts is None else max_attempts
         if attempts_cap < 1:
             raise ValueError("max_attempts must be at least 1")
         self._outbox = outbox
@@ -40,6 +45,7 @@ class OutboxDispatcher:
         self._min_interval_seconds = min_interval_seconds
         self._max_attempts = attempts_cap
         self._retry_backoff_seconds = backoff
+        self._network_backoff_seconds = network
         self._clock = clock
         self._utc_clock = utc_clock
         self._last_sent_at: dict[str, float] = {}
@@ -67,7 +73,7 @@ class OutboxDispatcher:
             try:
                 await self._channel.send(msg.inbox_id, msg.content, msg.metadata)
             except Exception as exc:  # noqa: BLE001
-                self._record_failure(msg, str(exc))
+                self._record_failure(msg, str(exc), network=_unreached(exc))
             else:
                 self._outbox.mark_sent(msg.message_id)
                 self._last_sent_at[msg.inbox_id] = self._clock()
@@ -75,12 +81,13 @@ class OutboxDispatcher:
 
         return sent_count
 
-    def _record_failure(self, msg: OutboxMessage, error: str) -> None:
-        if msg.attempts + 1 >= self._max_attempts or not self._retry_backoff_seconds:
+    def _record_failure(self, msg: OutboxMessage, error: str, *, network: bool) -> None:
+        steps = self._network_backoff_seconds if network else self._retry_backoff_seconds
+        if msg.attempts + 1 >= min(self._max_attempts, len(steps) + 1) or not steps:
             self._outbox.mark_failed(msg.message_id, error)
             return
-        step = min(msg.attempts, len(self._retry_backoff_seconds) - 1)
-        due = self._utc_clock() + timedelta(seconds=self._retry_backoff_seconds[step])
+        step = min(msg.attempts, len(steps) - 1)
+        due = self._utc_clock() + timedelta(seconds=steps[step])
         self._outbox.schedule_retry(msg.message_id, error, to_utc_iso(due))
 
     async def run_forever(
@@ -95,3 +102,16 @@ class OutboxDispatcher:
                 await asyncio.wait_for(stopper.wait(), timeout=interval_seconds)
             except TimeoutError:
                 continue
+
+
+def _unreached(exc: BaseException) -> bool:
+    # The send never got an answer from the hub: an OSError (URLError, socket and SSL errors, timeouts) raised or
+    # chained underneath the channel's own error. A refusal the hub answered with is not one.
+    seen: BaseException | None = exc
+    for _ in range(8):
+        if seen is None:
+            return False
+        if isinstance(seen, OSError):
+            return True
+        seen = seen.__cause__ or seen.__context__
+    return False
