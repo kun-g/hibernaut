@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import dataclasses
 import json
 import os
@@ -9,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import warnings
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -39,23 +41,85 @@ _ISSUE_KEY = re.compile(rf"github:(?P<repo>{_REPO})#(?P<number>[1-9][0-9]*)")
 _ISSUE_REF = re.compile(rf"(?P<repo>{_REPO})#(?P<number>[1-9][0-9]*)")
 OPEN_PR_TOOL = "delivery.open_pr"
 MERGE_TOOL = "delivery.merge"
-# The version declaration of a version file, a whole line of its own: Python `__version__ = "X.Y.Z"`, Go
-# `const Version = "X.Y.Z"` (or `Version string = ...`, "vX.Y.Z", `Version = ...` inside a const block). A line comment
-# that mentions one is not; one inside a block comment or a triple-quoted string is masked by version_declarations().
+# The shape of a version declaration, a whole line of its own: Python `__version__ = "X.Y.Z"`, Go
+# `const Version = "X.Y.Z"` (or `Version string = ...`, "vX.Y.Z", `Version = ...` inside a const block).
 # `quoted` is the string as written, `version` the X.Y.Z alone, so a bump keeps whatever surrounds it.
 VERSION_LINE = re.compile(
     r"""^[ \t]*(?:(?:const|var)[ \t]+)?(?:__version__|Version(?:[ \t]+string)?)[ \t]*=[ \t]*"""
     r"""["'](?P<quoted>v?(?P<version>[0-9]+\.[0-9]+\.[0-9]+))["'][ \t]*(?:(?:#|//).*)?$""", re.MULTILINE)
-# Go block comments and Python triple-quoted strings, each to its end or the end of the file. A stray opener masks
-# more than it should, which can only leave a declaration unread (refused), never make a masked one count.
-_NOT_CODE = re.compile(r"/\*.*?(?:\*/|\Z)|\"{3}.*?(?:\"{3}|\Z)|'{3}.*?(?:'{3}|\Z)", re.DOTALL)
 
 
-def version_declarations(text: str) -> list[re.Match[str]]:
-    # The declarations outside block comments and triple-quoted strings. Masking keeps every offset, so a match's
-    # positions index `text` itself.
-    code = _NOT_CODE.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text)
-    return list(VERSION_LINE.finditer(code))
+def version_declarations(text: str, path: str) -> list[re.Match[str]]:
+    # The version declarations of a version file, read the way its language reads it: a .py file's module-level
+    # `__version__` assignments (by ast), a .go file's package-level lines outside comments, strings and function
+    # bodies. Any other file is matched line by line. A match's positions index `text` itself. Callers take anything
+    # but exactly one version as unreadable.
+    if path.endswith(".py"):
+        assigned = _python_versions(text)
+        return [m for m in VERSION_LINE.finditer(text)
+                if assigned.get(text.count("\n", 0, m.start()) + 1) == m.group("quoted")]
+    return list(VERSION_LINE.finditer(_go_package_level(text) if path.endswith(".go") else text))
+
+
+def _python_versions(text: str) -> dict[int, str]:
+    # Line number -> the string a module-level `__version__ = "..."` assigns; empty when the file does not parse.
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            module = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return {}
+    found: dict[int, str] = {}
+    for stmt in module.body:
+        if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1):
+            continue
+        target, value = stmt.targets[0], stmt.value
+        if isinstance(target, ast.Name) and target.id == "__version__" and isinstance(value, ast.Constant):
+            if isinstance(value.value, str):
+                found[stmt.lineno] = value.value
+    return found
+
+
+def _go_package_level(text: str) -> str:
+    # `text` with comments, raw-string contents and everything inside braces blanked (newlines kept, so offsets
+    # hold). Interpreted strings and runes are stepped over whole, so a comment marker inside one is not one.
+    out = list(text)
+    n, i, depth = len(text), 0, 0
+
+    def blank(a: int, b: int) -> None:
+        for k in range(a, min(b, n)):
+            if out[k] != "\n":
+                out[k] = " "
+
+    while i < n:
+        start, c = i, text[i]
+        if text.startswith("//", i):
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+            blank(start, i)
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            blank(start, i)
+        elif c == "`":
+            end = text.find("`", i + 1)
+            i = n if end < 0 else end + 1
+            blank(start + 1, i - 1 if end >= 0 else n)
+            if depth:
+                blank(start, i)
+        elif c in "\"'":
+            i += 1
+            while i < n and text[i] not in (c, "\n"):
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+            if depth:
+                blank(start, i)
+        else:
+            depth = depth + 1 if c == "{" else max(depth - 1, 0) if c == "}" else depth
+            if depth or c == "}":
+                blank(i, i + 1)
+            i += 1
+    return "".join(out)
 # Tokens in the daemon environment never reach git, gh or the checks: remote calls authenticate through the host's
 # own credential store (gh auth login, a git credential helper, an SSH agent) or a trusted wrapper in
 # gh_command / git_command, outside this process.
@@ -1067,7 +1131,7 @@ class PRDelivery:
     def same_but_version(self, before: str, after: str) -> bool:
         # Whether a version file's two texts differ in the version alone, as the delivery step leaves it.
         def rest(text: str) -> tuple[str, str] | None:
-            found = version_declarations(text)
+            found = version_declarations(text, self._config.version_file)
             return (text[:found[0].start("version")], text[found[0].end("version"):]) if len(found) == 1 else None
 
         return rest(before) is not None and rest(before) == rest(after)
@@ -1174,7 +1238,7 @@ class PRDelivery:
         return True
 
     def _read_version(self, text: str, where: str) -> tuple[str, re.Match[str]]:
-        found = version_declarations(text)
+        found = version_declarations(text, self._config.version_file)
         if len(found) > 1:
             raise _Problem(f"more than one version line in {where}: {', '.join(m.group('quoted') for m in found)}",
                            "设置交付版本时发现不止一个版本号")

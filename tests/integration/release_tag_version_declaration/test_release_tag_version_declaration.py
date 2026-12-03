@@ -37,7 +37,9 @@ class VersionDeclarationTests(ReleaseRepoCase):
     def test_an_old_version_in_a_comment_is_not_read(self) -> None:
         tools = self.tools_for(GO)
         for text in ('package version\n// was: Version = "0.9.53"\nconst Version = "0.9.54"\n',
-                     'package version\n/*\n  const Version = "0.9.53"\n*/\nconst Version string = "0.9.54"\n'):
+                     'package version\n/*\n  const Version = "0.9.53"\n*/\nconst Version string = "0.9.54"\n',
+                     'package version\n// Marker: """\nconst Version = "0.9.54"\n/* Previous """ example:\n'
+                     '  const Version = "0.9.53"\n*/\n'):
             with self.subTest(text=text):
                 self.commit(GO, text)
                 self.refused(tools, "c0.9.53", r"does not match the product version '0\.9\.54'")

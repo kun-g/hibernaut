@@ -12,26 +12,39 @@ def parse_release(where: str, raw: dict[str, str]) -> ReleaseConfig:
     return parse_release_table(where, {**URLS, **raw})
 
 
-@pytest.mark.parametrize(("text", "quoted", "version"), [
-    ('"""pkg"""\n__version__ = "6.0.0"\n', "6.0.0", "6.0.0"),
-    ("__version__='1.2.3'\n", "1.2.3", "1.2.3"),
-    ('package version\n\nconst Version = "0.9.54"\n', "0.9.54", "0.9.54"),
-    ('package version\nvar Version = "v0.9.47"\n', "v0.9.47", "0.9.47"),
-    ('package version\n\nconst (\n\tVersion = "1.0.0" // the product version\n)\n', "1.0.0", "1.0.0"),
-    ('package version\n// was: const Version = "1.2.2"\nconst Version = "1.2.3"\n', "1.2.3", "1.2.3"),
-    ('# old: __version__ = "1.2.2"\n__version__ = "1.2.3"  # bumped by delivery\n', "1.2.3", "1.2.3"),
-    ('package version\n/*\n  const Version = "1.2.2"\n*/\nconst Version string = "1.2.3"\n', "1.2.3", "1.2.3"),
-    ('"""pkg\n__version__ = "0.0.1"\n"""\n__version__ = "6.0.0"\n', "6.0.0", "6.0.0"),
+PY, GO = "pkg/__init__.py", "backend/internal/version/version.go"
+
+
+@pytest.mark.parametrize(("path", "text", "quoted", "version"), [
+    (PY, '"""pkg"""\n__version__ = "6.0.0"\n', "6.0.0", "6.0.0"),
+    (PY, "__version__='1.2.3'\n", "1.2.3", "1.2.3"),
+    (GO, 'package version\n\nconst Version = "0.9.54"\n', "0.9.54", "0.9.54"),
+    (GO, 'package version\nvar Version = "v0.9.47"\n', "v0.9.47", "0.9.47"),
+    (GO, 'package version\n\nconst (\n\tVersion = "1.0.0" // the product version\n)\n', "1.0.0", "1.0.0"),
+    (GO, 'package version\n// was: const Version = "1.2.2"\nconst Version = "1.2.3"\n', "1.2.3", "1.2.3"),
+    (PY, '# old: __version__ = "1.2.2"\n__version__ = "1.2.3"  # bumped by delivery\n', "1.2.3", "1.2.3"),
+    (GO, 'package version\n/*\n  const Version = "1.2.2"\n*/\nconst Version string = "1.2.3"\n', "1.2.3", "1.2.3"),
+    (GO, 'package version\n// Marker: """\nconst Version = "1.2.3"\n/* Previous """ example:\n  const Version = "1.2.2"\n*/\n',
+     "1.2.3", "1.2.3"),
+    (GO, 'package v\nfunc f() {\n\tconst Version = "9.9.9"\n}\nconst Version = "1.0.0"\n', "1.0.0", "1.0.0"),
+    (GO, 'package v\nvar s = `\nconst Version = "9.9.9"\n`\nconst Version = "1.0.0"\n', "1.0.0", "1.0.0"),
+    (GO, 'package v\nvar s = "/*"\nconst Version = "1.0.0"\nvar t = "*/"\n', "1.0.0", "1.0.0"),
+    (PY, '"""pkg\n__version__ = "0.0.1"\n"""\n__version__ = "6.0.0"\n', "6.0.0", "6.0.0"),
+    (PY, '# """\n__version__ = "6.0.0"\n# """\n', "6.0.0", "6.0.0"),
+    (PY, 'def f():\n    __version__ = "9.9.9"\n__version__ = "6.0.0"\n', "6.0.0", "6.0.0"),
 ])
-def test_python_and_go_version_lines_give_x_y_z(text: str, quoted: str, version: str) -> None:
-    [m] = version_declarations(text)
+def test_python_and_go_version_lines_give_x_y_z(path: str, text: str, quoted: str, version: str) -> None:
+    # Read the way the file's language reads it: comments, strings and function bodies are not declarations.
+    [m] = version_declarations(text, path)
     assert (m.group("quoted"), m.group("version")) == (quoted, version)
     assert text[m.start("version"):m.end("version")] == version  # a bump rewrites exactly these characters
 
 
-@pytest.mark.parametrize("text", ['package v\n/*\nconst Version = "1.2.3"\n', "'''\n__version__ = '1.2.3'\n"])
-def test_a_declaration_after_an_unclosed_comment_or_string_is_not_read(text: str) -> None:
-    assert VERSION_LINE.search(text) is not None and version_declarations(text) == []
+@pytest.mark.parametrize(("path", "text"), [(GO, 'package v\n/*\nconst Version = "1.2.3"\n'),
+                                            (PY, "'''\n__version__ = '1.2.3'\n"),
+                                            (PY, 'syntax error (\n__version__ = "1.2.3"\n')])
+def test_a_file_that_does_not_read_as_its_language_has_no_version(path: str, text: str) -> None:
+    assert VERSION_LINE.search(text) is not None and version_declarations(text, path) == []
 
 
 @pytest.mark.parametrize("text", ['APP_VERSION = "1.2.3"\n', 'x.Version = "1.2.3"\n', '__version__ = "1.2"\n',

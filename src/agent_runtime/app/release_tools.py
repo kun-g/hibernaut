@@ -289,7 +289,7 @@ class ReleaseTagTools:
             # Before the push: a tag on the remote cannot be taken back, and its number cannot be used again.
             vf = self._config.version_file
             shown = self._run([self._git, "show", f"{commit}:{vf}"], self._checkout)
-            found: set[str] = ({m.group("quoted") for m in version_declarations(shown.stdout)}
+            found: set[str] = ({m.group("quoted") for m in version_declarations(shown.stdout, vf)}
                                if shown.returncode == 0 else set())
             if len(found) != 1:
                 raise ToolError(f"release_tag: {vf} at {commit[:12]} has "
