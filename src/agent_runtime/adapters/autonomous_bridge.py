@@ -47,6 +47,7 @@ from runner.registry import AffinityBusyError, NoEligibleRunnerError, NodeAffini
 from runner.transport.relay_hub import RunnerConnectionLostError, RunnerRelayHub
 
 _DEFAULT_NAMESPACE = "hb"
+HANDOVER_SOURCE = "hb:handover"
 _DEFAULT_NODE_WAIT_RETRY_SECONDS = 300
 
 
@@ -87,6 +88,30 @@ def _answers(events: Sequence[Event], request_id: str | None) -> list[Event]:
 class PreviousOwner(Protocol):
     def owns_checkpoint(self, checkpoint: str | None) -> bool: ...
     def previous_owner(self, session: SessionRef, thin: Any) -> ExecutorPort: ...
+    # What a node needs to know about a task this host's session began: where its work was and where it stopped.
+    def handover(self, session: SessionRef) -> str: ...
+
+
+def _handover_event(events: Sequence[Event], session: SessionRef, executor_id: str, details: str) -> Event:
+    answered = [e for e in events if session.pending_request_id
+                and e.payload.get("approval_request_id") == session.pending_request_id and "approved" in e.payload]
+    lines = [
+        "## Moved from the control host",
+        f"This task began in a {executor_id} session on the control host"
+        + (f" (CLI session {session.executor_session_id})" if session.executor_session_id else "")
+        + f". {executor_id} now runs only on runner nodes, so the task goes on here in a new session: the earlier "
+        "conversation did not come along. If the message refers to something you cannot see, say so in your reply "
+        "rather than guess.",
+    ]
+    if details:
+        lines.append(details)
+    if answered:
+        verdict = "approved" if all(e.payload.get("approved") is True for e in answered) else "declined"
+        lines.append(f"A person has since {verdict} the request it was waiting on ({session.pending_request_id}).")
+    first = events[0]
+    return Event(inbox_id=first.inbox_id, source=HANDOVER_SOURCE, external_id=f"handover:{session.session_id}",
+                 payload={"text": "\n\n".join(lines)}, session_id=session.session_id,
+                 correlation_key=first.correlation_key)
 
 
 class AutonomousRunnerBridge:
@@ -106,7 +131,6 @@ class AutonomousRunnerBridge:
         readonly: bool = False,
         portable: bool = False,
         work_key_for: Callable[[Sequence[Event], SessionRef | None], str] = task_work_key,
-        local: ExecutorPort | None = None,
         legacy: PreviousOwner | None = None,
         thin: Any = None,
     ) -> None:
@@ -123,7 +147,6 @@ class AutonomousRunnerBridge:
         self._readonly = readonly
         self._portable = portable
         self._work_key_for = work_key_for
-        self._local = local
         self._legacy = legacy
         self._thin = thin
         self._spent: set[str] = set()
@@ -131,6 +154,14 @@ class AutonomousRunnerBridge:
     @property
     def executor_id(self) -> str:
         return self._executor_id
+
+    def _writable_node_owner(self, session: SessionRef) -> ExecutorPort | None:
+        # A session whose development turns ran on a writable node ([runner.sde]) keeps its review and delivery here;
+        # None for a session this host ran itself.
+        if self._legacy is None:
+            return None
+        owner = self._legacy.previous_owner(session, self._thin)
+        return None if cast(object, owner) is self._legacy else owner
 
     async def execute(
         self,
@@ -155,17 +186,20 @@ class AutonomousRunnerBridge:
                 checkpoint = None
                 session = replace(session, executor_id=self._executor_id, executor_session_id=None,
                                   checkpoint=None, pending_request_id=None, status="active")
+        handover: Event | None = None
         if session and checkpoint is None and (session.checkpoint or session.executor_session_id):
             native = session.executor_session_id or ""
             if not session.checkpoint and native.startswith("autonomous:"):
                 session = replace(session, executor_session_id=native.removeprefix("autonomous:"))
-            elif self._legacy is not None:
-                return await self._legacy.previous_owner(session, self._thin).execute(events, session, caps)
-            elif self._local is not None:
-                return await self._local.execute(events, session, caps)
+            elif (owner := self._writable_node_owner(session)) is not None:
+                return await owner.execute(events, session, caps)
             else:
-                return Emit(messages=("Original session owner unavailable",), status="failed",
-                            session_id=session.session_id)
+                # A session this host began before the executor moved to nodes. The host no longer runs it, so the
+                # task goes on in a new session on a node, told what the old one left behind.
+                details = self._legacy.handover(session) if self._legacy is not None else ""
+                handover = _handover_event(events, session, self._executor_id, details)
+                session = replace(session, executor_session_id=None, checkpoint=None, pending_request_id=None,
+                                  status="active")
         work_key = checkpoint.work_key if checkpoint else self._work_key_for(events, session)
 
         pinned_runner: str | None = None
@@ -183,7 +217,8 @@ class AutonomousRunnerBridge:
             inner_checkpoint = session.checkpoint
             pending_req_id = session.pending_request_id
 
-        forward_events = list(events)
+        # Appended: the task's own first event still names its work_key and route.
+        forward_events = [*events, handover] if handover is not None else list(events)
         answering_defer = checkpoint and checkpoint.deferred_key and _answers(events, pending_req_id)
         if checkpoint and checkpoint.pending_events and (checkpoint.waiting_node or answering_defer):
             # The worker settled the input batch on Suspend. A node-wait wake only retries that batch.
@@ -250,7 +285,8 @@ class AutonomousRunnerBridge:
                 return checkpoint.deferred_id, checkpoint.deferred_key
             return None, None
 
-        def wait_for_node(owner: str | None, unconfirmed: str | None = None) -> Suspend:
+        def wait_for_node(owner: str | None, unconfirmed: str | None = None, *, offline: Sequence[str] = (),
+                          busy: Sequence[str] = ()) -> Suspend:
             deferred_id, key = deferred_call()
             wait_cp = AutonomousCheckpoint(
                 work_key=work_key,
@@ -263,6 +299,8 @@ class AutonomousRunnerBridge:
                 notice_route=notice_route,
                 waiting_node=True,
                 pending_events=tuple(forward_events),
+                offline_nodes=tuple(offline),
+                busy_nodes=tuple(busy),
             )
             return Suspend(
                 request_id=new_id(NODE_RECEIPT_REQUEST if unconfirmed else "node_wait"),
@@ -291,12 +329,18 @@ class AutonomousRunnerBridge:
         except (NodeAffinityOfflineError, AffinityBusyError, NoEligibleRunnerError, RunnerConnectionLostError) as exc:
             # Node offline or busy: wait via timer without firing an approval card or counting as failure.
             wait_runner = pinned_runner
+            offline: tuple[str, ...] = ()
+            busy: tuple[str, ...] = ()
             if isinstance(exc, NodeAffinityOfflineError):
                 wait_runner = exc.runner_id
+                offline = (exc.runner_id,)
             elif isinstance(exc, RunnerConnectionLostError):
                 wait_runner = exc.runner_id
                 uncertain = exc.run_id
-            return wait_for_node(wait_runner, uncertain)
+                offline = (exc.runner_id,) if exc.runner_id else ()
+            else:
+                offline, busy = exc.offline, exc.busy
+            return wait_for_node(wait_runner, uncertain, offline=offline, busy=busy)
 
         if interrupted or (res.status == "interrupted" and not uncertain):
             raise RunCancelled(res.error_summary or "autonomous run interrupted", telemetry=run_telemetry(res))
@@ -305,7 +349,8 @@ class AutonomousRunnerBridge:
             reason = (res.error_summary or "").partition(":")[0]
             if reason in ("workspace_busy", "slots_full"):
                 # The node refused before starting. Keep the approval and retry it on its owner.
-                return wait_for_node(res.runner_id if reason == "workspace_busy" else pinned_runner)
+                return wait_for_node(res.runner_id if reason == "workspace_busy" else pinned_runner,
+                                     busy=(res.runner_id,) if res.runner_id else ())
 
         so = res.structured_output
         if res.status != "succeeded" or not isinstance(so, Mapping) or AUTONOMOUS_OUTCOME_KEY not in so:

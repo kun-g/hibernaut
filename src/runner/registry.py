@@ -20,7 +20,11 @@ class NodeAffinityOfflineError(RuntimeError):
 
 
 class NoEligibleRunnerError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, offline: Sequence[str] = (), busy: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        # The known nodes that could take the run: those that are away, and those online without a free slot.
+        self.offline = tuple(offline)
+        self.busy = tuple(busy)
 
 
 class AffinityBusyError(NoEligibleRunnerError):
@@ -56,7 +60,28 @@ class WorkspaceAffinityStore:
             "CREATE TABLE IF NOT EXISTS run_notice_routes (run_id TEXT PRIMARY KEY, runner_id TEXT NOT NULL, "
             "owner_scope TEXT NOT NULL, context TEXT NOT NULL)"
         )
+        # What each node last offered, so a hub that restarts while a node is away can still name it.
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS node_capabilities (runner_id TEXT PRIMARY KEY, capabilities TEXT NOT NULL, "
+            "updated_at TEXT NOT NULL)"
+        )
         self._conn.commit()
+
+    def remember_node(self, caps: RunnerCapabilities) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("INSERT OR REPLACE INTO node_capabilities VALUES (?, ?, ?)",
+                               (caps.runner_id, json.dumps(caps.to_dict()), utc_now_iso()))
+
+    def known_nodes(self) -> list[RunnerCapabilities]:
+        with self._lock:
+            rows = self._conn.execute("SELECT capabilities FROM node_capabilities ORDER BY runner_id").fetchall()
+        known: list[RunnerCapabilities] = []
+        for (raw,) in rows:
+            try:
+                known.append(RunnerCapabilities.from_dict(json.loads(raw)))
+            except (ValueError, KeyError, TypeError):
+                continue
+        return known
 
     def close(self) -> None:
         with self._lock:
@@ -249,9 +274,19 @@ class NodeRegistry:
                     offlined.append(rec.runner_id)
         return offlined
 
+    def remember(self, caps: RunnerCapabilities) -> None:
+        # A node seen before this hub started, offline until it connects.
+        with self._lock:
+            self._nodes.setdefault(caps.runner_id, NodeRecord(runner_id=caps.runner_id, conn_epoch=0,
+                                                              capabilities=caps, online=False))
+
     def get(self, runner_id: str) -> NodeRecord | None:
         with self._lock:
             return self._nodes.get(runner_id)
+
+    def list_all(self) -> list[NodeRecord]:
+        with self._lock:
+            return list(self._nodes.values())
 
     def list_online(self) -> list[NodeRecord]:
         with self._lock:
@@ -288,7 +323,9 @@ class RunnerRouter:
                 rec.effective_available > 0
             ):
                 return pinned
-            raise NoEligibleRunnerError(f"run is pinned to runner {pinned!r}, which cannot take it now")
+            online = rec is not None and rec.online
+            raise NoEligibleRunnerError(f"run is pinned to runner {pinned!r}, which cannot take it now",
+                                        offline=() if online else (pinned,), busy=(pinned,) if online else ())
         bound = self._affinity.lookup(
             namespace=req.namespace,
             project_key=req.project_key,
@@ -300,7 +337,7 @@ class RunnerRouter:
             if rec is not None and rec.online and bound not in excluded and self._matches(rec, req):
                 if rec.effective_available > 0:
                     return bound
-                raise AffinityBusyError(f"affinity runner {bound!r} has no available slots")
+                raise AffinityBusyError(f"affinity runner {bound!r} has no available slots", busy=(bound,))
             # 2A: Write tasks (and local-dependent readonly tasks) strictly wait for their affinity node.
             if not (req.readonly and req.remote_readonly_ok):
                 raise NodeAffinityOfflineError(bound, req.work_key)
@@ -311,8 +348,11 @@ class RunnerRouter:
             if rec.runner_id not in excluded and self._matches(rec, req) and rec.effective_available > 0
         ]
         if not candidates:
+            able = [rec for rec in self._registry.list_all() if rec.runner_id not in excluded and self._matches(rec, req)]
             raise NoEligibleRunnerError(
-                f"no online runner matches project={req.project_key!r} executor={req.executor_id!r} interactive={req.interactive}"
+                f"no online runner matches project={req.project_key!r} executor={req.executor_id!r} interactive={req.interactive}",
+                offline=[rec.runner_id for rec in able if not rec.online],
+                busy=[rec.runner_id for rec in able if rec.online],
             )
         candidates.sort(key=lambda r: (-r.effective_available, r.runner_id))
         return candidates[0].runner_id

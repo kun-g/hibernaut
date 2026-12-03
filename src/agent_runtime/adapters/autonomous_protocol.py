@@ -52,6 +52,9 @@ class AutonomousCheckpoint:
     deferred_id: str | None = None
     waiting_node: bool = False
     pending_events: tuple[Event, ...] = ()
+    # While waiting_node: the nodes able to take the run that were away, and those that were online but full.
+    offline_nodes: tuple[str, ...] = ()
+    busy_nodes: tuple[str, ...] = ()
 
     def dump(self) -> str:
         return json.dumps(
@@ -68,6 +71,8 @@ class AutonomousCheckpoint:
                 "deferred_id": self.deferred_id,
                 "waiting_node": self.waiting_node,
                 "pending_events": [serialize_event(e) for e in self.pending_events],
+                "offline_nodes": list(self.offline_nodes),
+                "busy_nodes": list(self.busy_nodes),
             },
             ensure_ascii=False,
         )
@@ -105,7 +110,13 @@ class AutonomousCheckpoint:
             deferred_id=data.get("deferred_id"),
             waiting_node=bool(data.get("waiting_node", False)),
             pending_events=tuple(deserialize_event(e) for e in pending),
+            offline_nodes=_names(data.get("offline_nodes")),
+            busy_nodes=_names(data.get("busy_nodes")),
         )
+
+
+def _names(raw: object) -> tuple[str, ...]:
+    return tuple(str(n) for n in cast(list[object], raw) if n) if isinstance(raw, list) else ()
 
 
 def serialize_event(event: Event) -> dict[str, Any]:
