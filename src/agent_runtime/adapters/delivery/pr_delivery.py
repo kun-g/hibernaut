@@ -1013,6 +1013,19 @@ class PRDelivery:
                            "设置交付版本时版本文件不是工作区里的普通文件")
         return path
 
+    def _write_version_file(self, cwd: Path, text: str) -> None:
+        # A new file renamed over the old one: a hard link to the old one, elsewhere, keeps its content.
+        path = self._version_path(cwd)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.chmod(tmp, path.stat().st_mode & 0o7777)
+            os.replace(tmp, path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+
     def _resolve_version_conflict(self, cwd: Path) -> bool:
         # Only the version line conflicts (another PR set it first): keep the base's side of the conflicting hunks
         # and every other edit; the bump below is recomputed from the base's version.
@@ -1029,7 +1042,7 @@ class PRDelivery:
             merged = self._git(cwd, "merge-file", "-p", "--theirs", *stages, check=False)
             if merged.returncode != 0:
                 return False
-        self._version_path(cwd).write_text(merged.stdout, encoding="utf-8")
+        self._write_version_file(cwd, merged.stdout)
         self._git(cwd, "add", "--", vf)
         self._git(cwd, "commit", "--no-edit", "--quiet")
         return True
@@ -1069,7 +1082,7 @@ class PRDelivery:
                            "设置交付版本时无法读取工作区的版本文件") from None
         current, m = self._read_version(text, f"{cfg.version_file} on {rec.branch}")
         if current != target:
-            path.write_text(text[: m.start("version")] + target + text[m.end("version"):], encoding="utf-8")
+            self._write_version_file(cwd, text[: m.start("version")] + target + text[m.end("version"):])
             self._git(cwd, "add", "--", cfg.version_file)
             self._git(cwd, "commit", "--quiet", "-m",
                       f"Set version {target} ({bump} for {req.change_kind}, from {base_version})")

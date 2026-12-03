@@ -17,3 +17,13 @@ class TestVersionFileThatIsALink(DeliveryCase):
         self.assertIn("is a link or lies outside it", rec.problem)
         self.assertEqual(outside.read_text(), '__version__ = "0.4.0"\n')
         self.assertEqual(self.gh_calls("create"), [])
+
+    def test_a_hard_linked_version_file_is_replaced_not_written_through(self):
+        wt = self.task("task-a", {"calc.py": "x = 1\n"})
+        other = self.root / "other-worktree-copy.py"
+        other.hardlink_to(wt / VERSION_FILE)
+        before = other.read_text()
+        rec = self.delivery().deliver(self.request(wt), permissions=InMemoryPermission())
+        self.assertEqual(rec.problem, "")
+        self.assertIn('__version__ = "0.5.0"', (wt / VERSION_FILE).read_text())
+        self.assertEqual(other.read_text(), before)
