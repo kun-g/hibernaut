@@ -36,7 +36,7 @@ class TestVisibleSDE(VisibleCase):
         dev_term, review_term = self.orca.created()
         # Each role has its own terminal in the target worktree, labelled with the role and the task.
         self.assertEqual(dev_term["title"], "sde · task:1")
-        self.assertEqual(review_term["title"], "coder-reviewer (code-reviewer) · review of task:1 round 1")
+        self.assertEqual(review_term["title"], "code-reviewer · review of task:1 round 1")
         self.assertEqual({dev_term["worktree"], review_term["worktree"]}, {str(self.repo)})
         dev_handle = next(h for h, t in self.orca.terminals.items() if t is dev_term)
         review_handle = next(h for h, t in self.orca.terminals.items() if t is review_term)
@@ -92,8 +92,8 @@ class TestVisibleSDE(VisibleCase):
         self.assertEqual((first["turn"], fix["turn"]), (1, 2))
         # The fix went to the same terminal; nothing new was started for the developer.
         self.assertEqual([t["title"] for t in self.orca.created()],
-                         ["sde · task:1", "coder-reviewer (code-reviewer) · review of task:1 round 1",
-                          "coder-reviewer (code-reviewer) · review of task:1 round 2"])
+                         ["sde · task:1", "code-reviewer · review of task:1 round 1",
+                          "code-reviewer · review of task:1 round 2"])
         self.assertIn("terminal send", self.orca.verbs())
         for part in ("calc.py:2", "divide(1, 0)", "reject zero divisors"):
             self.assertIn(part, fix["prompt"])
@@ -242,12 +242,12 @@ class TestVisibleReviewer(VisibleCase):
         self.record_task_workspace()
         self.set_plan(reviewer=[CHANGES_REQUESTED])
         before = worktree_fingerprint(self.repo)
-        review = event({"executor_id": "coder-reviewer", "text": "divide must reject zero", "review_of": "task:1",
+        review = event({"executor_id": "code-reviewer", "text": "divide must reject zero", "review_of": "task:1",
                         "test_evidence": EVIDENCE, "base_ref": "main"}, correlation_key="review:task:1")
         outcome = await self.reviewer().execute([review], None, self.caps)
         assert isinstance(outcome, Emit), outcome
         (term,) = self.orca.created()
-        self.assertEqual((term["title"], term["worktree"]), ("coder-reviewer (code-reviewer) · review of task:1", str(self.repo)))
+        self.assertEqual((term["title"], term["worktree"]), ("code-reviewer · review of task:1", str(self.repo)))
         (call,) = self.calls("reviewer", "interactive")
         self.assertEqual(call["cwd"], str(self.repo))
         self.assertEqual(outcome.executor_session_id, arg(call, "--session-id"))
@@ -259,7 +259,7 @@ class TestVisibleReviewer(VisibleCase):
     async def test_a_reviewer_write_into_the_worktree_voids_the_review(self):
         self.record_task_workspace()
         self.set_plan(reviewer=[PASS])
-        review = event({"executor_id": "coder-reviewer", "text": "divide must reject zero", "review_of": "task:1",
+        review = event({"executor_id": "code-reviewer", "text": "divide must reject zero", "review_of": "task:1",
                         "base_ref": "main"})
         with patch.dict(os.environ, {"FAKE_TOUCH": str(self.repo / "sneaky.txt")}):
             outcome = await self.reviewer().execute([review], None, self.caps)
@@ -269,7 +269,7 @@ class TestVisibleReviewer(VisibleCase):
     async def test_headless_reviewer_is_unchanged(self):
         self.record_task_workspace()
         self.set_plan(reviewer=[PASS])
-        review = event({"executor_id": "coder-reviewer", "text": "divide must reject zero", "review_of": "task:1",
+        review = event({"executor_id": "code-reviewer", "text": "divide must reject zero", "review_of": "task:1",
                         "base_ref": "main"})
         outcome = await self.reviewer(terminal=None).execute([review], None, self.caps)
         self.assertIn("verdict=pass", outcome.messages[0])
@@ -363,7 +363,7 @@ class TestVisibleRolesThroughEvents(unittest.TestCase):
             f'[runtime]\ndb_path = "{db_path}"\nmemory_root = "{root / "mem"}"\ndefault_executor = "sde"\n'
             f"[channels]\nport = {port}\n"
             f'[launchers.fake]\ncommand = "{launcher}"\n'
-            '[executors.coder-reviewer]\nrole = "coder-reviewer"\nlauncher = "fake"\nmodel = "claude-sonnet-5-5"\n'
+            '[executors.code-reviewer]\nrole = "code-reviewer"\nlauncher = "fake"\nmodel = "claude-sonnet-5-5"\n'
             '[executors.sde]\nrole = "sde"\nlauncher = "fake"\n'
             f'[projects.demo]\ninbox_id = "proj:demo"\nrepo = "o/demo"\ncheckout = "{repo}"\nworktree_backend = "orca"\n'
         )
@@ -422,7 +422,7 @@ class TestVisibleRolesThroughEvents(unittest.TestCase):
                 await wait_for(lambda: post("task-42", "task-42", task) == 202)
                 await wait_for(lambda: any("[sde] delivered" in m for m in outbox()))
                 before = await asyncio.to_thread(worktree_fingerprint, workdir)
-                review = {"executor_id": "coder-reviewer", "text": "divide must reject a zero divisor",
+                review = {"executor_id": "code-reviewer", "text": "divide must reject a zero divisor",
                           "review_of": "task-42", "test_evidence": EVIDENCE, "base_ref": "main"}
                 await asyncio.to_thread(post, "review-42-r1", "review:task-42", review)
                 await wait_for(lambda: any("verdict=changes_requested" in m for m in outbox()))
@@ -432,7 +432,7 @@ class TestVisibleRolesThroughEvents(unittest.TestCase):
                 by_key = sessions()
                 sde_exec, sde_native, sde_session = by_key["task-42"]
                 rev_exec, rev_native, _ = by_key["review:task-42"]
-                self.assertEqual((sde_exec, rev_exec), ("sde", "coder-reviewer"))
+                self.assertEqual((sde_exec, rev_exec), ("sde", "code-reviewer"))
                 (dev_call,) = calls("sde")
                 builtin, independent = calls("reviewer")
                 self.assertEqual(sde_native, dev_call["session_id"])
@@ -440,8 +440,8 @@ class TestVisibleRolesThroughEvents(unittest.TestCase):
                 self.assertEqual(len({sde_native, builtin["session_id"], rev_native}), 3)
                 self.assertTrue(all(c["cwd"] == str(workdir) for c in (dev_call, builtin, independent)))
                 titles = [t["title"] for t in orca.created()]
-                self.assertEqual(titles, ["sde · task-42", "coder-reviewer (code-reviewer) · review of task-42 round 1",
-                                          "coder-reviewer (code-reviewer) · review of task-42"])
+                self.assertEqual(titles, ["sde · task-42", "code-reviewer · review of task-42 round 1",
+                                          "code-reviewer · review of task-42"])
                 handles = list(orca.terminals)
                 self.assertIn(f"Orca terminal: {handles[0]} (Claude Code session {sde_native})", delivered)
                 self.assertIn(f"Orca terminal: {handles[1]}", delivered)

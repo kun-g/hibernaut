@@ -22,7 +22,7 @@ Inbox 是串行队列：同一个 `inbox_id` 一次只跑一件，不同 `inbox_
 1. **认得的直接投**：事件的键（`review_of`，其次 `correlation_key`：同一个 Issue、PR、飞书话题、之前派活的任务键）正好对上本项目一件还开着的任务（任务 Inbox 里 `active`/`suspended` 的会话，键或 worktree 键相同，或已投进去还没开始的事件），直接投到那件任务的 Inbox，不经 Steward，payload 里加 `for_task`；正在跑的并进它的会话。对上两件以上的交给 Steward。Steward 用 `continues` 给一件正在跑或挂起的任务补充过之后，那条补充来源的键（同一个飞书话题、Issue）再来事件，也直投进那件任务的会话，事件自己的键留着回信用。不是评审的直投去掉发件方点名的 agent，由任务原来的 agent 接；评审（`review_of`）保留点名的评审者。按键关闭会话的请求（如 GitHub 关了 Issue）同样投到那件任务。投过去后任务在它开始前就结束了，它按刚进来时一样重新分诊（多半到主 Inbox，由 Steward 跑）；本项目没有入口收它（如从 Relay 来、入口只收本机），记为失败。
 2. **认不得的交 Steward**：投到项目主 Inbox。发件方写的是别的项目 Inbox 的，也改投主 Inbox：原来的 `inbox_id` 写进 `payload.requested_inbox`，点名的 agent 移出 `agent_id`/`executor_id`、写进 `requested_agent`，只作提示；Steward 照不照做都写一句理由。投到入口（主 Inbox、项目群 Inbox）的事件一律由入口的 Steward 跑，发件方在 `agent_id`/`executor_id` 里点名的 agent 同样移进 `requested_agent`。这两个键和 `for_task` 只有 Hibernaut 能写，发件方带了会被去掉。
 3. 项目群绑定的 Inbox（见「项目群」）是另一个入口：发到它的事件留在它，也不按键直投（群里的话只经它的 Steward 到别的 agent，项目群需求 C2）。主 Inbox 绑了群时，主 Inbox 也按项目群处理：发到它的飞书消息不按键直投；别的聊天、名单外的人发到项目其他 Inbox 的飞书消息，没有入口收它，拒收（Switchboard 确认收到后丢弃，stderr 记一行）。
-4. 不动的：审批回复、带 `session_id` 且那个会话在这个 Inbox 里还开着的事件，以及开着的 `[runner_pilot]` 的 Inbox。会话不存在、已结束或不在这个 Inbox 的，`session_id` 被去掉，按新活分诊；关闭请求例外，原样留着，只关它点名的会话（已结束的不再动），不按键关掉之后同键的新会话。点名的会话在事件运行前结束了，同上按新活重新分诊，不重开那个会话。
+4. 不动的：审批回复、以及带 `session_id` 且那个会话在这个 Inbox 里还开着的事件。会话不存在、已结束或不在这个 Inbox 的，`session_id` 被去掉，按新活分诊；关闭请求例外，原样留着，只关它点名的会话（已结束的不再动），不按键关掉之后同键的新会话。点名的会话在事件运行前结束了，同上按新活重新分诊，不重开那个会话。
 5. 同一来源、同一 `external_id` 再发一次（重投），投到它第一次在本项目的落点，按去重丢弃；别的项目用过同一个 `external_id` 不算。同一事件同时送达两次时，第二次等第一次入队后再定落点。
 6. Steward 的提示里有「Open tasks」：本项目所有还没结束的任务，每件一行（Inbox、键、agent、状态、标题与第一句话）。它对每件事件三选一：
    - **补充**：转投那件任务的 Inbox，`continues` 填任务键；还没开始的同批处理，正在跑或挂起的进原会话。任务已结束则被拒，按新任务另开 Inbox。

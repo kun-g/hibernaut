@@ -50,7 +50,7 @@ from agent_runtime.core.models import (
 from agent_runtime.core.ports import RunCapabilities
 
 CODE_REVIEWER_ROLE = "code-reviewer"
-# The permission tool every reviewer launch passes; coder_reviewer.launch is its old name.
+# The permission tool every reviewer launch passes.
 REVIEW_LAUNCH_TOOL = "code_reviewer.launch"
 _READ_ONLY_TOOLS = (
     "Read",

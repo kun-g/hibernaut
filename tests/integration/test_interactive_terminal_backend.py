@@ -73,11 +73,11 @@ class TestInteractiveWithoutTerminal(VisibleCase):
         self.set_plan(reviewer=[PASS])
         reviewer = self.reviewer(terminal=TerminalUnavailable("no backend"))
         (self.repo / "calc.py").write_text(FIXED["calc.py"])
-        review = event({"executor_id": "coder-reviewer", "text": "divide must reject zero",
+        review = event({"executor_id": "code-reviewer", "text": "divide must reject zero",
                         "explicit_workdir": str(self.repo), "base_ref": "main"})
         outcome = await reviewer.execute([review], None, self.caps)
         assert isinstance(outcome, Emit), outcome
-        self.assertIn("[coder-reviewer] review failed: interactive review not started: no backend",
+        self.assertIn("[code-reviewer] review failed: interactive review not started: no backend",
                       outcome.messages[0])
         self.assertEqual((self.calls(), self.orca.calls), ([], []))
 
@@ -113,7 +113,7 @@ class TestTerminalBackendThroughDaemon(unittest.TestCase):
             f'[runtime]\ndb_path = "{self.db_path}"\nmemory_root = "{root / "mem"}"\ndefault_executor = "sde"\n'
             f"[channels]\nport = {self.port}\n"
             f'[launchers.fake]\ncommand = "{fake_command(root)}"\n'
-            '[executors.coder-reviewer]\nrole = "coder-reviewer"\nlauncher = "fake"\n'
+            '[executors.code-reviewer]\nrole = "code-reviewer"\nlauncher = "fake"\n'
             '[executors.sde]\nrole = "sde"\nlauncher = "fake"\nreview = false\n'
             '[executors.sde-bg]\nrole = "sde"\nlauncher = "fake"\nreview = false\ninteractive = false\n'
             f'[projects.orcap]\ninbox_id = "proj:orcap"\nrepo = "o/orcap"\ncheckout = "{self.repo}"\n'
@@ -197,15 +197,15 @@ class TestTerminalBackendThroughDaemon(unittest.TestCase):
         (self.orca_wt / "calc.py").write_text(FIXED["calc.py"])
         events = [
             ("adhoc", "adhoc-1", self.task(explicit_workdir=str(self.orca_wt))),
-            ("adhoc", "adhoc-r", self.task("coder-reviewer", explicit_workdir=str(self.orca_wt))),
+            ("adhoc", "adhoc-r", self.task("code-reviewer", explicit_workdir=str(self.orca_wt))),
         ]
         self.run_events(events, lambda out: len(out) == 2)
         developer = next(m for m in self.outbox() if m.startswith("[sde]"))
-        reviewer = next(m for m in self.outbox() if m.startswith("[coder-reviewer]"))
+        reviewer = next(m for m in self.outbox() if m.startswith("[code-reviewer]"))
         self.assertIn("[sde] interactive session unavailable: the inbox matches no [projects] entry", developer)
-        self.assertIn("[coder-reviewer] review failed: interactive review not started: the inbox matches no "
+        self.assertIn("[code-reviewer] review failed: interactive review not started: the inbox matches no "
                       "[projects] entry", reviewer)
-        self.assertIn("interactive = false on executors.coder-reviewer", reviewer)
+        self.assertIn("interactive = false on executors.code-reviewer", reviewer)
         self.assertEqual((self.calls(), self.orca.calls), ([], []))
 
     def test_git_worktree_project_can_choose_orca_terminals(self):

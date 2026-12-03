@@ -9,8 +9,7 @@
     "src/dashboard",
     "src/collaboration",
     "src/memory_hub",
-    "src/connectors",
-    "src/telemetry"
+    "src/connectors"
   ],
   "extraPaths": [
     "src"

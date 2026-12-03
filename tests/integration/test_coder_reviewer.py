@@ -111,7 +111,7 @@ class TestCoderReviewerExecutor(ReviewerCase):
 
     async def test_review_of_finds_the_developer_workspace_and_never_creates_one(self):
         outcome = await self.executor().execute(
-            [event({"executor_id": "coder-reviewer", "text": "t", "review_of": "dev:1", "base_ref": "main"},
+            [event({"executor_id": "code-reviewer", "text": "t", "review_of": "dev:1", "base_ref": "main"},
                    correlation_key="review:dev:1")],
             None, self.caps,
         )
@@ -120,7 +120,7 @@ class TestCoderReviewerExecutor(ReviewerCase):
         self.workspaces.reserve_creating(work_key="dev:1", repo_checkout=str(self.repo), workdir=str(self.repo), branch="feature")
         self.workspaces.mark_ready("dev:1", workdir=str(self.repo), branch="feature")
         outcome = await self.executor().execute(
-            [event({"executor_id": "coder-reviewer", "text": "t", "review_of": "dev:1", "base_ref": "main"})],
+            [event({"executor_id": "code-reviewer", "text": "t", "review_of": "dev:1", "base_ref": "main"})],
             None, self.caps,
         )
         assert isinstance(outcome, Emit)
@@ -132,10 +132,10 @@ class TestCoderReviewerExecutor(ReviewerCase):
         self.workspaces.mark_ready("dev:1", workdir=str(self.repo), branch="feature")
         executor = self.executor()
         recorded = executor._review_input(
-            [event({"executor_id": "coder-reviewer", "text": "t", "review_of": "dev:1", "base_ref": "main"})], None)
+            [event({"executor_id": "code-reviewer", "text": "t", "review_of": "dev:1", "base_ref": "main"})], None)
         self.assertEqual(recorded.workspace, "dev:1")
         explicit = executor._review_input(
-            [event({"executor_id": "coder-reviewer", "text": "t", "review_of": "dev:1", "base_ref": "main",
+            [event({"executor_id": "code-reviewer", "text": "t", "review_of": "dev:1", "base_ref": "main",
                     "explicit_workdir": str(self.repo)})], None)
         self.assertEqual(explicit.workspace, "")
 
@@ -185,7 +185,7 @@ class TestReviewerLauncher(ReviewerCase):
         assert isinstance(outcome, Emit)
         text = outcome.messages[0]
         for part in ("verdict=changes_requested", "1. calc.py:2", "Trigger: divide(1, 0)",
-                     "Impact: ZeroDivisionError", "Fix: reject zero divisors", "submit again with executor_id=coder-reviewer"):
+                     "Impact: ZeroDivisionError", "Fix: reject zero divisors", "submit again with executor_id=code-reviewer"):
             self.assertIn(part, text)
 
     async def test_subscription_strips_api_credentials_from_the_harness(self):
@@ -309,7 +309,7 @@ class TestDispatchAndHotReload(unittest.TestCase):
                 f"[channels]\nport = {port}\n"
                 + launcher_table("sg-a") + launcher_table("sg-b")
                 + '[executors.claude]\ncommand = "false"\n'
-                f'[executors.coder-reviewer]\nrole = "coder-reviewer"\nlauncher = "{launcher}"\ninteractive = false\n'
+                f'[executors.code-reviewer]\nrole = "code-reviewer"\nlauncher = "{launcher}"\ninteractive = false\n'
                 f'model = "{model}"\neffort = "{effort}"\n'
             )
 
@@ -320,7 +320,7 @@ class TestDispatchAndHotReload(unittest.TestCase):
         def post(n, **extra):
             body = {
                 "inbox_id": "review", "external_id": f"r{n}", "correlation_key": f"review:{n}",
-                "payload": {"executor_id": "coder-reviewer", "text": "divide works",
+                "payload": {"executor_id": "code-reviewer", "text": "divide works",
                             "explicit_workdir": str(repo), "base_ref": "main", **extra},
             }
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
