@@ -112,18 +112,44 @@ async function openOutboxFile(filename) {
 
 function startPolling(onSnapshot) {
   let timer = null;
+  let busy = false, previous = null, freshness = "";
+  function paint(data) {
+    const hub = data.fleet?.hub;
+    const healthy = data.fleet
+      ? observed(hub) && hub.health === "ok" && hub.reachable && data.fleet.nodes.every(n => fleetNodeState(n, hub) === "在线")
+      : Boolean(data.hb.daemon);
+    const allOk = data.sb.health?.ok && data.tb.health?.ok && healthy;
+    const dot = document.getElementById("liveDot");
+    dot.classList.toggle("err", !allOk);
+    dot.classList.toggle("warn", !allOk && hub?.health === "degraded" && observed(hub) && hub.reachable
+      && data.sb.health?.ok && data.tb.health?.ok && data.fleet.nodes.every(n => fleetNodeState(n, hub) === "在线"));
+    onSnapshot(data);
+  }
+  setInterval(() => {
+    if (!previous?.fleet) return;
+    const current = [previous.fleet.hub, ...previous.fleet.nodes].map(s => Boolean(observed(s))).join();
+    if (current !== freshness) {
+      freshness = current;
+      paint(previous);
+    }
+  }, 1000);
   async function load(force = false) {
+    if (busy) return;
+    busy = true;
     try {
       const res = await fetch(`/api/snapshot${force ? "?force=1" : ""}`);
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       document.getElementById("lastUpdated").textContent = `更新于 ${fmtTime(data.generated_at)}`;
-      const allOk = data.sb.health?.ok && data.tb.health?.ok && Boolean(data.hb.daemon);
-      document.getElementById("liveDot").classList.toggle("err", !allOk);
-      onSnapshot(data);
+      previous = data;
+      freshness = data.fleet ? [data.fleet.hub, ...data.fleet.nodes].map(s => Boolean(observed(s))).join() : "";
+      paint(data);
     } catch (err) {
+      document.getElementById("liveDot").classList.remove("warn");
       document.getElementById("liveDot").classList.add("err");
-      document.getElementById("lastUpdated").textContent = `刷新失败: ${err.message}`;
+      document.getElementById("lastUpdated").textContent = `刷新失败 · ${previous ? "保留上次观测 " + fmtTime(previous.generated_at) : err.message}`;
+    } finally {
+      busy = false;
     }
   }
   function setupTimer() {

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -9,6 +10,7 @@ from typing import Any, cast
 from urllib.parse import parse_qs, unquote, urlparse
 
 from dashboard.config import DashboardConfig, resolve_config
+from dashboard.fleet import FleetMonitor
 from dashboard.health import HealthMonitor, HealthProbes
 from dashboard.snapshot import RemoteProbeCache, build_snapshot, read_outbox_file, read_run_detail
 
@@ -20,6 +22,7 @@ _STATIC_ROUTES: dict[str, tuple[str, str]] = {
     "/details": ("index.html", "text/html; charset=utf-8"),
     "/details.html": ("index.html", "text/html; charset=utf-8"),
     "/assets/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/assets/fleet.js": ("fleet.js", "application/javascript; charset=utf-8"),
     "/assets/common.js": ("common.js", "application/javascript; charset=utf-8"),
 }
 
@@ -39,6 +42,7 @@ class _HTTPServer(ThreadingHTTPServer):
         self.config = config
         self.static_dir = static_dir
         self.remote_cache = RemoteProbeCache(ttl_seconds=config.remote_cache_ttl)
+        self.fleet = FleetMonitor(config.fleet_config) if config.fleet_config else None
         self.health = HealthMonitor(config, health_probes)
         super().__init__(address, _DashboardHandler)
 
@@ -84,6 +88,8 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         if path == "/api/snapshot":
             try:
                 snap = build_snapshot(srv.config, force_remote=force, remote_cache=srv.remote_cache)
+                if srv.fleet:
+                    snap["fleet"] = srv.fleet.snapshot(force)
                 self._send_json(200, snap)
             except Exception as exc:
                 self._send_json(500, {"error": str(exc)})
@@ -168,6 +174,8 @@ def main(argv: list[str] | None = None) -> None:
         description="Read-only status dashboard for Hibernaut (HB), Taskboard (TB), and Switchboard (SB).",
     )
     parser.add_argument("--config", help="Path to hibernaut.toml (defaults to $HIBERNAUT_CONFIG or ./hibernaut.toml)")
+    parser.add_argument("--fleet-config", default=os.environ.get("HIBERNAUT_DASHBOARD_FLEET"),
+                        help="Trusted TOML inventory of a Linux controller and its autonomous nodes")
     parser.add_argument("--hb-root", help="Hibernaut checkout/state root directory")
     parser.add_argument(
         "--hub-deploy-dir",
@@ -203,6 +211,7 @@ def main(argv: list[str] | None = None) -> None:
 
     cfg = resolve_config(
         config_path=args.config,
+        fleet_config=args.fleet_config,
         hb_root=args.hb_root,
         hub_deploy_dir=args.hub_deploy_dir,
         hub_url=args.hub_url,
