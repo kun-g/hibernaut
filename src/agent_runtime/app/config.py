@@ -281,8 +281,8 @@ def _parse_role(
     profile = parse_profile(
         name, item, role=role, launchers=launchers, credential_proxy_url=anthropic_url,
         extra_keys=_role_options(role) | extra_keys, base_dir=base_dir,
-        # A built-in role falls back to its builtin: skill; a [roles] role to the instructions it declares.
-        default_skills=None if spec.builtin else spec.instructions,
+        # An agent that lists no skills gets the role's instructions (a built-in role's are its builtin: skill).
+        default_skills=spec.instructions,
     )
     if role == STEWARD_ROLE:
         access = item.get("checkout_access", READONLY_CHECKOUT)

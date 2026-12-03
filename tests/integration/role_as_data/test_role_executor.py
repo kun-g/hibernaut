@@ -75,7 +75,7 @@ def test_a_role_written_as_data_runs_with_its_instructions_tools_and_report(setu
     (call,) = calls(setup.log)
     argv = call["argv"]
     assert Path(call["cwd"]).resolve() == setup.checkout.resolve()
-    assert argv[argv.index("--allowedTools") + 1] == "Read,Grep,Bash(git log:*)"
+    assert argv[argv.index("--allowedTools") + 1] == "Read,Grep,Glob"
     assert set(argv[argv.index("--disallowedTools") + 1].split(",")) >= {"Edit", "Write", "MultiEdit",
                                                                           "NotebookEdit", "Agent", "Task"}
     assert json.loads(argv[argv.index("--json-schema") + 1]) == REPORT
@@ -113,3 +113,47 @@ def test_a_report_off_its_schema_or_a_changed_checkout_is_no_result(
     monkeypatch.setenv("FAKE_ROLE_WRITE", str(setup.checkout / "new.txt"))
     wrote = run(setup.config(), [event()])
     assert isinstance(wrote, Emit) and wrote.status == "failed" and "changed during the run" in wrote.messages[0]
+
+
+def test_what_arrives_while_a_launch_waits_goes_into_the_launch(setup: Setup) -> None:
+    cfg = setup.config(None)
+    waiting = run(cfg, [event()])
+    assert isinstance(waiting, Suspend)
+    session = SessionRef(session_id=waiting.session_id or "s", inbox_id="proj:demo", executor_id="tester-1",
+                         checkpoint=waiting.session_checkpoint, pending_request_id=waiting.request_id)
+    still = run(cfg, [event("also the LICENSE")], session)
+    assert isinstance(still, Suspend) and still.request_id == waiting.request_id
+    session = SessionRef(session_id=session.session_id, inbox_id="proj:demo", executor_id="tester-1",
+                         checkpoint=still.session_checkpoint, pending_request_id=still.request_id)
+    approved = run(cfg, [event("ok", approval_request_id=waiting.request_id, approved=True)], session)
+    assert isinstance(approved, Emit) and approved.status == "done"
+    prompt = calls(setup.log)[0]["prompt"]
+    assert "check the README" in prompt and "also the LICENSE" in prompt
+    # A launch that differs from the one approved (here another tool list) waits again.
+    changed = raw(setup.root, setup.checkout)
+    changed["roles"]["tester"]["tools"] = ["Read"]
+    again = run(parse_config(changed, base_dir=setup.root),
+                [event("ok", approval_request_id=waiting.request_id, approved=True)], session)
+    assert isinstance(again, Suspend) and len(calls(setup.log)) == 1
+
+
+def test_a_tool_the_table_blocks_for_the_role_is_refused_to_the_agent(setup: Setup) -> None:
+    out = run(setup.config({"roles": {"tester": {"allow": ["tester.launch", "Read", "Grep"], "block": ["Glob"]}}}),
+              [event()])
+    assert isinstance(out, Emit) and out.status == "done"
+    argv = calls(setup.log)[0]["argv"]
+    assert argv[argv.index("--allowedTools") + 1] == "Read,Grep"
+    assert "Glob" in argv[argv.index("--disallowedTools") + 1].split(",")
+
+
+def test_a_tool_the_table_leaves_to_a_person_makes_the_launch_wait(setup: Setup) -> None:
+    out = run(setup.config({"roles": {"tester": {"allow": ["tester.launch", "Read", "Grep"], "person": ["Glob"]}}}),
+              [event()])
+    assert isinstance(out, Suspend) and "Glob" in out.prompt and calls(setup.log) == []
+
+
+def test_staging_an_existing_edit_is_a_changed_checkout(setup: Setup, monkeypatch: pytest.MonkeyPatch) -> None:
+    (setup.checkout / "README.md").write_text("edited before the run\n")
+    monkeypatch.setenv("FAKE_ROLE_STAGE", "1")
+    out = run(setup.config(), [event()])
+    assert isinstance(out, Emit) and out.status == "failed" and "changed during the run" in out.messages[0]

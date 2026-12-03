@@ -14,7 +14,8 @@ REPORT = {"type": "object", "properties": {"verdict": {"type": "string", "enum":
                                            "findings": {"type": "array", "items": {"type": "string"}}},
           "required": ["verdict", "findings"]}
 GOOD = {"verdict": "broken", "findings": ["README.md:1 says nothing"]}
-ALLOW = {"roles": {"tester": {"allow": ["tester.launch"]}}}
+# Read, Grep and Glob are tools the gate does not know: until a table allows them, every launch waits for a person.
+ALLOW = {"roles": {"tester": {"allow": ["tester.launch", "Read", "Grep", "Glob"]}}}
 
 
 def raw(root: Path, checkout: Path, *, role: dict[str, Any] | None = None,
@@ -35,7 +36,7 @@ def raw(root: Path, checkout: Path, *, role: dict[str, Any] | None = None,
         "roles": {"tester": role if role is not None else {
             "description": "Reads the project and reports what is broken.",
             "instructions": ["roles/SKILL.md"],
-            "tools": ["Read", "Grep", "Bash(git log:*)"],
+            "tools": ["Read", "Grep", "Glob"],
             "report": "roles/report.json",
         }},
         "executors": {"claude": {"launcher": "fake"}, "sde": {"role": "sde"}, "code-reviewer": {"role": "code-reviewer"}},
