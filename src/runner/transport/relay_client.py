@@ -176,8 +176,12 @@ class RunnerRelayAgent:
                 await send_json(writer, obj, mask=True)
 
         pending_decisions: dict[str, asyncio.Future[ToolDecision]] = {}
+        closed = False
 
         async def _authorize(call: ToolCall) -> ToolDecision:
+            # ConnectionError once this connection is gone: a Run that outlives it asks again on the next one.
+            if closed:
+                raise ConnectionError("relay connection lost")
             fut: asyncio.Future[ToolDecision] = asyncio.get_running_loop().create_future()
             pending_decisions[call.call_id] = fut
             try:
@@ -336,12 +340,18 @@ class RunnerRelayAgent:
                     )
         finally:
             self._connected_event.clear()
+            closed = True
+            for waiting in pending_decisions.values():
+                if not waiting.done():
+                    waiting.set_exception(ConnectionError("relay connection lost"))
             try:
                 writer.close()
             except OSError:
                 pass
-            # The runs of this connection end with it, and the next hello must not be sent until they have: a run
-            # still creating its worktree would be missing from ready_work_keys, and the hub would drop its claim.
+            # The waits of this connection end with it, and the next hello must not be sent until they have. A runner
+            # daemon's Runs end with them: a run still creating its worktree would be missing from ready_work_keys, and
+            # the hub would drop its claim. An autonomous node's Runs go on (keeps_runs); it registers their workspaces
+            # before they start.
             await _cancel_and_wait(bg_tasks)
 
 

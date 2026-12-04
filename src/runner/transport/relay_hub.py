@@ -29,6 +29,7 @@ from runner.protocol import (
 )
 from runner.registry import (
     NoEligibleRunnerError,
+    NodeAffinityOfflineError,
     NodeRegistry,
     RunnerRouter,
     WorkspaceAffinityStore,
@@ -235,13 +236,27 @@ class RunnerRelayHub:
             raise NoEligibleRunnerError("no online runners connected")
         return online[0].capabilities
 
+    def runner_of(self, run_id: str) -> str | None:
+        # The node a Run in flight was sent to, once it is sent.
+        return self._run_to_runner.get(run_id)
+
+    def keeps_runs(self, runner_id: str) -> bool:
+        # A node in this process stops with it; a remote one says whether its Runs outlive the connection.
+        if runner_id in self._local_daemons:
+            return False
+        rec = self._registry.get(runner_id)
+        return rec is not None and rec.capabilities.keeps_runs
+
     async def run(
-        self, req: RunRequest, *, caller_id: str = "hibernaut", authorizer: ToolAuthorizer | None = None
+        self, req: RunRequest, *, caller_id: str = "hibernaut", authorizer: ToolAuthorizer | None = None,
+        rejoin: str | None = None,
     ) -> RunResult:
         # run_id is the idempotency key across waiters and retries of one request: every caller of the same run_id
         # shares one submission and one reserved slot, a caller that times out or is cancelled leaves the submission
         # running for the rest, and a finished run is answered from its recorded result. A run_id reused for another
         # request (caller, workspace or executor) is refused, the same rule the daemon applies.
+        # rejoin names the node a Run was sent to before this process started (keeps_runs): the request goes there
+        # alone, without a slot, and the node joins the Run or answers with its result.
         if authorizer is not None:
             req = replace(req, authorize_tools=True)
         elif req.authorize_tools:
@@ -257,7 +272,7 @@ class RunnerRelayHub:
             if self._inflight_identity.get(req.run_id) != identity:
                 raise RunIdConflictError(f"run_id {req.run_id!r} belongs to another request")
         else:
-            task = asyncio.ensure_future(self._submit_and_wait(req, caller_id))
+            task = asyncio.ensure_future(self._submit_and_wait(req, caller_id, rejoin))
             self._inflight[req.run_id] = task
             self._inflight_identity[req.run_id] = identity
             if authorizer is not None:
@@ -285,10 +300,10 @@ class RunnerRelayHub:
                 if (cached := self._finished.get(old)) is not None:
                     self._finished[old] = (cached[0], replace(cached[1], bundle=None))
 
-    async def _submit_and_wait(self, req: RunRequest, caller_id: str) -> RunResult:
+    async def _submit_and_wait(self, req: RunRequest, caller_id: str, rejoin: str | None = None) -> RunResult:
         gate = await self._enter_dispatch_gate(req)
         try:
-            runner_id, res_fut = await self._dispatch(req, caller_id)
+            runner_id, res_fut = await self._dispatch(req, caller_id, rejoin)
         finally:
             self._leave_dispatch_gate(req, gate)
         try:
@@ -330,14 +345,22 @@ class RunnerRelayHub:
         if gate.users == 0 and self._dispatch_gates.get(key) is gate:
             del self._dispatch_gates[key]
 
-    async def _dispatch(self, req: RunRequest, caller_id: str) -> tuple[str, asyncio.Future[RunResult]]:
+    async def _dispatch(
+        self, req: RunRequest, caller_id: str, rejoin: str | None = None
+    ) -> tuple[str, asyncio.Future[RunResult]]:
         excluded: set[str] = set()
         loop = asyncio.get_running_loop()
         while True:
-            runner_id = self._router.select_node(req, exclude=excluded)
-            if not self._registry.reserve_slot(runner_id):
-                excluded.add(runner_id)
-                continue
+            if rejoin is not None:
+                # The node already counts the Run in its slots (the hello reserved them), so none is taken here.
+                runner_id = rejoin
+                if runner_id not in self._conns:
+                    raise NodeAffinityOfflineError(runner_id, req.work_key)
+            else:
+                runner_id = self._router.select_node(req, exclude=excluded)
+                if not self._registry.reserve_slot(runner_id):
+                    excluded.add(runner_id)
+                    continue
             local_entry = self._local_daemons.get(runner_id)
             if local_entry is not None:
                 epoch, daemon = local_entry
@@ -363,7 +386,7 @@ class RunnerRelayHub:
 
             # Claimed in the same loop step that selected the node, before the first await: a concurrent submit for
             # this workspace sees the binding and goes to the same node instead of building a second copy.
-            claimed = not req.readonly and self._claim_workspace(req, runner_id)
+            claimed = not req.readonly and rejoin is None and self._claim_workspace(req, runner_id)
 
             ack_fut: asyncio.Future[dict[str, Any]] = loop.create_future()
             res_fut: asyncio.Future[RunResult] = loop.create_future()
@@ -410,6 +433,9 @@ class RunnerRelayHub:
                         work_key=req.work_key,
                     )
                 if ack.get("reason") == "slots_full":
+                    if rejoin is not None:
+                        # It does not know the Run (it never started it) and has no slot for it now.
+                        raise NodeAffinityOfflineError(runner_id, req.work_key, online=True, busy=True)
                     excluded.add(runner_id)
                     continue
                 raise RuntimeError(f"runner {runner_id!r} rejected run: {ack.get('reason')}")
