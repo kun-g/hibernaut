@@ -12,7 +12,7 @@ Hibernaut 是常驻型 Agent（Always-on Agent）的运行时：平时休眠、�
 | 定时检查建议 | 在示例配置中启用协作 Hub 和 `look-around` 定时器，绑定 `user:main` 的全局 Steward 会只读检查最近运行。工作台显示每轮最多 5 条建议，3 天过期，可驳回；同标题驳回后 30 天内不再出现。巡视前宿主先收掉明确的单子：没有 main 上缺的改动、同一 Drive 任务或 issue 已有合并 PR（按 `work_key`、分支或任务 ID 对，不看编号）或已经停下的，经 `hibernaut_close_session`、`hibernaut_abandon_delivery`、`hibernaut_reclaim_workspace` 放弃并回收，`HEAD` 留在 `refs/hb-abandoned/<branch>`；有 main 上缺的改动的不动。可写节点上还没回收的工作区（任务已结束，节点不在或还被占着）也列进报告。巡视还找 Hibernaut 自己工作的四类跟进：近 3 天合并的 PR 里评审标了跟进的项、main 上最新 CI 挂在它合并的提交上、它开的 PR 和 main 冲突、最近一次运行因能重试的原因失败的任务；项目权限表把 `look_around.review` / `ci` / `conflict` / `retry` 设为 `allow` 的，投到项目主 Inbox（原任务还开着就直接补给它），晨报列出派了什么、投到哪、原任务；没放开的写成建议，`block` 的不提。每天 `[collaboration] look_around_report_at`（默认 08:30 北京时间）之后的第一次巡视发一份报告到审批卡所在的地方：已派出、已处理、要你定（附推荐）、其他建议，没事也发一行。 |
 | 按 Inbox 并发 | 每个 `inbox_id` 一条串行队列，不同 Inbox 并行；同一个 Issue、Drive 文件或飞书话题的事件接着同一会话和 worktree 做 |
 | 多 Agent 选路 | Agent（角色、Skill、模型、权限边界）与底层执行器（claude / cursor-agent / grok / dsh 等 CLI、Claude Code 启动器）分开配置；Inbox 与 Agent 多对多绑定，按事件指定、会话、Inbox 规则、Inbox 默认、项目与全局默认五级选择；事件指定的 Agent 不在 Inbox 白名单里就明确拒绝 |
-| Steward 与转投 | 项目前台 `steward`：在主检出（或 `workdir`）的 Orca 终端里一次性只读运行，跑完即关，没有 Orca 终端就挂起等人批准重试，不作 daemon 子进程；自己答复或用 `forward_to_inbox` 转投给别的 Agent（同项目、最多主动转投 3 次、回投不计、逐次过权限门禁）；单步活由接手的 Agent 直接回复来源，多步活的结果回投给 Steward 汇总。开发结果直接回复或经 Steward 汇总时，飞书单聊和群话题都收到中文短答复和已有的 PR 链接，完整报告可在 hb 查看 |
+| Steward 与转投 | 项目前台 `steward`：在主检出（或 `workdir`）的 Orca 终端里一次性只读运行，跑完即关；每轮开始前主检出快进到 origin 默认分支，这一轮里不再动；有本地改动、在别的分支、有本地提交、另有一轮正在读、或配置的目录不是仓库顶层时不动它，在提示词里说明并让 Steward 改读 origin 上的版本；没有 Orca 终端就挂起等人批准重试，不作 daemon 子进程；自己答复或用 `forward_to_inbox` 转投给别的 Agent（同项目、最多主动转投 3 次、回投不计、逐次过权限门禁）；单步活由接手的 Agent 直接回复来源，多步活的结果回投给 Steward 汇总。开发结果直接回复或经 Steward 汇总时，飞书单聊和群话题都收到中文短答复和已有的 PR 链接，完整报告可在 hb 查看 |
 | 全局 Steward | 同一个 `steward` 角色绑到不属于项目的 Inbox（如 `user:main`）：能答的自己答（hb 运转得怎样用和系统 Steward 同一份只读的 `runtime_status` 直接答），新活按绑定的 `forward_to` 转投到列出的项目主 Inbox，由项目自己的规则选 Agent；同一个聊天派出的每件活各有会话与 worktree，补充用 `continues` 回到原来那件 |
 | 系统 Steward | 绑在 `sys:ops`（写了 `system_tools = true`）的 `steward`：由全局 Steward 转交，或由绑定飞书群里名单上的人直接说（到了就算人提的，不再确认授权；群里的答复回群），接入新项目（克隆、登记 Orca、建标签、写项目段与 Steward 绑定、加进全局 Steward 的 `forward_to`）、检查各项目缺什么、补上缺的，用只读的 `runtime_status` 回答 hb 运转得怎样（失败和挂起的任务及原因、交付结果、发不出去的消息、各定时任务最近的触发和结果）；改动直接写进 `hibernaut.toml` 并热加载，留备份，热加载不成功就恢复。没有 Shell，不改执行器、权限、交付检查、凭据和自己的绑定。需求见 [`docs/requirements/system-steward.md`](docs/requirements/system-steward.md) |
 | 项目群 | 和合作方的飞书群绑到一个项目的专用 Inbox（`[[feishu_groups]]`，默认 `proj:<p>:chat`），由项目 Steward 处理：名单上的人（含合作方）能问项目的事、派这个项目的开发、开 PR，答复回群；名单成员明确交办且目标清楚时，Steward 直接派工，验收后回原话题；缺材料先做可独立推进的部分。群里谁说的都转不出这个项目，改不了 hb 配置；这个项目的审批只认 `approvers`，卡片不发群里；交付默认只开 PR。需求见 [`docs/requirements/project-group.md`](docs/requirements/project-group.md) |
@@ -146,7 +146,7 @@ Switchboard 自己的配置在 `switchboard.toml`（模板 [`switchboard.example
 python3 scripts/run_updating.py --config hibernaut.toml
 ```
 
-除 `--interval` 与 `--wait-log-interval` 外的参数原样传给 daemon。它每 300 秒检查一次 `origin/main`，能快进时让旧 daemon 停机排空，旧 daemon 退出后再更新代码并重启；检出不干净、不在 `main` 或历史分叉时保持现状，排空期间检出被改动则跳过这次更新。origin 必须是你信任其提供可执行代码的来源。
+除 `--interval`、`--wait-log-interval` 与 `--drain-timeout` 外的参数原样传给 daemon。它每 300 秒检查一次 `origin/main`，能快进时让旧 daemon 停机排空，旧 daemon 退出后再更新代码并重启；检出不干净、不在 `main` 或历史分叉时保持现状，排空期间检出被改动则跳过这次更新。origin 必须是你信任其提供可执行代码的来源。
 
 停机（SIGINT / SIGTERM，自动更新也走这条路）分两步：先只停止认领新事件，进行中的 Run 照常跑完并写回结果（正在等 Orca 终端里 agent 结果的 Run 例外：旧进程不等它、不关终端，登记和 `runs/` 下的状态目录留给新进程接着等，agent 不会收到重复任务），期间 HTTP 入口（`/events`、`/mcp`）照常接收入库并返回 202、留给下一个进程处理，Outbox 投递、定时器和 Drive 轮询照常运行（worktree 回收清扫不再开始新一轮）；Run 全部结束后才关闭 HTTP（等已接收的请求写完）、停后台服务并退出。新进程启动后先接回这些 Run，再处理同一 Inbox 的新事件。
 
@@ -154,7 +154,25 @@ python3 scripts/run_updating.py --config hibernaut.toml
 
 再发一次 SIGINT / SIGTERM（直接发给 daemon，或发给 `run_updating.py`，它会转给 daemon）则不再等待：进行中的 Run 按中断处理，不写半成品，事件回到 `pending`，由下一个进程重跑。
 
-`run_updating.py` 把 daemon 放在独立会话里运行，终端的 Ctrl-C 只到监督进程、由它转给 daemon。监督进程收到 SIGHUP（如关闭终端、断开 SSH）也按停机处理，排空后连同 daemon 一起退出。SIGKILL 无法捕获：监督进程被 `kill -9` 时 daemon 不会收到信号，会继续运行，需另行停止（`pgrep -f agent_runtime.app.main` 查找）。监督进程等 daemon 退出不设上限（不会因排空太久而强杀），但每 `--wait-log-interval` 秒（默认 60）在 stderr 记一行监督进程 PID、daemon PID 与已等待秒数；daemon 卡住不退时据此找到它，再发一次信号或手动处理。
+### 更新时会发生什么
+
+`run_updating.py` 发现 `origin/main` 能快进后，按上面的停机两步换代码。排空等的只有本进程里还在跑的 Run，最多 `--drain-timeout` 秒（默认 600，`0` 表示一直等）：
+
+| 停机时在做的事 | 更新时 | 新进程里 |
+| :--- | :--- | :--- |
+| 转给自治节点、节点声明 `keeps_runs` 的 Run | 不等。登记和 `runs/` 下的状态目录（请求与节点）留给新进程，节点上的 Run 照跑 | 启动时把同一请求（同一 `run_id`）发回原节点：还在跑就等它，跑完了直接取结果；不重跑，不重复发消息 |
+| 转给没声明 `keeps_runs` 的节点（旧版本节点）的 Run | 和本机的 Run 一样等，到上限后取消；节点随连接断开中断它 | 事件回到 `pending`，新进程重跑这一批 |
+| 本机的 Run（Steward、评审、本机 CLI 等） | 等它写完结果；到上限还没完，监督进程替你发第二次停止信号（日志 `Runs still in progress after …s`），Run 按中断处理 | 事件回到 `pending`，在原会话、原工作区重跑：已推的提交和已开的 PR 沿用（交付记录按任务的 `work_key` 存），被取消的 Run 不写 Outbox |
+| 等 Orca 终端里 agent 结果的 Run | 不等（见上） | 接着等同一个终端 |
+| 挂起的会话（等 CI、等审批、等节点上线） | 不占 Run，不等 | 定时器或答复照常唤醒 |
+
+节点断线（主控重启或网络中断）期间，声明 `keeps_runs` 的节点上的 Run 继续跑；这期间它要问主控的工具授权最多等 90 秒，主控回来（重发同一请求）后就在新连接上问，等不到才按拒绝处理。只有节点自己停机时它的 Run 才中断，结果记为 `interrupted`，主控取到后告知任务失败。
+
+节点要更新到带 `keeps_runs` 的版本才不被等。主控和节点版本混跑时：新主控 + 旧节点按上表第二行；旧主控 + 新节点要避免：旧主控照旧等节点的 Run，但它断线后查不到还在跑的 Run 的回执，会把任务报失败，节点却会跑完。所以先更新主控再更新节点，回退时先回退节点。
+
+只取消本机 Run、仍等节点会有活锁：Hibernaut 自己合并 PR 时每合并一次就排空一次，合并频繁时节点上 30–60 分钟的 SDE Run 会被反复取消、永远跑不完。所以节点上的 Run 必须靠续接，而不是靠上限。
+
+`run_updating.py` 把 daemon 放在独立会话里运行，终端的 Ctrl-C 只到监督进程、由它转给 daemon。监督进程收到 SIGHUP（如关闭终端、断开 SSH）也按停机处理，排空后连同 daemon 一起退出。SIGKILL 无法捕获：监督进程被 `kill -9` 时 daemon 不会收到信号，会继续运行，需另行停止（`pgrep -f agent_runtime.app.main` 查找）。监督进程等 daemon 退出不设上限（不会因排空太久而强杀；更新时到 `--drain-timeout` 只是代发第二次信号，人发的停机不受它限制），但每 `--wait-log-interval` 秒（默认 60）在 stderr 记一行监督进程 PID、daemon PID 与已等待秒数；daemon 卡住不退时据此找到它，再发一次信号或手动处理。
 
 查看版本：`PYTHONPATH=src python3 -m agent_runtime.app.main --version`。版本规则见 [`docs/process/versioning.md`](docs/process/versioning.md)。
 
@@ -167,7 +185,7 @@ python3 scripts/run_updating.py --config hibernaut.toml
 | [`docs/taskboard.md`](docs/taskboard.md) | Taskboard 完整设计方案：职责边界、5 态状态机、DAG 解锁与异常传播、Flow 展开、与 Switchboard 的 Schema 契约、DDL 与门禁 |
 | [`docs/observability-ledger-design.md`](docs/observability-ledger-design.md) | 执行账本（Observability / Ledger）设计基线：定位与边界、双层数据契约、错误分类与分流、日志与计费、重放与 Memory 闸门；接线见架构文档 §11 |
 | [`docs/runner.md`](docs/runner.md) | Runner 执行面设计（v1.0 定稿）：`RunnerPort` 协议与双模传输、多节点注册与亲和、worktree 三道保险、CLI 驱动与看门狗；交互蓝图 [`docs/runner_blueprint.html`](docs/runner_blueprint.html) |
-| [自治执行节点](docs/requirements/autonomous-runner-v2.md) | 每台机器一个进程，同时接收开发、独立评审、CLI 和自定义执行器。通过 `[runner.autonomous].executors` 选择，挂起后回原节点续跑。任务结束后主控自动回收原节点写树，离线或持租时等待重试。 |
+| [自治执行节点](docs/requirements/autonomous-runner-v2.md) | 每台机器一个进程，同时接收开发、独立评审、CLI 和自定义执行器。通过 `[runner.autonomous].executors` 选择，挂起后回原节点续跑。主控上做完、PR 还开着的旧任务转到节点续时，节点接着用原分支（本机有原工作树就复用，没有就从远端检出），推到原 PR，标题不变。任务结束后主控自动回收原节点写树，离线或持租时等待重试。 |
 | [`docs/glossary.md`](docs/glossary.md) | 术语表（术语以它为准） |
 | [`docs/requirements/system-steward.md`](docs/requirements/system-steward.md) | 系统 Steward 的需求（R/C 编号） |
 | [`AGENTS.md`](AGENTS.md) | 开发规范与提交门禁 |
