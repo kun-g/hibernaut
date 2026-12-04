@@ -115,7 +115,10 @@ class TestNodeContinuesDelivery(DeliveryCase):
                         outcome = await bridge.execute([event], session, HubMemoryCaps(FakePermissions({})))
                     assert isinstance(outcome, (Emit, Suspend)), outcome
                     self.outcomes.append(outcome)
-                    if outcome.executor_session_id is not None:
+                    if getattr(self, "host_id_lost", False):
+                        # As after a wait for the node: the session no longer names the host's CLI session.
+                        session = replace(session, executor_session_id="")
+                    elif outcome.executor_session_id is not None:
                         # As the worker stores it: None keeps the session's ID.
                         session = replace(session, executor_session_id=outcome.executor_session_id)
             finally:
@@ -201,4 +204,17 @@ class TestNodeContinuesDelivery(DeliveryCase):
         git(other, "push", "-q", "origin", BRANCH)
         self.delivered = git(other, "rev-parse", "HEAD")
         outcome, _ = self._continue_on_node(node_checkout, original)
+        self._assert_same_pr(outcome)
+
+    def test_a_failed_first_turn_after_a_node_wait_still_goes_on_with_the_pr(self) -> None:
+        # The handover reached the node once; its delivery record keeps the PR for the next message.
+        self.host_id_lost = True
+        node_checkout = self.clone("node", None)
+        url = git(node_checkout, "remote", "get-url", "origin")
+        rounds = (lambda: git(node_checkout, "remote", "set-url", "origin", str(self.root / "unreachable.git")),
+                  lambda: git(node_checkout, "remote", "set-url", "origin", url))
+        outcome, (workdir, branch, *prompts) = self._continue_on_node(node_checkout, Path("/elsewhere/x"), rounds)
+        self.assertEqual(self.outcomes[0].status, "failed")
+        self.assertNotIn("Moved from the control host", prompts[-1])
+        self.assertEqual((Path(workdir).name, branch), ("hb-task-172", BRANCH))
         self._assert_same_pr(outcome)

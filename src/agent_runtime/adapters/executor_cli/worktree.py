@@ -260,6 +260,9 @@ class OrcaWorktreeManager:
                 actual = self._worktree_path(branches, primary, existing.branch)
                 if existing.status != "ready" or str(actual) != existing.workdir:
                     self._store.mark_ready(key, workdir=str(actual), branch=existing.branch)
+                if branch and branch == existing.branch:
+                    # A handover retried after its first turn failed: the PR may have moved meanwhile.
+                    self._catch_up(actual, branch)
                 return actual
             if existing.status == "ready":
                 raise RuntimeError(f"No registered worktree for {existing.branch!r} in {primary}")
@@ -277,6 +280,9 @@ class OrcaWorktreeManager:
             # Naming and reservation are one step: concurrent inboxes with the same work_key get distinct names.
             with _NAMING_LOCK:
                 existing_names = self._taken_names(primary, base_dir)
+                if branch:
+                    # The PR's branch, gone everywhere, is not reborn from the base under its old name.
+                    existing_names.add(branch.replace("hb/", "hb-", 1))
                 dir_name, branch_name = derive_worktree_names(work_key, self._store.next_task_seq(), existing_names)
                 expected_workdir = (base_dir / dir_name).resolve()
                 self._store.reserve_creating(
@@ -345,13 +351,18 @@ class OrcaWorktreeManager:
 
     def _claim(self, key: str, primary: Path, inbox_id: str | None, branch: str, workdir: Path,
                existing: WorkspaceRecord | None) -> None:
-        # Under _NAMING_LOCK: no other task of this checkout may hold the branch or the directory.
-        for r in self._store.list_by_repo(str(primary)):
-            if r.work_key != key and (r.branch == branch or Path(r.workdir).resolve() == workdir):
-                raise RuntimeError(f"Cannot continue {branch!r} for {key!r}: it is the workspace of {r.work_key!r}")
+        # Under _NAMING_LOCK: no other task may hold the branch (in this checkout) or the directory (in any).
+        self._unclaimed(key, primary, branch, workdir)
         if existing is None:
             self._store.reserve_creating(work_key=key, repo_checkout=str(primary), workdir=str(workdir), branch=branch,
                                          inbox_id=inbox_id)
+
+    def _unclaimed(self, key: str, primary: Path, branch: str, workdir: Path | None) -> None:
+        for r in self._store.list_all():
+            same_repo = Path(r.repo_checkout).resolve() == primary
+            if r.work_key != key and ((same_repo and r.branch == branch)
+                                      or (workdir is not None and Path(r.workdir).resolve() == workdir)):
+                raise RuntimeError(f"Cannot continue {branch!r} for {key!r}: it is the workspace of {r.work_key!r}")
 
     def _continue_branch(
         self, key: str, primary: Path, inbox_id: str | None, branch: str, branches: dict[str, list[Path]],
@@ -359,6 +370,8 @@ class OrcaWorktreeManager:
     ) -> Path | None:
         # The workspace of a task whose open PR is on `branch`: the worktree this checkout has on it, else a new one
         # checked out from origin. None when neither this checkout nor origin has the branch: nothing to go on from.
+        # Checked first, so another task's branch is neither moved nor taken for missing; again when claiming.
+        self._unclaimed(key, primary, branch, None)
         if branch in branches:
             path = self._worktree_path(branches, primary, branch)
             if not path.name.startswith("hb-"):
@@ -395,9 +408,12 @@ class OrcaWorktreeManager:
             made, reported = self._create_via_orca(primary=primary, dir_name=workdir.name, base_commit=remote,
                                                    branch_name=branch)
             if made != branch:
-                # Not this task's branch: take the tree away again so no record points at what is left.
-                self._runner(["orca", "worktree", "rm", "--worktree", f"path:{reported}"], primary)
-                raise RuntimeError(f"Orca made {made!r} instead of checking out {branch!r}")
+                # Not this task's branch: take the tree and the branch away again, so nothing is left unrecorded.
+                removed = self._runner(["orca", "worktree", "rm", "--worktree", f"path:{reported}"], primary)
+                if removed.returncode == 0:
+                    self._runner(["git", "branch", "-D", made], primary)
+                left = "" if removed.returncode == 0 else f"; {reported} on {made} is left, remove it by hand"
+                raise RuntimeError(f"Orca made {made!r} instead of checking out {branch!r}{left}")
         else:
             # Orca creates a new branch; one this checkout already has is added with git.
             cmd = (["git", "worktree", "add", str(workdir), branch] if local

@@ -1015,7 +1015,8 @@ class SDEExecutor:
             primary_checkout=checkout or Path(str(explicit)),
             explicit_workdir=explicit,
             inbox_id=inbox_id,
-            branch=continued[0] if (continued := handover_pr(targets)) else None,
+            branch=continued[0] if (continued := await asyncio.to_thread(self._continued_pr, inbox_id, work_key,
+                                                                          targets)) else None,
         )
         if not workdir.is_dir():
             raise ReviewAborted(f"workdir {workdir} does not exist")
@@ -1030,20 +1031,31 @@ class SDEExecutor:
             raise ReviewAborted(str(exc)) from exc
         return state
 
-    def _continue_delivery(self, inbox_id: str, work_key: str, continued: tuple[str, str], requirements: str) -> str:
-        # A task moved here from the host with its PR open: its delivery record names that PR, so a PR a person closed
-        # meanwhile stops the delivery instead of being replaced. When the worktree could not go on from the PR's
-        # branch, the developer is told so rather than what the handover promised.
-        branch, url = continued
+    def _continued_pr(self, inbox_id: str, work_key: str, targets: Sequence[Event]) -> tuple[str, str] | None:
+        # The open PR (branch, URL) a task goes on with when it has no workspace here: the one a handover names, which
+        # the delivery record keeps before the workspace is made (a first turn that fails still leaves it for the
+        # next message), else the one the record kept.
         key = self._worktrees.workspace_key(inbox_id, work_key)
-        record = self._worktrees.workspace_record(key)
+        named = handover_pr(targets)
+        if self._delivery is None:
+            return named
+        if named is not None:
+            self._delivery.continue_pr(key, branch=named[0], pr_url=named[1])
+            return named
+        if self._worktrees.workspace_record(key) is not None:
+            return None
+        return self._delivery.open_pr_of(key)
+
+    def _continue_delivery(self, inbox_id: str, work_key: str, continued: tuple[str, str], requirements: str) -> str:
+        # When the worktree could not go on from the PR's branch, the developer is told so rather than what the
+        # handover promised.
+        branch, url = continued
+        record = self._worktrees.workspace_record(self._worktrees.workspace_key(inbox_id, work_key))
         if record is None or record.branch != branch:
             on = record.branch if record is not None else "a new branch"
             return (f"{requirements}\n\nNote: this worktree is on {on}, not on {branch} of {url}, which was found "
                     "neither in this checkout nor on the remote. The delivery step opens a new PR for it; say so in "
                     "your report.")
-        if self._delivery is not None:
-            self._delivery.continue_pr(key, branch=branch, pr_url=url)
         return requirements
 
     def _pin(self, state: _State, selection: Selection) -> None:

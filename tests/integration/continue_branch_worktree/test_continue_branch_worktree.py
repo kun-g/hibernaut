@@ -89,6 +89,20 @@ class TestContinueBranch(unittest.TestCase):
         self.resolve(branch="fix/rw-misc")
         self.assertTrue(self.store.get("feishu:thread:t1").branch.startswith("hb/task-"))
 
+    def test_the_pr_branch_gone_everywhere_is_not_reborn_under_its_name(self):
+        branch = self.resolve(key="issue:42", branch="hb/issue-42")
+        self.assertEqual(self.store.get("issue:42").branch, "hb/issue-42-2")
+        self.assertEqual(branch.name, "hb-issue-42-2")
+
+    def test_a_directory_another_checkout_records_is_refused(self):
+        git(self.primary, "fetch", "-q", "origin")
+        tree = self.root / "worktrees" / "hb-task-9"
+        git(self.primary, "worktree", "add", "-q", "-b", BRANCH, str(tree), f"origin/{BRANCH}")
+        self.store.reserve_creating(work_key="elsewhere", repo_checkout=str(self.root / "other-checkout"),
+                                    workdir=str(tree), branch="hb/task-3", inbox_id=None)
+        with self.assertRaisesRegex(RuntimeError, "it is the workspace of 'elsewhere'"):
+            self.resolve()
+
 
 class TestContinueBranchWithOrca(TestContinueBranch):
     # Orca makes the worktree when the branch is new to this checkout, as it does for every other task.

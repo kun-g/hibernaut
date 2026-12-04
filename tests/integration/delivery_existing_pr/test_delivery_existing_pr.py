@@ -38,3 +38,15 @@ class TestDeliveryOnAnExistingPR(DeliveryCase):
         self.assertIn(f"PR #{first.pr_number} of hb/task-a was closed without merging", second.problem)
         self.assertEqual(len(self.gh_state()["prs"]), 1)
         self.assertEqual(len(self.gh_calls("create")), 1)
+
+    def test_another_pr_on_the_branch_does_not_stand_in_for_a_closed_one(self):
+        wt = self.task("task-a", {"calc.py": "x = 1\n"})
+        self.delivery().deliver(self.request(wt), permissions=InMemoryPermission())
+        state = self.gh_state()
+        state["prs"][0]["state"] = "CLOSED"
+        state["prs"].append({**state["prs"][0], "number": 2, "url": "https://github.example/o/r/pull/2",
+                             "state": "OPEN", "title": "someone else's", "body": "theirs"})
+        self.state_file.write_text(json.dumps(state))
+        second = self._next_task_on_the_branch(wt, "and the second screen")
+        self.assertIn("PR #1 of hb/task-a was closed without merging", second.problem)
+        self.assertEqual(self.gh_state()["prs"][1]["body"], "theirs")

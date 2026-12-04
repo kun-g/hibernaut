@@ -751,6 +751,13 @@ class PRDelivery:
         rec.history.append(f"continues PR #{number} of {branch}")
         self._store.save(work_key, rec.to_dict())
 
+    def open_pr_of(self, work_key: str) -> tuple[str, str] | None:
+        # (branch, URL) of the PR this delivery goes on with: recorded, neither merged nor abandoned.
+        rec = self.record(work_key)
+        if rec.pr_number and rec.pr_url and rec.branch and rec.state not in ("merged", "abandoned"):
+            return rec.branch, rec.pr_url
+        return None
+
     def add_history(self, work_key: str, line: str) -> None:
         rec = self.record(work_key)
         rec.history.append(line)
@@ -1504,6 +1511,12 @@ class PRDelivery:
         if self._adopt_merged(rec, prs, rec.head_sha):
             return
         body = self._body(req, rec)
+        recorded = next((p for p in prs if rec.pr_number and int(p["number"]) == rec.pr_number), None)
+        if recorded is not None and recorded.get("state") == "CLOSED":
+            # A person closed this delivery's PR without merging it; another one on the branch is not ours to change.
+            raise _Problem(f"PR #{rec.pr_number} of {rec.branch} was closed without merging, so no new PR was opened; "
+                           "reopen it and approve to retry, or abandon the delivery",
+                           f"本任务的 PR #{rec.pr_number} 已被关闭，没有再开新 PR")
         existing = next((p for p in prs if p.get("state") == "OPEN"), None)
         if existing is not None:
             found = rec.pr_number != int(existing["number"])
@@ -1515,12 +1528,6 @@ class PRDelivery:
             if found:
                 rec.history.append(f"PR #{rec.pr_number} updated")
             return
-        closed = next((p for p in prs if p.get("state") == "CLOSED" and int(p["number"]) == rec.pr_number), None)
-        if closed is not None:
-            # A person closed this delivery's PR without merging it; opening another one would undo that.
-            raise _Problem(f"PR #{rec.pr_number} of {rec.branch} was closed without merging, so no new PR was opened; "
-                           "reopen it and approve to retry, or abandon the delivery",
-                           f"本任务的 PR #{rec.pr_number} 已被关闭，没有再开新 PR")
         title = self._title(req)
         proc = self._gh(cwd, "pr", "create", "--base", self._config.base_branch, "--head", rec.branch,
                         "--title", title, "--body", body)
