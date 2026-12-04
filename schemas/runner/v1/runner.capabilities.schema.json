@@ -33,6 +33,10 @@
       "type": "boolean",
       "description": "Writable Runs with metadata.return_bundle send their commits back as a git bundle; absent means no."
     },
+    "keeps_runs": {
+      "type": "boolean",
+      "description": "Runs go on when the relay connection drops; the same request sent again (same run_id) waits for that Run or returns its result. Absent means no."
+    },
     "labels": {
       "type": "object",
       "additionalProperties": { "type": "string" }

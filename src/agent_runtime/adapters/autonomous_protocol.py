@@ -70,6 +70,9 @@ class AutonomousCheckpoint:
     inner_executor_session_id: str | None = None
     pending_request_id: str | None = None
     uncertain_run_id: str | None = None
+    # The request of uncertain_run_id as sent (RunRequest.to_dict()): sent again to runner_id, it joins that Run on a
+    # node that keeps Runs, or gets its result. Older checkpoints have none and only ask the node for a receipt.
+    uncertain_request: dict[str, Any] | None = None
     notice_route: dict[str, str] | None = None
     deferred_key: str | None = None
     deferred_id: str | None = None
@@ -90,6 +93,7 @@ class AutonomousCheckpoint:
                 "inner_executor_session_id": self.inner_executor_session_id,
                 "pending_request_id": self.pending_request_id,
                 "uncertain_run_id": self.uncertain_run_id,
+                **({"uncertain_request": self.uncertain_request} if self.uncertain_request is not None else {}),
                 "notice_route": self.notice_route,
                 "deferred_key": self.deferred_key,
                 "deferred_id": self.deferred_id,
@@ -122,6 +126,7 @@ class AutonomousCheckpoint:
         inner_sid = data.get("inner_executor_session_id")
         req_id = data.get("pending_request_id")
         pending: list[Mapping[str, Any]] = data.get("pending_events", [])
+        sent = data.get("uncertain_request")
         return cls(
             work_key=work_key,
             runner_id=runner_id if isinstance(runner_id, str) and runner_id else None,
@@ -129,6 +134,7 @@ class AutonomousCheckpoint:
             inner_executor_session_id=inner_sid if isinstance(inner_sid, str) and inner_sid else None,
             pending_request_id=req_id if isinstance(req_id, str) and req_id else None,
             uncertain_run_id=data.get("uncertain_run_id"),
+            uncertain_request=cast(dict[str, Any], sent) if isinstance(sent, dict) else None,
             notice_route=data.get("notice_route"),
             deferred_key=data.get("deferred_key"),
             deferred_id=data.get("deferred_id"),

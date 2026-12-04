@@ -15,6 +15,7 @@ from agent_runtime.adapters.autonomous_protocol import (
 )
 from agent_runtime.adapters.delivery import DeliveryConfig
 from agent_runtime.adapters.executor_cli.process import target_events, task_reply_route, task_work_key
+from agent_runtime.adapters.executor_cli.run_state import read_state, write_state
 from agent_runtime.adapters.runner_bridge import (
     Grant,
     ToolPolicy,
@@ -39,11 +40,12 @@ from agent_runtime.core.models import (
     is_timed_resume,
     new_id,
 )
-from agent_runtime.core.ports import ExecutorPort, RunCapabilities, SessionStorePort
+from agent_runtime.core.ports import ExecutorPort, RunCapabilities, RunContext, SessionStorePort
 from runner.protocol import (
     PINNED_RUNNER_KEY,
     ReclaimRequest,
     RunRequest,
+    RunResult,
     RunnerPort,
 )
 from runner.registry import AffinityBusyError, NoEligibleRunnerError, NodeAffinityOfflineError
@@ -51,6 +53,22 @@ from runner.transport.relay_hub import RunnerConnectionLostError, RunnerRelayHub
 
 _DEFAULT_NAMESPACE = "hb"
 _DEFAULT_NODE_WAIT_RETRY_SECONDS = 300
+# state.json in the run directory of a Run sent to a node that keeps Runs: its request and that node.
+_STATE_FORMAT = 1
+# How long a restarted control host waits for the node of a detached Run to reconnect before it waits by timer.
+_REJOIN_WAIT_SECONDS = 60.0
+
+
+def _sent_run(data: Mapping[str, Any] | None) -> tuple[RunRequest, str] | None:
+    if data is None:
+        return None
+    raw, runner_id = data.get("request"), data.get("runner_id")
+    if not isinstance(raw, Mapping) or not isinstance(runner_id, str) or not runner_id:
+        return None
+    try:
+        return RunRequest.from_dict(cast(Mapping[str, Any], raw)), runner_id
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def _strip_runner_suffix(session_id: str | None) -> tuple[str | None, str | None]:
@@ -141,6 +159,7 @@ class AutonomousRunnerBridge:
         legacy: PreviousOwner | None = None,
         thin: Any = None,
         delivery: DeliveryConfig | Literal["node"] | None = "node",
+        rejoin_wait_seconds: float = _REJOIN_WAIT_SECONDS,
     ) -> None:
         self._runner = runner
         self._executor_id = executor_id
@@ -161,6 +180,7 @@ class AutonomousRunnerBridge:
         # The project's delivery here, sent with every Run: the node delivers by it, not by its own configuration.
         self._delivery: DeliveryConfig | Literal["node"] | None = delivery
         self._spent: set[str] = set()
+        self._rejoin_wait = rejoin_wait_seconds
 
     @property
     def executor_id(self) -> str:
@@ -171,6 +191,40 @@ class AutonomousRunnerBridge:
         events: Sequence[Event],
         session: SessionRef | None,
         caps: RunCapabilities,
+    ) -> RunOutcome:
+        return await self._execute(events, session, caps)
+
+    async def execute_resumable(
+        self,
+        events: Sequence[Event],
+        session: SessionRef | None,
+        caps: RunCapabilities,
+        run: RunContext,
+    ) -> RunOutcome:
+        return await self._execute(events, session, caps, run)
+
+    async def resume(
+        self,
+        events: Sequence[Event],
+        session: SessionRef | None,
+        caps: RunCapabilities,
+        run: RunContext,
+    ) -> RunOutcome:
+        # A stopped process left this Run on a node that keeps Runs: the same request goes to that node again, which
+        # joins the Run or answers with its result. Without a recorded request it never reached such a node and
+        # starts over.
+        # Read without an await: an interrupt that came in while this process was away must reach the Run on the node
+        # (follow_run interrupts it there), not cancel this before it rejoins.
+        data, _ = read_state(run.run_dir, _STATE_FORMAT)
+        return await self._execute(events, session, caps, run, _sent_run(data))
+
+    async def _execute(
+        self,
+        events: Sequence[Event],
+        session: SessionRef | None,
+        caps: RunCapabilities,
+        run: RunContext | None = None,
+        sent: tuple[RunRequest, str] | None = None,
     ) -> RunOutcome:
         if not events:
             return Silent()
@@ -264,7 +318,16 @@ class AutonomousRunnerBridge:
             metadata[PINNED_RUNNER_KEY] = pinned_runner
 
         uncertain = checkpoint.uncertain_run_id if checkpoint else None
-        req = RunRequest(
+        sent_before = sent[0] if sent is not None else None
+        if sent_before is None and checkpoint and uncertain and checkpoint.uncertain_request is not None:
+            try:
+                sent_before = RunRequest.from_dict(checkpoint.uncertain_request)
+            except (KeyError, TypeError, ValueError):
+                sent_before = None
+        # Only a request as it was sent may be sent again under its run_id; one rebuilt for an older checkpoint's
+        # uncertain run is only good for asking the node for its receipt.
+        as_sent = sent_before is not None or not uncertain
+        req = sent_before if sent_before is not None else RunRequest(
             run_id=uncertain or new_id("run"),
             namespace=self._namespace,
             project_key=self._project_key,
@@ -281,10 +344,15 @@ class AutonomousRunnerBridge:
             autonomous=True,
             metadata=metadata,
         )
+        if sent is not None:
+            # Detached by a stop: the outcome is that request's, whatever this batch would build now.
+            uncertain = req.run_id
 
         policy = ToolPolicy(permissions=caps.permissions, spent=self._spent)
 
-        if checkpoint and checkpoint.deferred_key and pending_req_id:
+        # An approval goes with the submission it answers. A Run rejoined after a restart may already have used it, and
+        # the spent ones are not kept across processes, so a repeated call is asked again instead of allowed twice.
+        if checkpoint and checkpoint.deferred_key and pending_req_id and sent_before is None:
             answers = _answers(forward_events, pending_req_id)
             if answers:
                 if all(e.payload.get("approved") is True for e in answers):
@@ -310,6 +378,7 @@ class AutonomousRunnerBridge:
                 inner_executor_session_id=inner_exec_sid,
                 pending_request_id=pending_req_id,
                 uncertain_run_id=unconfirmed,
+                uncertain_request=req.to_dict() if as_sent and unconfirmed == req.run_id else None,
                 deferred_id=deferred_id, deferred_key=key,
                 notice_route=notice_route,
                 waiting_node=True,
@@ -327,20 +396,56 @@ class AutonomousRunnerBridge:
                 resume_after_seconds=self._node_wait_retry,
             )
 
+        hub = self._runner if isinstance(self._runner, RunnerRelayHub) else None
+
+        def park() -> RunContext | None:
+            # Once the hub has sent the Run to a node that keeps Runs, a stop need not wait for it: the request and
+            # the node are recorded for the next process, and the wait becomes detachable.
+            if run is None or hub is None:
+                return None
+            runner_id = hub.runner_of(req.run_id)
+            if runner_id is None or not hub.keeps_runs(runner_id):
+                return None
+            try:
+                write_state(run.run_dir, {"format": _STATE_FORMAT, "request": req.to_dict(), "runner_id": runner_id})
+            except OSError:
+                return None  # Nothing recorded for the next process, so a stop waits for this Run as before.
+            return run
+
         stop = asyncio.Event()
         interrupted = False
+
+        async def rejoin(runner_id: str) -> RunResult:
+            # The same request to the same node, which joins the Run still going there or answers with its result.
+            nonlocal interrupted
+            if hub is None:
+                raise ValueError("rejoining an autonomous run needs the relay hub")
+            if run is not None:
+                # Right after a restart the node may not have reconnected yet; its Run's tool calls wait for this.
+                with run.detachable():
+                    await hub.wait_online(runner_id, self._rejoin_wait)
+            task = asyncio.create_task(hub.run(req, authorizer=policy.authorize, rejoin=runner_id))
+            interrupted = await follow_run((self._runner,), task, req.run_id, caps, stop, self._poll, park=park)
+            return task.result()
+
         try:
-            if uncertain:
+            if sent is not None:
+                res = await rejoin(sent[1])
+            elif uncertain:
                 if not pinned_runner or not isinstance(self._runner, RunnerRelayHub):
                     raise ValueError("missing relay owner for an unconfirmed autonomous run")
-                res = await self._runner.recover_run(pinned_runner, uncertain)
+                found = await self._runner.recover_run(pinned_runner, uncertain)
+                if found is None and sent_before is not None and self._runner.keeps_runs(pinned_runner):
+                    # No receipt yet: the Run went on there when the connection dropped (or never arrived), so wait.
+                    found = await rejoin(pinned_runner)
+                res = found
                 if res is None:
                     return Emit(messages=(f"{pinned_runner} has no receipt for {uncertain}. Check its workspace "
                                           "before submitting another task.",), status="failed",
                                 session_id=session.session_id if session else None)
             else:
                 task = asyncio.create_task(submit_waiting(self._runner, req, policy.authorize, stop, self._node_wait))
-                interrupted = await follow_run((self._runner,), task, req.run_id, caps, stop, self._poll)
+                interrupted = await follow_run((self._runner,), task, req.run_id, caps, stop, self._poll, park=park)
                 res = task.result()
         except (NodeAffinityOfflineError, AffinityBusyError, NoEligibleRunnerError, RunnerConnectionLostError) as exc:
             # Node offline or busy: wait via timer without firing an approval card or counting as failure.
