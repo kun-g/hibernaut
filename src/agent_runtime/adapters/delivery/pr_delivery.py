@@ -1492,14 +1492,24 @@ class PRDelivery:
         prs = self._list_prs(cwd, rec.branch)
         if self._adopt_merged(rec, prs, rec.head_sha):
             return
-        title, body = self._title(req), self._body(req, rec)
+        body = self._body(req, rec)
         existing = next((p for p in prs if p.get("state") == "OPEN"), None)
         if existing is not None:
+            if rec.pr_number != int(existing["number"]):
+                rec.history.append(f"PR #{existing['number']} updated")
             rec.pr_number, rec.pr_url = int(existing["number"]), str(existing["url"])
             rec.state = "pr_open"
             self._store.save(req.work_key, rec.to_dict())
-            self._gh(cwd, "pr", "edit", str(rec.pr_number), "--title", title, "--body", body)
+            # The PR keeps its title: a later task on its branch (the next message of the same work) is not its name.
+            self._gh(cwd, "pr", "edit", str(rec.pr_number), "--body", body)
             return
+        closed = next((p for p in prs if p.get("state") == "CLOSED" and int(p["number"]) == rec.pr_number), None)
+        if closed is not None:
+            # A person closed this delivery's PR without merging it; opening another one would undo that.
+            raise _Problem(f"PR #{rec.pr_number} of {rec.branch} was closed without merging, so no new PR was opened; "
+                           "reopen it and approve to retry, or abandon the delivery",
+                           f"本任务的 PR #{rec.pr_number} 已被关闭，没有再开新 PR")
+        title = self._title(req)
         proc = self._gh(cwd, "pr", "create", "--base", self._config.base_branch, "--head", rec.branch,
                         "--title", title, "--body", body)
         url = next((line.strip() for line in reversed(proc.stdout.splitlines()) if line.strip()), "")

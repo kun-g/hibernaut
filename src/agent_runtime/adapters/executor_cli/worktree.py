@@ -181,12 +181,15 @@ class OrcaWorktreeManager:
         primary_checkout: str | Path,
         explicit_workdir: str | Path | None = None,
         inbox_id: str | None = None,
+        branch: str | None = None,
     ) -> Path:
+        # branch: the hb/* branch of the task's open PR when the task has no workspace here yet (it ran on another
+        # machine before); its new workspace goes on from that branch instead of starting one of its own.
         if not self._isolate:
             # Priority 1: explicit read-only / review override skips worktree creation entirely.
             if explicit_workdir is not None:
                 return Path(explicit_workdir).resolve()
-            return self._resolve_managed(work_key, work_key, Path(primary_checkout).resolve(), inbox_id)
+            return self._resolve_managed(work_key, work_key, Path(primary_checkout).resolve(), inbox_id, branch)
         if inbox_id is None:
             raise WorkspaceIsolationError(f"workspace for {work_key!r} requested without its inbox_id")
         key = self.workspace_key(inbox_id, work_key)
@@ -200,7 +203,7 @@ class OrcaWorktreeManager:
                     f"explicit_workdir {requested} refused for {inbox_id!r}: a project serving several inboxes "
                     f"writes only in the managed hb-* worktree of {work_key!r} owned by that inbox"
                 )
-        workdir = self._resolve_managed(key, work_key, primary, inbox_id)
+        workdir = self._resolve_managed(key, work_key, primary, inbox_id, branch)
         self._check_isolated(workdir, primary, inbox_id)
         return workdir
 
@@ -243,7 +246,9 @@ class OrcaWorktreeManager:
                 f"{workdir} is not a managed hb-* worktree of {primary}; {inbox_id!r} cannot write there"
             )
 
-    def _resolve_managed(self, key: str, work_key: str, primary: Path, inbox_id: str | None) -> Path:
+    def _resolve_managed(
+        self, key: str, work_key: str, primary: Path, inbox_id: str | None, branch: str | None = None
+    ) -> Path:
         # inbox_id is recorded as the owner of a new row; only isolation enforces it on existing rows.
         existing = self._owned_record(key, inbox_id) if self._isolate and inbox_id is not None else self._store.get(key)
 
@@ -258,6 +263,10 @@ class OrcaWorktreeManager:
                 return actual
             if existing.status == "ready":
                 raise RuntimeError(f"No registered worktree for {existing.branch!r} in {primary}")
+        if branch and branch.startswith("hb/") and (existing is None or existing.branch == branch):
+            continued = self._continue_branch(key, primary, inbox_id, branch, branches, existing)
+            if continued is not None:
+                return continued
 
         # Priority 3: dynamic creation with Safety 1 (creating intent) + Safety 2 (path persistence).
         self._runner(["git", "fetch", "origin"], primary)
@@ -267,13 +276,7 @@ class OrcaWorktreeManager:
         if existing is None:
             # Naming and reservation are one step: concurrent inboxes with the same work_key get distinct names.
             with _NAMING_LOCK:
-                existing_names = {Path(r.workdir).name for r in self._store.list_by_repo(str(primary))}
-                refs = self._runner(["git", "for-each-ref", "--format=%(refname:strip=2)", "refs/heads/hb/"], primary)
-                if refs.returncode != 0:
-                    raise RuntimeError(f"Cannot list local branches in {primary}: {refs.stderr.strip()}")
-                existing_names.update(name.replace("hb/", "hb-", 1) for name in refs.stdout.splitlines())
-                if base_dir.is_dir():
-                    existing_names.update(p.name for p in base_dir.iterdir() if p.is_dir())
+                existing_names = self._taken_names(primary, base_dir)
                 dir_name, branch_name = derive_worktree_names(work_key, self._store.next_task_seq(), existing_names)
                 expected_workdir = (base_dir / dir_name).resolve()
                 self._store.reserve_creating(
@@ -309,6 +312,93 @@ class OrcaWorktreeManager:
         if self._backend == "orca" and self._create_terminal:
             self._runner(["orca", "terminal", "create", "--workdir", str(actual_workdir)], primary)
         return actual_workdir
+
+    def _taken_names(self, primary: Path, base_dir: Path) -> set[str]:
+        names = {Path(r.workdir).name for r in self._store.list_by_repo(str(primary))}
+        refs = self._runner(["git", "for-each-ref", "--format=%(refname:strip=2)", "refs/heads/hb/"], primary)
+        if refs.returncode != 0:
+            raise RuntimeError(f"Cannot list local branches in {primary}: {refs.stderr.strip()}")
+        names.update(name.replace("hb/", "hb-", 1) for name in refs.stdout.splitlines())
+        if base_dir.is_dir():
+            names.update(p.name for p in base_dir.iterdir() if p.is_dir())
+        return names
+
+    def _commit(self, primary: Path, ref: str) -> str:
+        res = self._runner(["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], primary)
+        return res.stdout.strip() if res.returncode == 0 else ""
+
+    def _continue_branch(
+        self, key: str, primary: Path, inbox_id: str | None, branch: str, branches: dict[str, list[Path]],
+        existing: WorkspaceRecord | None,
+    ) -> Path | None:
+        # The workspace of a task whose open PR is on `branch`: the worktree this checkout has on it, else a new one
+        # checked out from origin. None when neither this checkout nor origin has the branch: nothing to go on from.
+        others = [r.work_key for r in self._store.list_by_repo(str(primary)) if r.work_key != key and r.branch == branch]
+        if others:
+            raise RuntimeError(f"Cannot continue {branch!r} for {key!r}: it is the workspace of {others[0]!r}")
+        if branch in branches:
+            path = self._worktree_path(branches, primary, branch)
+            if path.name.startswith("hb-"):
+                if existing is None:
+                    self._store.reserve_creating(work_key=key, repo_checkout=str(primary), workdir=str(path),
+                                                 branch=branch, inbox_id=inbox_id)
+                self._store.mark_ready(key, workdir=str(path), branch=branch)
+                return path
+            raise RuntimeError(f"Cannot continue {branch!r} for {key!r}: it is checked out at {path}, which is not a "
+                               "managed hb-* worktree")
+        if self._runner(["git", "remote", "get-url", "origin"], primary).returncode != 0:
+            remote = ""
+        else:
+            listed = self._runner(["git", "ls-remote", "--exit-code", "origin", f"refs/heads/{branch}"], primary)
+            if listed.returncode not in (0, 2):
+                # Unknown is not absent: starting a branch of its own here would open a second PR.
+                raise RuntimeError(f"Cannot look up {branch!r} on origin: {listed.stderr.strip()}")
+            remote = ""
+            if listed.returncode == 0:
+                fetched = self._runner(["git", "fetch", "--quiet", "origin",
+                                        f"+refs/heads/{branch}:refs/remotes/origin/{branch}"], primary)
+                if fetched.returncode != 0:
+                    raise RuntimeError(f"Cannot fetch {branch!r} from origin: {fetched.stderr.strip()}")
+                remote = self._commit(primary, f"refs/remotes/origin/{branch}")
+        local = self._commit(primary, f"refs/heads/{branch}")
+        if not remote and not local:
+            return None
+        if local and remote and local != remote and self._runner(
+                ["git", "merge-base", "--is-ancestor", local, remote], primary).returncode == 0:
+            # Only a fast-forward: commits the local branch has beyond origin stay, and the push reports a divergence.
+            self._runner(["git", "update-ref", f"refs/heads/{branch}", remote, local], primary)
+        base_dir = self._worktree_base_dir if self._worktree_base_dir is not None else primary.parent
+        if existing is None:
+            own = branch.replace("hb/", "hb-", 1)
+            with _NAMING_LOCK:
+                # The branch's own local ref is not a clash; anything else using the name is.
+                taken = self._taken_names(primary, base_dir) - {own}
+                dir_name, counter = own, 2
+                while dir_name in taken or _present(base_dir / dir_name):
+                    dir_name, counter = f"{own}-{counter}", counter + 1
+                workdir = (base_dir / dir_name).resolve()
+                self._store.reserve_creating(work_key=key, repo_checkout=str(primary), workdir=str(workdir),
+                                             branch=branch, inbox_id=inbox_id)
+        else:
+            workdir = Path(existing.workdir)
+        reported = None
+        if not local and self._backend == "orca":
+            made, reported = self._create_via_orca(primary=primary, dir_name=workdir.name, base_commit=remote,
+                                                   branch_name=branch)
+            if made != branch:
+                raise RuntimeError(f"Orca made {made!r} instead of checking out {branch!r}")
+        else:
+            # Orca creates a new branch; one this checkout already has is added with git.
+            cmd = (["git", "worktree", "add", str(workdir), branch] if local
+                   else ["git", "worktree", "add", "--no-track", "-b", branch, str(workdir), remote])
+            res = self._runner(cmd, primary)
+            if res.returncode != 0:
+                raise RuntimeError(f"git worktree add failed: {res.stderr.strip()}")
+        actual = self._worktree_path(self._registered_worktrees(primary), primary, branch)
+        if reported is not None and reported != actual:
+            raise RuntimeError(f"Orca returned {reported} for {branch!r}, Git registered {actual}")
+        self._store.mark_ready(key, workdir=str(actual), branch=branch)
+        return actual
 
     def reclaim(
         self,

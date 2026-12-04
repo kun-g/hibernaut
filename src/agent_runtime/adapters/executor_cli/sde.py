@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from agent_runtime.adapters.autonomous_protocol import AutonomousCheckpoint
+from agent_runtime.adapters.autonomous_protocol import AutonomousCheckpoint, Handover, handover_branch
 from agent_runtime.adapters.delivery import (
     CHANGE_KINDS,
     DeliveryDetached,
@@ -666,23 +666,24 @@ class SDEExecutor:
         executor._terminal = None
         return executor
 
-    def handover(self, session: SessionRef) -> str:
+    def handover(self, session: SessionRef) -> Handover:
         work_key = session.work_key or session.correlation_key or ""
         key = self._worktrees.workspace_key(session.inbox_id, work_key) if work_key else ""
         record = self._worktrees.workspace_record(key) if key else None
+        delivery = self._delivery.record(key) if self._delivery is not None and key else None
+        branch = delivery.branch if delivery is not None and delivery.state == "pr_open" and delivery.pr_url else ""
         lines: list[str] = []
         if record is not None:
-            lines.append(f"Its work was in {record.workdir} on branch {record.branch} on the control host. That "
-                         "worktree stays there: only what was pushed to the remote reaches you (look for the branch "
-                         "with git ls-remote).")
-        delivery = self._delivery.record(key) if self._delivery is not None and key else None
-        if delivery is not None and delivery.state == "pr_open" and delivery.pr_url:
-            # The node names its own branch, which may or may not be the PR's; the report says which way it went.
-            lines.append(f"Its PR {delivery.pr_url} (branch {delivery.branch}) was left open. If this message asks for "
-                         "changes to it, start from that branch (fetch it from the repository the PR belongs to and "
-                         "check it out over your worktree's branch). Say in your report whether your delivery updated "
-                         "that PR or opened a new one that supersedes it.")
-        return "\n\n".join(lines)
+            lines.append(f"Its work was in {record.workdir} on branch {record.branch} on the machine that ran it then."
+                         + ("" if branch else " Unless that is this machine, only what was pushed to the remote reaches "
+                            "you (look for the branch with git ls-remote)."))
+        if delivery is not None and branch:
+            # The node's worktree is on this branch (handover_branch), so its delivery updates this PR.
+            lines.append(f"Its PR {delivery.pr_url} (branch {branch}) was left open. The task goes on there: your "
+                         "worktree has that branch checked out (the same worktree when this machine has it, otherwise "
+                         "fetched from the remote), and the delivery step pushes it and updates that PR. Do not "
+                         "start another branch.")
+        return Handover("\n\n".join(lines), branch)
 
     async def execute(
         self,
@@ -1014,6 +1015,7 @@ class SDEExecutor:
             primary_checkout=checkout or Path(str(explicit)),
             explicit_workdir=explicit,
             inbox_id=inbox_id,
+            branch=handover_branch(targets),
         )
         if not workdir.is_dir():
             raise ReviewAborted(f"workdir {workdir} does not exist")
