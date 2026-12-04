@@ -80,8 +80,8 @@ def test_second_call_is_refused_while_the_first_is_in_flight(profile, reply):
     assert receipts[3]["outcome"] == ("ok" if "isError" not in reply else "rate_limited")
 
 
-def test_queued_arrivals_during_the_cooldown_read_are_refused(profile, monkeypatch):
-    # The reviewer's trigger: the first call yields before reaching upstream. Make the cooldown read yield.
+def test_calls_scheduled_together_on_an_idle_broker_are_refused_while_busy(profile, monkeypatch):
+    # Queue all calls on the same loop. The first holds the lock when the upstream yields.
     upstream = SlowUpstream({"content": [{"type": "text", "text": "r"}]})
     upstream.release.set()
     broker = HostBroker(profile, {"scys": upstream}, Allowlist(frozenset({"scys.contentSearch"})), audit=lambda r: None)
@@ -100,5 +100,6 @@ def test_queued_arrivals_during_the_cooldown_read_are_refused(profile, monkeypat
 
     replies = asyncio.run(run())
     assert sum("content" in r and not r.get("isError") for r in replies) == 1
-    assert sum(r.get("isError") is True for r in replies) == 4
+    busy = {"isError": True, "content": [{"type": "text", "text": "Another host call is in progress"}]}
+    assert replies.count(busy) == 4
     assert upstream.calls == 1 and upstream.peak == 1
