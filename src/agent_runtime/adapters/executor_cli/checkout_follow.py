@@ -28,8 +28,17 @@ class _Repository:
 class Stale:
     # For the prompt: why the checkout may not hold the project's current files; "" when it does.
     note: str = ""
-    # The fetched origin branch the current files can be read from instead; "" when there is none.
+    # The fetched origin branch the current files can be read from instead, and the commit it was verified at; both ""
+    # when there is none.
     origin: str = ""
+    commit: str = ""
+
+
+@dataclass
+class _Ticket:
+    # One run's admission, under _GUARD: the start's thread admits it unless the run was abandoned first.
+    repository: _Repository | None = None
+    abandoned: bool = False
 
 
 _GUARD = threading.Lock()
@@ -49,59 +58,66 @@ async def reading(checkout: Path, *, follow: bool = True) -> AsyncGenerator[Stal
     # A read-only run in a project's main checkout, where its CLI loads the project's AGENTS.md by itself. As it starts,
     # the checkout is brought to origin's default branch (follow=False: only waited for), unless it holds local work
     # (changes, other commits, another branch) or another run is reading it, which sees no file change under it.
-    started = asyncio.ensure_future(asyncio.to_thread(_start, checkout.resolve(), follow))
+    ticket = _Ticket()
     try:
-        stale, repository = await asyncio.shield(started)
-    except asyncio.CancelledError:
-        # The thread runs on and admits the run; it leaves once admitted.
-        started.add_done_callback(_leave_once_admitted)
+        stale = await asyncio.to_thread(_start, checkout.resolve(), follow, ticket)
+    except BaseException:
+        # Cancelled while the thread runs on (it cannot be stopped): it admits nobody after this, or the run leaves.
+        _leave(ticket)
         raise
     try:
         yield stale
     finally:
-        _leave(repository)
+        _leave(ticket)
 
 
-def _leave(repository: _Repository | None) -> None:
-    if repository is not None:
-        with _GUARD:
-            repository.readers -= 1
+def _leave(ticket: _Ticket) -> None:
+    with _GUARD:
+        ticket.abandoned = True
+        if ticket.repository is not None:
+            ticket.repository.readers -= 1
+            ticket.repository = None
 
 
-def _leave_once_admitted(started: asyncio.Future[tuple[Stale, _Repository | None]]) -> None:
-    if not started.cancelled() and started.exception() is None:
-        _leave(started.result()[1])
-
-
-def _start(checkout: Path, follow: bool) -> tuple[Stale, _Repository | None]:
+def _start(checkout: Path, follow: bool, ticket: _Ticket) -> Stale:
     try:
         top = _git(checkout, "rev-parse", "--show-toplevel", ok=(0, 128))
-    except (OSError, _GitFailed):
-        top = ""
-    if not top:
-        # No repository: nothing to follow or protect.
-        return Stale(), None
+    except (OSError, _GitFailed) as exc:
+        _log.warning("%s could not be identified as a repository: %s", checkout, exc)
+        # Kept still under its own name, as far as other runs name it the same way.
+        top, unknown = str(checkout), Stale(f"The main checkout {checkout} could not be compared with origin; its "
+                                             "files, including the AGENTS.md loaded for you, may be outdated.")
+    else:
+        if not top:
+            # No repository: nothing to follow or keep still.
+            return Stale()
+        unknown = None
     with _GUARD:
         repository = _REPOSITORIES.setdefault(Path(top).resolve(), _Repository())
     with repository.moving:
-        stale = _compare(checkout, Path(top).resolve(), repository) if follow else Stale()
+        stale = unknown or (_compare(checkout, Path(top).resolve(), repository) if follow else Stale())
         with _GUARD:
-            repository.readers += 1
+            if not ticket.abandoned:
+                repository.readers += 1
+                ticket.repository = repository
     if stale.note:
         _log.warning("%s", stale.note)
-    return stale, repository
+    return stale
 
 
 def _compare(checkout: Path, top: Path, repository: _Repository) -> Stale:
     if _runs_hibernaut(checkout):
         # scripts/run_updating.py moves this one and restarts on the new code; moved here first, it would see nothing.
         return Stale()
-    if top != checkout:
-        return Stale(f"The main checkout {checkout} is a directory inside the repository {top}, which Hibernaut does not "
-                     "move; its files, including the AGENTS.md loaded for you, may be outdated.")
-    with _GUARD:
-        alone = repository.readers == 0
     try:
+        if not _git(checkout, "config", "--get", "remote.origin.url", ok=(0, 1)):
+            # Nothing to follow.
+            return Stale()
+        if top != checkout:
+            return Stale(f"The main checkout {checkout} is a directory inside the repository {top}, which Hibernaut does "
+                         "not move; its files, including the AGENTS.md loaded for you, may be outdated.")
+        with _GUARD:
+            alone = repository.readers == 0
         return _follow(checkout, move=alone)
     except (OSError, ValueError, _GitFailed) as exc:
         brief = exc.brief if isinstance(exc, _GitFailed) else type(exc).__name__
@@ -140,9 +156,6 @@ def _remote_default(checkout: Path) -> str:
 
 
 def _follow(checkout: Path, *, move: bool) -> Stale:
-    if not _git(checkout, "config", "--get", "remote.origin.url", ok=(0, 1)):
-        # Nothing to follow.
-        return Stale()
     offline = ""
     try:
         default = _remote_default(checkout)
@@ -195,4 +208,5 @@ def _follow(checkout: Path, *, move: bool) -> Stale:
     where = (f"{behind} commits behind {tracking} ({target[:12]})" if behind
              else f"at the commit of {tracking}" if head == target else f"with everything {tracking} has")
     return Stale(f"The main checkout {checkout} may be outdated: {'; '.join(held)}. It is at {head[:12]}, {where}. Its "
-                 "files, including the AGENTS.md loaded for you, may differ from the project's current ones.", tracking)
+                 "files, including the AGENTS.md loaded for you, may differ from the project's current ones.", tracking,
+                 target)

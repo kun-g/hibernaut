@@ -59,7 +59,7 @@ class StewardReadsOriginGuidance(DaemonCase):
 
     async def test_a_checkout_with_local_changes_is_left_and_the_steward_is_told(self) -> None:
         self.plan.write_text(json.dumps({"steward": [{
-            "calls": [{"tool": "git", "arguments": {"args": ["show", "origin/main:AGENTS.md"]}}],
+            "calls": [{"tool": "git", "arguments": {"args": ["show", f"{head(self.origin)}:AGENTS.md"]}}],
             "output": {"action": "reply", "message": "ok"},
         }]}))
         (self.repo / "calc.py").write_text("# a person's unfinished edit\n")
@@ -73,8 +73,8 @@ class StewardReadsOriginGuidance(DaemonCase):
         note = launch["prompt"].split("## Main checkout\n", 1)[1]
         self.assertIn("it has local changes (1 paths)", note)
         self.assertIn("1 commits behind origin/main", note)
-        self.assertIn("Read the project's current files from origin/main with the git tool, starting with "
-                      "show origin/main:AGENTS.md.", note)
+        self.assertIn(f"Read the project's current files from origin/main as fetched for this turn, commit "
+                      f"{head(self.origin)}, with the git tool: show {head(self.origin)}:<path>, AGENTS.md first.", note)
         self.assertIn("it has local changes", logged.output[0])
         # What the note points to: origin's rules, fetched before the turn.
         (answered,) = self.steward(answered=True)

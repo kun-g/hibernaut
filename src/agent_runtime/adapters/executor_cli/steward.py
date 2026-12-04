@@ -652,8 +652,9 @@ class StewardExecutor:
         if scope is None and not tools.advisory and not tools.look_around:
             parts.append(open_tasks_prompt(self._open_tasks()))
         if stale.note:
-            read = (f" Read the project's current files from {stale.origin} with the git tool, starting with "
-                    f"show {stale.origin}:AGENTS.md." if stale.origin else "")
+            read = (f" Read the project's current files from {stale.origin} as fetched for this turn, commit "
+                    f"{stale.commit}, with the git tool: show {stale.commit}:<path>, AGENTS.md first."
+                    if stale.commit else "")
             parts.append(f"## Main checkout\n{stale.note}{read} Say so in your reply so a person can look at the "
                          "checkout.")
         async with tools.serve() as socket_path:

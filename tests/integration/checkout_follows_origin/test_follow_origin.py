@@ -134,35 +134,40 @@ def test_runs_starting_together_move_it_once_before_either_reads(behind: tuple[P
     assert git(checkout, "rev-parse", "HEAD") == git(origin, "rev-parse", "HEAD")
 
 
+@pytest.mark.parametrize("where", ["on the way", "as the loop closes"])
 def test_a_start_cancelled_on_the_way_leaves_no_reader_behind(
-    behind: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+    behind: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, where: str
 ) -> None:
     origin, checkout = behind
-    left = threading.Event()
-    leave = checkout_follow._leave_once_admitted  # pyright: ignore[reportPrivateUsage]
+    comparing, release = threading.Event(), threading.Event()
+    compare = checkout_follow._compare  # pyright: ignore[reportPrivateUsage]
 
-    def leave_and_tell(started: asyncio.Future[Any]) -> None:
-        leave(started)
-        left.set()
+    def slow_compare(*args: Any, **kwargs: Any) -> Any:
+        comparing.set()
+        release.wait(30)
+        return compare(*args, **kwargs)
 
-    monkeypatch.setattr(checkout_follow, "_leave_once_admitted", leave_and_tell)
+    monkeypatch.setattr(checkout_follow, "_compare", slow_compare)
+
+    async def enter() -> None:
+        async with reading(checkout):
+            await asyncio.sleep(10)
 
     async def cancelled() -> None:
-        async def enter() -> None:
-            async with reading(checkout):
-                await asyncio.sleep(10)
-
         task = asyncio.create_task(enter())
-        await asyncio.sleep(0)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        # The start's thread runs on, admits the run and then leaves.
-        await asyncio.to_thread(left.wait, 30)
+        await asyncio.to_thread(comparing.wait, 30)
+        if where == "on the way":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        # Otherwise asyncio.run cancels the task as it closes the loop. The thread may go on before or after the
+        # run is abandoned; either way it must not stay counted.
+        threading.Timer(0.1, release.set).start()
 
     asyncio.run(cancelled())
-    assert left.is_set()
+    monkeypatch.setattr(checkout_follow, "_compare", compare)
     commit(origin, "newer rules\n")
+    # This run waits for the abandoned one's move, then finds nobody reading.
     assert follow_origin(checkout) == "" and (checkout / "AGENTS.md").read_text() == "newer rules\n"
 
 
@@ -214,7 +219,8 @@ def test_local_commits_alone_are_named_as_ahead(behind: tuple[Path, Path]) -> No
 def test_without_origin_there_is_nothing_to_follow(tmp_path: Path) -> None:
     git(tmp_path, "init", "-q", "-b", "main")
     commit(tmp_path, OLD)
-    assert follow_origin(tmp_path) == ""
+    (tmp_path / "sub").mkdir()
+    assert follow_origin(tmp_path) == "" and follow_origin(tmp_path / "sub") == ""
 
 
 def test_the_checkout_hibernaut_runs_from_is_left_to_its_updater(
