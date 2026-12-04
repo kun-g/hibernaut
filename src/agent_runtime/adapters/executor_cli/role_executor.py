@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
+from agent_runtime.adapters.executor_cli.checkout_follow import reading
 from agent_runtime.adapters.executor_cli.claude_code import (
     ClaudeCodeError,
     ClaudeCodeProfile,
@@ -131,9 +132,14 @@ class RoleExecutor:
         if isinstance(self._terminal, TerminalUnavailable):
             return self._emit(session_id, f"interactive run not started: {self._terminal.reason}", "failed")
         try:
-            before = await asyncio.to_thread(_fingerprint, workdir)
-            report, native = await self._run(workdir, prompt, caps, inbox_id)
-            after = await asyncio.to_thread(_fingerprint, workdir)
+            # Its CLI loads the project's AGENTS.md from the checkout, so that comes up to date first and stays put
+            # until the run ends.
+            async with reading(workdir) as stale:
+                if stale.note:
+                    prompt = f"{prompt}\n\n## Main checkout\n{stale.note} Say so in your report so a person can look at it."
+                before = await asyncio.to_thread(_fingerprint, workdir)
+                report, native = await self._run(workdir, prompt, caps, inbox_id)
+                after = await asyncio.to_thread(_fingerprint, workdir)
         except (ClaudeCodeError, ReviewAborted) as exc:
             return self._emit(session_id, str(exc), "failed")
         if after != before:
