@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from typing import Any, Protocol, cast, runtime_checkable
+from typing import Any, Literal, Protocol, cast, runtime_checkable
 
 from agent_runtime.adapters.autonomous_protocol import (
     AUTONOMOUS_ENVELOPE_KEY,
@@ -12,6 +12,7 @@ from agent_runtime.adapters.autonomous_protocol import (
     deserialize_outcome,
     pack_envelope,
 )
+from agent_runtime.adapters.delivery import DeliveryConfig
 from agent_runtime.adapters.executor_cli.process import target_events, task_reply_route, task_work_key
 from agent_runtime.adapters.runner_bridge import (
     Grant,
@@ -135,6 +136,7 @@ class AutonomousRunnerBridge:
         local: ExecutorPort | None = None,
         legacy: PreviousOwner | None = None,
         thin: Any = None,
+        delivery: DeliveryConfig | Literal["node"] | None = "node",
     ) -> None:
         self._runner = runner
         self._executor_id = executor_id
@@ -152,6 +154,8 @@ class AutonomousRunnerBridge:
         self._local = local
         self._legacy = legacy
         self._thin = thin
+        # The project's delivery here, sent with every Run: the node delivers by it, not by its own configuration.
+        self._delivery: DeliveryConfig | Literal["node"] | None = delivery
         self._spent: set[str] = set()
 
     @property
@@ -242,6 +246,7 @@ class AutonomousRunnerBridge:
             events=forward_events,
             session=session,
             work_key=work_key,
+            delivery=self._delivery,
         )
         # Preserve the destination from the hub input, including across approvals with no channel information.
         notice_route = (checkpoint.notice_route if checkpoint and checkpoint.notice_route is not None

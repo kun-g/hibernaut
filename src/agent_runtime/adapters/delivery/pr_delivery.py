@@ -348,6 +348,38 @@ def parse_delivery(where: str, raw: object, *, repo: str) -> DeliveryConfig:
     )
 
 
+# What a runner node keeps from its own [projects.<p>.delivery]: the remote of its checkout and the programs it runs.
+# The rest of a project's delivery is the control host's: it travels with every Run (autonomous_envelope.delivery).
+NODE_DELIVERY_KEYS = ("remote", "git_command", "gh_command")
+
+
+def delivery_settings(config: DeliveryConfig) -> dict[str, Any]:
+    out = {f.name: getattr(config, f.name) for f in dataclasses.fields(config) if f.name not in NODE_DELIVERY_KEYS}
+    out["checks"] = [list(argv) for argv in config.checks]
+    return out
+
+
+def node_delivery(where: str, settings: Mapping[str, Any], local: DeliveryConfig | None) -> DeliveryConfig:
+    # The host's settings with this node's NODE_DELIVERY_KEYS; validated like the host's table, so a key this node does
+    # not know (a newer host) refuses the Run instead of being dropped.
+    item = {k: v for k, v in settings.items() if k != "repo"}
+    if moved := sorted(set(item) & set(NODE_DELIVERY_KEYS)):
+        raise ValueError(f"{where} sends {', '.join(moved)}, which each node sets for itself")
+    base = local or DeliveryConfig()
+    item.update({k: getattr(base, k) for k in NODE_DELIVERY_KEYS})
+    repo = settings.get("repo", "")
+    if not isinstance(repo, str):
+        raise ValueError(f"{where}: repo must be a string")
+    return parse_delivery(where, item, repo=repo)
+
+
+def policy_keys_set(local: DeliveryConfig) -> list[str]:
+    # Policy keys a node's own table sets that the host's settings replace (logged at node start).
+    d = DeliveryConfig(repo=local.repo)
+    return [f.name for f in dataclasses.fields(local)
+            if f.name not in (*NODE_DELIVERY_KEYS, "repo") and getattr(local, f.name) != getattr(d, f.name)]
+
+
 def _issue_number(raw: object) -> int | None:
     if isinstance(raw, bool):
         return None
