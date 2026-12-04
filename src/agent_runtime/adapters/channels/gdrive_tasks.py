@@ -42,9 +42,8 @@ _SETEXT_EQ = re.compile(r"^\s{0,3}=+\s*$")
 _ATX_PREFIX = re.compile(r"^#{1,6}\s+")
 _MD_ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])")
 _ANY_KEY_LINE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:(.*)$")
-_KNOWN_KEY_AT = re.compile(r"(?:^|(?<=\s))(" + "|".join(TASK_META_KEYS) + r")\s*:")
-# Any other `name: ` (a space or the line end after the colon) in a joined line; `proj:x` or a URL is not one.
-_OTHER_KEY_AT = re.compile(r"(?<=\s)([A-Za-z_][A-Za-z0-9_-]*):(?=\s|$)")
+# Unknown keys require whitespace or end of line after the colon, so `proj:x` and URLs stay values.
+_JOINED_KEY = re.compile(r"(?<!\S)(?:(" + "|".join(TASK_META_KEYS) + r")\s*:|([A-Za-z_][A-Za-z0-9_-]*):(?=\s|$))")
 # Free text, where `word: ` is prose: only a known key ends it.
 _FREE_TEXT_KEYS = frozenset({"title"})
 # `attachments:` with no value may be followed by a YAML block list, one `- item` per line (`*` in a Google export).
@@ -101,50 +100,47 @@ def _metadata_text(line: str) -> str:
     return _MD_ESCAPE.sub(r"\1", _ATX_PREFIX.sub("", line.strip()).rstrip("#").strip())
 
 
-def _other_key(text: str, start: int, end: int) -> re.Match[str] | None:
-    for match in _OTHER_KEY_AT.finditer(text, start, end):
-        if match.group(1) not in TASK_META_KEYS:
-            return match
-    return None
-
-
-def _split_known_keys(text: str, dropped: list[str]) -> dict[str, str] | None:
-    # "scope: a priority: b title: c" (lines a Google Doc joined into one) splits at each known key;
-    # a quoted value is kept whole, so `title: "Fix tags: parsing"` stays one title. A key Hibernaut does not know
-    # ends the value before it and is dropped with its value, named in `dropped`: `base_ref: origin/main
-    # created_at: …` is the base origin/main, not the whole rest of the line.
-    first = _KNOWN_KEY_AT.match(text)
-    if first is None:
+def _split_known_keys(text: str, dropped: list[str], *, unclosed: bool = False) -> dict[str, str] | None:
+    field = _JOINED_KEY.match(text)
+    if field is None or (field.group(2) and not unclosed):
         return None
     pairs: dict[str, str] = {}
-    key, pos = first.group(1), first.end()
-    while True:
-        rest = text[pos:].lstrip()
-        start = len(text) - len(rest)
+    unknown: list[str] = []
+    while field is not None:
+        known = field.group(1)
+        start = field.end()
+        while start < len(text) and text[start].isspace():
+            start += 1
         search_from = start
-        if rest[:1] in ("'", '"'):
-            close = text.find(rest[0], start + 1)
+        if text[start:start + 1] in ("'", '"'):
+            close = text.find(text[start], start + 1)
             if close != -1:
                 search_from = close + 1
-        nxt = _KNOWN_KEY_AT.search(text, search_from)
-        while nxt is not None and nxt.group(1) in pairs | {key: ""}:
-            nxt = _KNOWN_KEY_AT.search(text, nxt.end())
-        end = nxt.start() if nxt else len(text)
-        other = _other_key(text, search_from, end) if key not in _FREE_TEXT_KEYS else None
-        if other is not None:
-            dropped += [m.group(1) for m in _OTHER_KEY_AT.finditer(text, other.start(), end)
-                        if m.group(1) not in TASK_META_KEYS]
-            end = other.start()
-        pairs[key] = _unquote(text[start:end])
-        if nxt is None:
-            return pairs
-        key, pos = nxt.group(1), nxt.end()
+        nxt = None
+        for candidate in _JOINED_KEY.finditer(text, search_from):
+            next_known = candidate.group(1)
+            if next_known and (next_known == known or next_known in pairs):
+                continue
+            if not next_known and known in _FREE_TEXT_KEYS:
+                continue
+            nxt = candidate
+            break
+        if known:
+            pairs[known] = _unquote(text[start:nxt.start() if nxt else len(text)])
+        else:
+            unknown.append(field.group(2))
+        field = nxt
+    # An unknown-only line in an unclosed block belongs to the body, including its keys.
+    if not pairs:
+        return None
+    dropped.extend(unknown)
+    return pairs
 
 
 def parse_task_markdown(raw_text: str, dropped: list[str] | None = None) -> tuple[dict[str, str], str]:
     # Frontmatter opens with a rule. Closed by a second rule (or a setext underline) it is read as before, any
-    # `key: value` included. Unclosed, as a Google Doc export leaves it, only lines starting with a known key count,
-    # and the block ends at the first other line. Anything not recognised stays in the body untouched.
+    # `key: value` included. In an unclosed Google Doc export, a key line must contain a known field.
+    # The first other line starts the body.
     text = raw_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     lines = text.split("\n")
     start = next((i for i, ln in enumerate(lines) if ln.strip()), len(lines))
@@ -192,7 +188,7 @@ def parse_task_markdown(raw_text: str, dropped: list[str] | None = None) -> tupl
         if block_list.take(content):
             body_from = idx + 1
             continue
-        known = _split_known_keys(content, dropped)
+        known = _split_known_keys(content, dropped, unclosed=True)
         if known is None:
             break
         meta.update(known)

@@ -33,6 +33,16 @@ def test_what_is_not_a_key_stays_in_the_value() -> None:
         assert parse_task_markdown(f"---\n{line}\n---\nBody") == (meta, "Body"), line
 
 
+def test_only_unquoted_keys_in_an_unknown_prefix_count_as_metadata() -> None:
+    prefix = 'created_at: today note: "use scope: example"'
+    dropped: list[str] = []
+    raw = f"___\n{prefix}\nBody"
+    assert parse_task_markdown(raw, dropped) == ({}, raw)
+    assert dropped == []
+    assert parse_task_markdown(f"___\n{prefix} base_ref: main\nBody", dropped) == ({"base_ref": "main"}, "Body")
+    assert dropped == ["created_at", "note"]
+
+
 def test_a_line_on_its_own_keeps_every_key_as_before() -> None:
     meta, _ = parse_task_markdown("---\nscope: proj:x\ncreated_at: 2026-12-01 note: kept\n---\nBody")
     assert meta == {"scope": "proj:x", "created_at": "2026-12-01 note: kept"}
