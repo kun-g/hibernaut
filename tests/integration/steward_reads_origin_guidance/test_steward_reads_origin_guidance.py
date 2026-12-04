@@ -73,7 +73,8 @@ class StewardReadsOriginGuidance(DaemonCase):
         note = launch["prompt"].split("## Main checkout\n", 1)[1]
         self.assertIn("it has local changes (1 paths)", note)
         self.assertIn("1 commits behind origin/main", note)
-        self.assertIn("from that origin branch with the git tool (show <branch>:<path>, AGENTS.md first)", note)
+        self.assertIn("Read the project's current files from origin/main with the git tool, starting with "
+                      "show origin/main:AGENTS.md.", note)
         self.assertIn("it has local changes", logged.output[0])
         # What the note points to: origin's rules, fetched before the turn.
         (answered,) = self.steward(answered=True)

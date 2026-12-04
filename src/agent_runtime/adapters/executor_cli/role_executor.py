@@ -135,8 +135,8 @@ class RoleExecutor:
             # Its CLI loads the project's AGENTS.md from the checkout, so that comes up to date first and stays put
             # until the run ends.
             async with reading(workdir) as stale:
-                if stale:
-                    prompt = f"{prompt}\n\n## Main checkout\n{stale} Say so in your report so a person can look at it."
+                if stale.note:
+                    prompt = f"{prompt}\n\n## Main checkout\n{stale.note} Say so in your report so a person can look at it."
                 before = await asyncio.to_thread(_fingerprint, workdir)
                 report, native = await self._run(workdir, prompt, caps, inbox_id)
                 after = await asyncio.to_thread(_fingerprint, workdir)

@@ -17,15 +17,24 @@ _CONFIG = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
 
 
 @dataclass
-class _Checkout:
-    # Held while the checkout is compared and moved; whoever starts reading waits for a move to finish.
+class _Repository:
+    # Held while the checkout is compared and moved: a run starting meanwhile waits until the move is done.
     moving: threading.Lock = field(default_factory=threading.Lock)
-    # Runs started on it and not ended, counted under _GUARD.
+    # Runs admitted (started reading) and not ended, counted under _GUARD.
     readers: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class Stale:
+    # For the prompt: why the checkout may not hold the project's current files; "" when it does.
+    note: str = ""
+    # The fetched origin branch the current files can be read from instead; "" when there is none.
+    origin: str = ""
+
+
 _GUARD = threading.Lock()
-_CHECKOUTS: dict[Path, _Checkout] = {}
+# Keyed by the repository's top directory, so runs in a directory inside it count as its readers.
+_REPOSITORIES: dict[Path, _Repository] = {}
 
 
 class _GitFailed(Exception):
@@ -36,44 +45,69 @@ class _GitFailed(Exception):
 
 
 @asynccontextmanager
-async def reading(checkout: Path) -> AsyncGenerator[str]:
+async def reading(checkout: Path, *, follow: bool = True) -> AsyncGenerator[Stale]:
     # A read-only run in a project's main checkout, where its CLI loads the project's AGENTS.md by itself. As it starts,
-    # the checkout is brought to origin's default branch, unless it holds local work (changes, other commits, another
-    # branch) or another run is reading it, which then sees no file change under it. Yields "" when the checkout is
-    # current, otherwise a note for the prompt that says how it is behind.
-    checkout = checkout.resolve()
-    with _GUARD:
-        state = _CHECKOUTS.setdefault(checkout, _Checkout())
-        state.readers += 1
+    # the checkout is brought to origin's default branch (follow=False: only waited for), unless it holds local work
+    # (changes, other commits, another branch) or another run is reading it, which sees no file change under it.
+    started = asyncio.ensure_future(asyncio.to_thread(_start, checkout.resolve(), follow))
     try:
-        yield await asyncio.to_thread(_start, checkout, state)
+        stale, repository = await asyncio.shield(started)
+    except asyncio.CancelledError:
+        # The thread runs on and admits the run; it leaves once admitted.
+        started.add_done_callback(_leave_once_admitted)
+        raise
+    try:
+        yield stale
     finally:
+        _leave(repository)
+
+
+def _leave(repository: _Repository | None) -> None:
+    if repository is not None:
         with _GUARD:
-            state.readers -= 1
+            repository.readers -= 1
 
 
-def _start(checkout: Path, state: _Checkout) -> str:
+def _leave_once_admitted(started: asyncio.Future[tuple[Stale, _Repository | None]]) -> None:
+    if not started.cancelled() and started.exception() is None:
+        _leave(started.result()[1])
+
+
+def _start(checkout: Path, follow: bool) -> tuple[Stale, _Repository | None]:
+    try:
+        top = _git(checkout, "rev-parse", "--show-toplevel", ok=(0, 128))
+    except (OSError, _GitFailed):
+        top = ""
+    if not top:
+        # No repository: nothing to follow or protect.
+        return Stale(), None
+    with _GUARD:
+        repository = _REPOSITORIES.setdefault(Path(top).resolve(), _Repository())
+    with repository.moving:
+        stale = _compare(checkout, Path(top).resolve(), repository) if follow else Stale()
+        with _GUARD:
+            repository.readers += 1
+    if stale.note:
+        _log.warning("%s", stale.note)
+    return stale, repository
+
+
+def _compare(checkout: Path, top: Path, repository: _Repository) -> Stale:
     if _runs_hibernaut(checkout):
         # scripts/run_updating.py moves this one and restarts on the new code; moved here first, it would see nothing.
-        return ""
-    with state.moving:
-        with _GUARD:
-            alone = state.readers == 1
-        try:
-            note = _follow(checkout, move=alone)
-        except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
-            note = (f"The main checkout {checkout} could not be compared with origin ({type(exc).__name__}); its files, "
-                    "including the AGENTS.md loaded for you, may be outdated.")
-            _log.warning("%s: %s", note, exc)
-            return note
-        except _GitFailed as exc:
-            note = (f"The main checkout {checkout} could not be compared with origin ({exc.brief}); its files, "
-                    "including the AGENTS.md loaded for you, may be outdated.")
-            _log.warning("%s: %s", note, exc)
-            return note
-    if note:
-        _log.warning("%s", note)
-    return note
+        return Stale()
+    if top != checkout:
+        return Stale(f"The main checkout {checkout} is a directory inside the repository {top}, which Hibernaut does not "
+                     "move; its files, including the AGENTS.md loaded for you, may be outdated.")
+    with _GUARD:
+        alone = repository.readers == 0
+    try:
+        return _follow(checkout, move=alone)
+    except (OSError, ValueError, _GitFailed) as exc:
+        brief = exc.brief if isinstance(exc, _GitFailed) else type(exc).__name__
+        _log.warning("%s could not be compared with origin: %s", checkout, exc)
+        return Stale(f"The main checkout {checkout} could not be compared with origin ({brief}); its files, including "
+                     "the AGENTS.md loaded for you, may be outdated.")
 
 
 def _runs_hibernaut(checkout: Path) -> bool:
@@ -105,14 +139,10 @@ def _remote_default(checkout: Path) -> str:
     return ""
 
 
-def _follow(checkout: Path, *, move: bool) -> str:
-    top = _git(checkout, "rev-parse", "--show-toplevel", ok=(0, 128))
-    if not top or not _git(checkout, "config", "--get", "remote.origin.url", ok=(0, 1)):
-        # No repository, or one without origin: nothing to follow.
-        return ""
-    if Path(top).resolve() != checkout:
-        return (f"The main checkout {checkout} is a directory inside the repository {top}, which Hibernaut does not "
-                "move; its files, including the AGENTS.md loaded for you, may be outdated.")
+def _follow(checkout: Path, *, move: bool) -> Stale:
+    if not _git(checkout, "config", "--get", "remote.origin.url", ok=(0, 1)):
+        # Nothing to follow.
+        return Stale()
     offline = ""
     try:
         default = _remote_default(checkout)
@@ -122,8 +152,8 @@ def _follow(checkout: Path, *, move: bool) -> str:
         cached = _git(checkout, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD", ok=(0, 1))
         default = cached.removeprefix("origin/") if cached.startswith("origin/") else ""
     if not default:
-        return (f"The main checkout {checkout} cannot be brought up to date: origin's default branch is not known; its "
-                "files, including the AGENTS.md loaded for you, may be outdated.")
+        return Stale(f"The main checkout {checkout} cannot be brought up to date: origin's default branch is not known; "
+                     "its files, including the AGENTS.md loaded for you, may be outdated.")
     tracking = f"origin/{default}"
     if not offline:
         try:
@@ -135,8 +165,8 @@ def _follow(checkout: Path, *, move: bool) -> str:
     head = _git(checkout, "rev-parse", "HEAD")
     target = _git(checkout, "rev-parse", "--verify", "-q", f"refs/remotes/{tracking}^{{commit}}", ok=(0, 1))
     if not target:
-        return (f"The main checkout {checkout} cannot be brought up to date: {tracking} has never been fetched; its "
-                "files, including the AGENTS.md loaded for you, may be outdated.")
+        return Stale(f"The main checkout {checkout} cannot be brought up to date: {tracking} has never been fetched; "
+                     "its files, including the AGENTS.md loaded for you, may be outdated.")
     branch = _git(checkout, "symbolic-ref", "-q", "--short", "HEAD", ok=(0, 1))
     changed = _git(checkout, "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal").splitlines()
     ahead = int(_git(checkout, "rev-list", "--count", f"{target}..{head}"))
@@ -160,9 +190,9 @@ def _follow(checkout: Path, *, move: bool) -> str:
     if offline:
         held.insert(0, f"{offline}, so {tracking} is as last fetched")
     if not held:
-        return ""
+        return Stale()
     behind = int(_git(checkout, "rev-list", "--count", f"{head}..{target}"))
     where = (f"{behind} commits behind {tracking} ({target[:12]})" if behind
              else f"at the commit of {tracking}" if head == target else f"with everything {tracking} has")
-    return (f"The main checkout {checkout} may be outdated: {'; '.join(held)}. It is at {head[:12]}, {where}. Its "
-            "files, including the AGENTS.md loaded for you, may differ from the project's current ones.")
+    return Stale(f"The main checkout {checkout} may be outdated: {'; '.join(held)}. It is at {head[:12]}, {where}. Its "
+                 "files, including the AGENTS.md loaded for you, may differ from the project's current ones.", tracking)

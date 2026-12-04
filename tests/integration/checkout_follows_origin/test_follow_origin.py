@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from agent_runtime.adapters.executor_cli import checkout_follow
 from agent_runtime.adapters.executor_cli.checkout_follow import reading
 from agent_runtime.adapters.executor_cli.role_executor import RoleExecutor
 from agent_runtime.app.config import parse_config
@@ -33,8 +36,8 @@ def commit(repo: Path, rules: str) -> None:
 
 def follow_origin(checkout: Path) -> str:
     async def turn() -> str:
-        async with reading(checkout) as note:
-            return note
+        async with reading(checkout) as stale:
+            return stale.note
 
     return asyncio.run(turn())
 
@@ -102,18 +105,78 @@ def test_a_run_started_while_another_reads_the_checkout_does_not_move_it(behind:
     first = git(checkout, "rev-parse", "HEAD")
 
     async def two_runs() -> tuple[str, str]:
-        async with reading(checkout) as earlier:
+        async with reading(checkout) as first_run:
             assert git(checkout, "rev-parse", "HEAD") == git(origin, "rev-parse", "HEAD")
             commit(origin, "newer rules\n")
-            async with reading(checkout) as later:
+            async with reading(checkout) as second_run:
                 assert (checkout / "AGENTS.md").read_text() == NEW
-                return earlier, later
+                return first_run.note, second_run.note
 
     earlier, later = asyncio.run(two_runs())
     assert first != git(checkout, "rev-parse", "HEAD")
     assert earlier == "" and "another run is reading it" in later and "1 commits behind origin/main" in later
     # Once both ended, the next run moves it.
     assert follow_origin(checkout) == "" and (checkout / "AGENTS.md").read_text() == "newer rules\n"
+
+
+def test_runs_starting_together_move_it_once_before_either_reads(behind: tuple[Path, Path]) -> None:
+    origin, checkout = behind
+
+    async def one() -> tuple[str, str]:
+        async with reading(checkout) as stale:
+            await asyncio.sleep(0.05)
+            return stale.note, (checkout / "AGENTS.md").read_text()
+
+    async def both() -> list[tuple[str, str]]:
+        return list(await asyncio.gather(one(), one()))
+
+    assert asyncio.run(both()) == [("", NEW), ("", NEW)]
+    assert git(checkout, "rev-parse", "HEAD") == git(origin, "rev-parse", "HEAD")
+
+
+def test_a_start_cancelled_on_the_way_leaves_no_reader_behind(
+    behind: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin, checkout = behind
+    left = threading.Event()
+    leave = checkout_follow._leave_once_admitted  # pyright: ignore[reportPrivateUsage]
+
+    def leave_and_tell(started: asyncio.Future[Any]) -> None:
+        leave(started)
+        left.set()
+
+    monkeypatch.setattr(checkout_follow, "_leave_once_admitted", leave_and_tell)
+
+    async def cancelled() -> None:
+        async def enter() -> None:
+            async with reading(checkout):
+                await asyncio.sleep(10)
+
+        task = asyncio.create_task(enter())
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # The start's thread runs on, admits the run and then leaves.
+        await asyncio.to_thread(left.wait, 30)
+
+    asyncio.run(cancelled())
+    assert left.is_set()
+    commit(origin, "newer rules\n")
+    assert follow_origin(checkout) == "" and (checkout / "AGENTS.md").read_text() == "newer rules\n"
+
+
+def test_a_run_in_a_directory_inside_the_checkout_keeps_it_still(behind: tuple[Path, Path]) -> None:
+    _, checkout = behind
+    (checkout / "sub").mkdir()
+
+    async def inside() -> str:
+        async with reading(checkout / "sub", follow=False):
+            async with reading(checkout) as stale:
+                return stale.note
+
+    assert "another run is reading it" in asyncio.run(inside())
+    assert (checkout / "AGENTS.md").read_text() == OLD
 
 
 def test_a_changed_default_branch_on_origin_is_followed(behind: tuple[Path, Path]) -> None:
