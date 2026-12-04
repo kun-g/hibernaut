@@ -90,7 +90,7 @@ class _Round:
     handled: list[Handled] = field(default_factory=list[Handled])
     decisions: list[ForDecision] = field(default_factory=list[ForDecision])
     notes: list[str] = field(default_factory=list[str])
-    fetched: set[tuple[str, str, str]] = field(default_factory=set[tuple[str, str, str]])
+    fetch_ok: dict[tuple[str, str, str], bool] = field(default_factory=dict[tuple[str, str, str], bool])
 
 
 class LookAroundTriage:
@@ -250,10 +250,14 @@ class LookAroundTriage:
         delivery = target.delivery
         remote, branch = (delivery.remote, delivery.base_branch) if delivery is not None else ("origin", "main")
         base = f"{remote}/{branch}"
-        if (record.repo_checkout, remote, branch) not in found.fetched:
-            found.fetched.add((record.repo_checkout, remote, branch))
-            # A stale main makes merged work look new: that only sends it to a person, so a failed fetch is no stop.
-            self._runner(["git", "fetch", "--quiet", remote, branch], Path(record.repo_checkout))
+        fetch_key = (record.repo_checkout, remote, branch)
+        if fetch_key not in found.fetch_ok:
+            refspec = f"+refs/heads/{branch}:refs/remotes/{base}"
+            fetch = self._runner(["git", "fetch", "--quiet", remote, refspec], Path(record.repo_checkout))
+            found.fetch_ok[fetch_key] = fetch.returncode == 0
+        if not found.fetch_ok[fetch_key]:
+            found.notes.append(f"{label}：更新 {base} 失败，保留工作区，下次巡视再检查")
+            return
         changes = self._changes(workdir, base)
         if changes is None:
             found.notes.append(f"{label}：没法和 {base} 比较，没有处理")
