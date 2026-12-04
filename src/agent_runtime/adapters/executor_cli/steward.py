@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from agent_runtime.adapters.executor_cli import steward_mcp
+from agent_runtime.adapters.executor_cli.checkout_follow import Stale, reading
 from agent_runtime.adapters.executor_cli.claude_code import (
     ClaudeCodeError,
     ClaudeCodeProfile,
@@ -605,12 +606,23 @@ class StewardExecutor:
     async def _converse(
         self, native: str | None, prompt: str, caps: RunCapabilities, tools: StewardTools
     ) -> dict[str, Any]:
-        p = self._profile
         if self._branch:
             await asyncio.to_thread(_check_branch, tools.checkout, self._branch)
         terminal = self._terminal
         if isinstance(terminal, TerminalUnavailable):
             raise _NotRun(f"it needs an Orca terminal, but {terminal.reason}")
+        # Claude Code loads the project's AGENTS.md from the main checkout it starts in, so that comes up to date first,
+        # and stays put until the turn ends. A directory configured instead is only kept still.
+        if self._scope is not None:
+            return await self._turn(native, prompt, caps, tools, terminal, Stale())
+        async with reading(tools.checkout, follow=not self._workdir) as stale:
+            return await self._turn(native, prompt, caps, tools, terminal, stale)
+
+    async def _turn(
+        self, native: str | None, prompt: str, caps: RunCapabilities, tools: StewardTools,
+        terminal: OrcaCommandTerminal, stale: Stale,
+    ) -> dict[str, Any]:
+        p = self._profile
         scope = self._scope
         rendered = self._manifest() if scope is None else scope.manifest(tools.inbox_id)
         manifest = f"# Routing manifest\nRendered from the running configuration for this turn.\n\n{rendered}"
@@ -639,6 +651,12 @@ class StewardExecutor:
             parts.extend(f"## {name}\n{text}" for name, text in baseline.volatile if text)
         if scope is None and not tools.advisory and not tools.look_around:
             parts.append(open_tasks_prompt(self._open_tasks()))
+        if stale.note:
+            read = (f" Read the project's current files from {stale.origin} as fetched for this turn, commit "
+                    f"{stale.commit}, with the git tool: show {stale.commit}:<path>, AGENTS.md first."
+                    if stale.commit else "")
+            parts.append(f"## Main checkout\n{stale.note}{read} Say so in your reply so a person can look at the "
+                         "checkout.")
         async with tools.serve() as socket_path:
             server = {"command": sys.executable, "args": [*_launcher_args(), socket_path]}
             role_args = (
