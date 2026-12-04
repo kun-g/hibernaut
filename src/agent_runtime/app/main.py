@@ -49,7 +49,7 @@ from agent_runtime.adapters.collaboration_bridge import (
     ProjectCloseoutCoordinator,
     TaskboardFollowUpSink,
 )
-from agent_runtime.adapters.delivery import DeliveryConfig, PRDelivery, merged_head
+from agent_runtime.adapters.delivery import DeliveryConfig, DeliveryRecord, PRDelivery, merged_head
 from agent_runtime.adapters.executor_cli import (
     CODE_REVIEWER_ROLE,
     DEFAULT_CLI_TEMPLATES,
@@ -62,6 +62,7 @@ from agent_runtime.adapters.executor_cli import (
     SDEExecutor,
     StewardExecutor,
 )
+from agent_runtime.adapters.executor_cli.approval_pr import ApprovalPR, check_approval_pr, question_pr
 from agent_runtime.adapters.executor_cli.process import task_work_key
 from agent_runtime.adapters.executor_cli.memory_access import MemoryAccess, channel_path
 from agent_runtime.adapters.executor_cli.orca import (
@@ -178,7 +179,7 @@ from agent_runtime.app.ops_tools import DokployProxyClient, DokployTools
 from agent_runtime.app.release_tools import ReleaseTagTools
 from agent_runtime.app.repo_tools import DriveSources, RepoCreator
 from agent_runtime.app.system_tools import RuntimeStatus, SystemToolbox
-from agent_runtime.core.models import Event, InboxRoute, NewEventPolicy, SessionRef, resolve_agent_id
+from agent_runtime.core.models import REJECTION_SOURCE, Event, InboxRoute, NewEventPolicy, SessionRef, resolve_agent_id
 from agent_runtime.core.ports import ChannelPort, ExecutorPort, OutboxPort, PermissionPort, RunCapabilities
 from agent_runtime.engine import (
     AgentWorker,
@@ -190,7 +191,7 @@ from agent_runtime.engine import (
 from agent_runtime.engine.handler import IntakeRefused
 from agent_runtime.engine.intake import INTAKE_KEYS, admit, for_triage, open_tasks, task_inbox
 from agent_runtime.engine.worker import ExecutorFailed, dispatcher_question
-from agent_runtime.adapters.executor_cli.sde import SDE_ROLE
+from agent_runtime.adapters.executor_cli.sde import SDE_ROLE, approval_question, stoppable_approval
 from agent_runtime.adapters.executor_cli.role_executor import RoleExecutor
 from agent_runtime.adapters.ledger_bridge import RunLedger
 from agent_runtime.adapters.storage_sqlite.ops_status import RunSummary, SQLiteOpsStatus
@@ -1437,6 +1438,54 @@ def build_daemon_from_config(
         reviewer_store = SQLiteReviewerStore(daemon.db)
         usage = SQLiteWorkUsage(daemon.db)
 
+        def _approval_pr(session: SessionRef) -> ApprovalPR | None:
+            stage = stoppable_approval(session.checkpoint)
+            if stage not in ("delivery_pending", "needs_input"):
+                return None
+            project = router.resolve(session.inbox_id)
+            if project is None:
+                return None
+            if stage == "needs_input":
+                url = question_pr(approval_question(session.checkpoint), project.repo)
+            else:
+                if not session.work_key:
+                    return None
+                key = wt_mgr_by_project[project.name].workspace_key(session.inbox_id, session.work_key)
+                record = DeliveryRecord.from_dict(deliveries.get(key))
+                url = record.pr_url or (f"https://github.com/{project.repo}/pull/{record.pr_number}" if record.pr_number else "")
+            return check_approval_pr(project.repo, url, project.delivery.gh_command if project.delivery else "gh",
+                                     Path(project.checkout).expanduser(), gate(session.inbox_id, session.executor_id))
+
+        def _reject_approval(session: SessionRef, reason: str) -> None:
+            request = session.pending_request_id
+            if not request or not stoppable_approval(session.checkpoint):
+                return
+            with daemon.db.transaction():
+                current = daemon.sessions.find_by_request_id(request)
+                if current is None or current.session_id != session.session_id or current.status != "suspended":
+                    return
+                if daemon.inbox.has_approval_reply(session.inbox_id, request):
+                    return
+                daemon.handler.queue(Event(
+                    inbox_id=session.inbox_id, session_id=session.session_id, source=REJECTION_SOURCE, external_id=request,
+                    payload={"event_type": "approval.decided", "approval_request_id": request, "task": session.work_key,
+                             "approved": False, "comment": reason},
+                ))
+                daemon.outbox.withdraw_approval(request)
+
+        def _approval_current(inbox_id: str, request: str) -> bool:
+            # A paced or digest card can become due before the patrol runs, or be withdrawn after fetch_pending().
+            session = daemon.sessions.find_by_request_id(request)
+            if (session is not None and session.inbox_id == inbox_id
+                    and stoppable_approval(session.checkpoint) == "delivery_pending"):
+                pr = _approval_pr(session)
+                if pr is not None and pr.state in ("MERGED", "CLOSED"):
+                    _reject_approval(session, pr.evidence)
+                    return False
+            return daemon.outbox.approval_card(request) is not None
+
+        daemon.dispatcher.approval_current = _approval_current
+
         def _steward(
             role: RoleConfig, project: ProjectConfig | None, no_terminal: str | None
         ) -> StewardExecutor:
@@ -1449,6 +1498,7 @@ def build_daemon_from_config(
             return StewardExecutor(
                 profile=role.profile,
                 checkouts=inbox_checkout_map,
+                approval_pr=_approval_pr,
                 sessions=daemon.sessions,
                 events=daemon.inbox,
                 manifest=lambda: build_routing_manifest(project) if project is not None else "",
@@ -1555,11 +1605,12 @@ def build_daemon_from_config(
         look_around_triage = LookAroundTriage(
             workspaces=daemon.workspaces, deliveries=deliveries, sessions=daemon.sessions,
             target_for=lambda record: _sweep_target(record), activity=usage.activity, call=_operator_tool,
+            approval_pr=_approval_pr, reject_approval=_reject_approval,
             consult=_consult, card=daemon.outbox.approval_card, followups=look_around_followups.run,
         )
         report_at = config.collaboration.look_around_report_at
         look_around_report = (
-            LookAroundReporter(collaboration.suggestions, report_at)
+            LookAroundReporter(collaboration.suggestions, report_at, rejections=daemon.inbox.approval_rejections)
             if collaboration is not None and collaboration.suggestions is not None and report_at is not None else None
         )
 
@@ -1597,6 +1648,7 @@ def build_daemon_from_config(
             return StewardExecutor(
                 profile=role.profile,
                 checkouts=inbox_checkout_map,
+                approval_pr=_approval_pr,
                 sessions=daemon.sessions,
                 events=daemon.inbox,
                 manifest=lambda: "",
@@ -1951,7 +2003,7 @@ def build_daemon_from_config(
                 lock=daemon.lock,
                 sessions=daemon.sessions,
                 new_event_policy=config.runtime.new_event_policy,
-                next_digest=_next_digest,
+                reject_approval=_reject_approval, next_digest=_next_digest,
                 readmit=daemon.handler.readmit,
             )
 

@@ -47,10 +47,11 @@ CLOSE_SOURCE = "agent:close"
 CLOSEOUT_SOURCE = "agent:closeout"
 # Only Hibernaut queues these, and the worker trusts them for it; no public entrance accepts them.
 QUESTION_SOURCE = "agent:development_question"
+REJECTION_SOURCE = "agent:development_rejection"
 ADVICE_SOURCE = "agent:development_answer"
 PR_WAKE_SOURCE = "agent:pr_update"
 INTERNAL_SOURCES = frozenset({FORWARD_SOURCE, RETURN_SOURCE, RETURN_CANCELLED_SOURCE, CLOSE_SOURCE, CLOSEOUT_SOURCE,
-                              QUESTION_SOURCE, ADVICE_SOURCE, PR_WAKE_SOURCE})
+                              QUESTION_SOURCE, ADVICE_SOURCE, REJECTION_SOURCE, PR_WAKE_SOURCE})
 MCP_APPROVAL_SOURCE = "mcp:approval"
 NODE_RECEIPT_REQUEST = "node_receipt"
 
@@ -483,8 +484,8 @@ class Suspend:
 
 
 # What a dispatcher does with a question or approval of a development task it handed out: answer it (or tell the
-# developer how to get unstuck), approve a plain retry, ask its own dispatcher, or escalate it to a person.
-AdviceAction: TypeAlias = Literal["answer", "retry", "upstream", "escalate"]
+# developer how to get unstuck), approve a plain retry, stop with changes preserved, consult upstream or escalate.
+AdviceAction: TypeAlias = Literal["answer", "retry", "reject", "upstream", "escalate"]
 
 
 @dataclass(frozen=True, slots=True)

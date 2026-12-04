@@ -115,3 +115,17 @@ def test_lines_handled_while_a_report_was_on_its_way_wait_for_the_next_one(tmp_p
     clock.now = datetime(2026, 12, 4, 9, 0, tzinfo=CST)
     text = send(report)
     assert text is not None and "hb-task-195" in text
+
+
+def test_approval_decisions_are_recorded_once_after_report_delivery(tmp_path):
+    _, store, clock = reporter(tmp_path, datetime(2026, 12, 3, 9, 0, tzinfo=CST))
+    rows = [(10, "PR 90 已合并")]
+    report = LookAroundReporter(store, AT, clock=clock, rejections=lambda after: [r for r in rows if r[0] > after])
+    first = report.report(TriageResult())
+    assert first is not None and "已处理：\n- PR 90 已合并" in first.text
+    assert report.report(TriageResult()) == first
+    rows.append((20, "PR 91 已关闭"))
+    report.delivered(first)
+    clock.now += timedelta(days=1)
+    following = send(report)
+    assert following is not None and "PR 91 已关闭" in following and "PR 90" not in following

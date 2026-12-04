@@ -35,18 +35,21 @@ class MorningReport:
     text: str
     # The last handled row it lists.
     upto: int
+    rejection_upto: int = 0
 
 
 class LookAroundReporter:
     # The morning report of the look-around: due from `at` (a time of day with its UTC offset) on, once per day in
     # that offset. report() only reads; the day counts as reported, and its handled lines go, only with delivered(),
     # after the report is in the Outbox. A report lost before that is made again by the next look-around.
-    def __init__(self, store: SuggestionStore, at: time, *, clock: Callable[[], datetime] = _now) -> None:
+    def __init__(self, store: SuggestionStore, at: time, *, clock: Callable[[], datetime] = _now,
+                 rejections: Callable[[int], list[tuple[int, str]]] = lambda _after: []) -> None:
         if at.tzinfo is None:
             raise ValueError("the report time needs a UTC offset")
         self._store = store
         self._at = at
         self._clock = clock
+        self._rejections = rejections
 
     def record(self, result: TriageResult) -> None:
         if result.handled:
@@ -63,9 +66,11 @@ class LookAroundReporter:
             return None
         upto, logged = self._store.handled_lines()
         suggestions = [f"{s['title']}：{s['detail']}" for s in self._store.active()]
-        text = render_report(day, logged.get("handled", []), result.decisions, [*result.notes, *suggestions],
+        rejections = self._rejections(self._store.reported_rejection())
+        handled = [*logged.get("handled", []), *(line for _, line in rejections)]
+        text = render_report(day, handled, result.decisions, [*result.notes, *suggestions],
                              logged.get("dispatched", []))
-        return MorningReport(day, text, upto)
+        return MorningReport(day, text, upto, rejections[-1][0] if rejections else 0)
 
     def delivered(self, report: MorningReport) -> None:
-        self._store.mark_reported(report.day, report.upto)
+        self._store.mark_reported(report.day, report.upto, report.rejection_upto)
