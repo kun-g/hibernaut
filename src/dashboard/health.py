@@ -1,71 +1,32 @@
 from __future__ import annotations
 
+import math
 import sqlite3
-import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
-from urllib.parse import urlparse
 
 from dashboard.config import DashboardConfig, safe_read_toml
 from dashboard.snapshot import (
     as_dict,
     http_get_json,
-    is_hb_daemon_command,
     open_ro_sqlite,
     table_exists,
 )
 
 CheckStatus = Literal["ok", "warn", "fail", "skipped"]
 HealthStatus = Literal["ok", "degraded", "unhealthy"]
-RelayObservation = tuple[bool | None, str]
 
 _REQUIRED_HB_TABLES = ("event_inbox", "sessions", "worker_leases")
 _FAILED_RUN_WINDOW = timedelta(hours=24)
 
 
-def probe_relay_connection(relay_url: str) -> RelayObservation:
-    parsed = urlparse(relay_url)
-    try:
-        port = parsed.port
-    except ValueError:
-        port = None
-    port = port or (443 if parsed.scheme in ("wss", "https") else 80)
-    try:
-        ps = subprocess.run(["ps", "-eo", "pid=,command="], capture_output=True, text=True, timeout=3, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return None, "ps unavailable"
-    pids: list[str] = []
-    for line in ps.stdout.splitlines():
-        parts = line.strip().split(None, 1)
-        if len(parts) == 2 and parts[0].isdigit() and is_hb_daemon_command(parts[1]):
-            pids.append(parts[0])
-    if not pids:
-        return False, "hb daemon process not found"
-    try:
-        lsof = subprocess.run(
-            ["lsof", "-a", "-p", ",".join(pids), f"-iTCP:{port}", "-sTCP:ESTABLISHED", "-n", "-P", "-t"],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None, "lsof unavailable"
-    if lsof.stdout.strip():
-        return True, f"hb daemon has an established connection to port {port}"
-    # lsof exits 1 when nothing matched.
-    if lsof.returncode in (0, 1):
-        return False, f"hb daemon has no established connection to port {port}"
-    return None, f"lsof exited {lsof.returncode}"
-
-
 @dataclass(frozen=True, slots=True)
 class HealthProbes:
-    relay_connection: Callable[[str], RelayObservation] = probe_relay_connection
     clock: Callable[[], float] = time.time
     monotonic: Callable[[], float] = time.monotonic
 
@@ -88,14 +49,22 @@ class _BusinessCounts:
     warnings: list[str] = field(default_factory=lambda: [])
 
 
+@contextmanager
+def _report_crash(checks: dict[str, dict[str, Any]], name: str) -> Generator[None, None, None]:
+    try:
+        yield
+    except Exception as exc:
+        # Probe exceptions may contain a credential-bearing URL or raw response.
+        checks[name] = _check("fail", f"check crashed: {type(exc).__name__}")
+
+
 class HealthMonitor:
     def __init__(self, cfg: DashboardConfig, probes: HealthProbes | None = None) -> None:
         self._cfg = cfg
         self._probes = probes or HealthProbes()
-        # One evaluation at a time: concurrent monitors share the cache and the relay down-since clock.
+        # Concurrent requests share one evaluation.
         self._lock = threading.Lock()
         self._cached: tuple[float, int, dict[str, Any]] | None = None
-        self._relay_down_since: float | None = None
 
     def check(self, *, force: bool = False) -> tuple[int, dict[str, Any]]:
         with self._lock:
@@ -108,8 +77,8 @@ class HealthMonitor:
                 code = 503
                 body = {
                     "status": "unhealthy",
-                    "checked_at": self._checked_at(),
-                    "checks": cast(dict[str, Any], {}),
+                    "checked_at": datetime.now(UTC).isoformat(timespec="seconds"),
+                    "checks": {"health": _check("fail", f"evaluation crashed: {type(exc).__name__}")},
                     "degraded": cast(dict[str, int], {}),
                     "warnings": [f"health evaluation crashed: {type(exc).__name__}"],
                 }
@@ -121,24 +90,28 @@ class HealthMonitor:
 
     def _evaluate(self) -> tuple[int, dict[str, Any]]:
         cfg = self._cfg
-        hb_cfg = safe_read_toml(cfg.hb_config_path)
         business = _BusinessCounts()
         checks: dict[str, dict[str, Any]] = {}
 
-        conn = open_ro_sqlite(cfg.hb_db_path)
-        try:
-            checks["hb_db"] = self._check_hb_db(conn)
-            if checks["hb_db"]["status"] == "ok" and conn is not None:
-                checks["worker_leases"] = self._check_leases(conn)
-                self._count_hb_business(conn, business)
-            else:
-                checks["worker_leases"] = _check("skipped", "hibernaut.db unavailable")
-        finally:
-            if conn is not None:
-                conn.close()
-        self._count_failed_runs(business)
-        checks["switchboard"] = self._check_switchboard(hb_cfg)
-        checks["workspace_pull"] = self._check_workspace_pull()
+        with _report_crash(checks, "hb_db"):
+            conn = open_ro_sqlite(cfg.hb_db_path)
+            try:
+                checks["hb_db"] = self._check_hb_db(conn)
+                if checks["hb_db"]["status"] == "ok" and conn is not None:
+                    with _report_crash(checks, "worker_leases"):
+                        checks["worker_leases"] = self._check_leases(conn)
+                    with _report_crash(checks, "business_counts"):
+                        self._count_hb_business(conn, business)
+            finally:
+                if conn is not None:
+                    conn.close()
+        checks.setdefault("worker_leases", _check("skipped", "hibernaut.db unavailable"))
+        with _report_crash(checks, "failed_runs_24h"):
+            self._count_failed_runs(business)
+        with _report_crash(checks, "switchboard"):
+            checks["switchboard"] = self._check_switchboard(safe_read_toml(cfg.hb_config_path))
+        with _report_crash(checks, "workspace_pull"):
+            checks["workspace_pull"] = self._check_workspace_pull()
 
         warnings = [f"{name}: {c['detail']}" for name, c in checks.items() if c["status"] == "warn"]
         warnings.extend(business.warnings)
@@ -254,8 +227,9 @@ class HealthMonitor:
         enabled = bool(sb.get("enabled", False))
         relay_mode = enabled and sb.get("mode") == "relay"
         hub = self._cfg.hub_base_url
+        if not enabled and not self._cfg.hub_url_explicit:
+            return _check("skipped", "switchboard disabled")
         if not hub:
-            self._relay_down_since = None
             if enabled:
                 return _check("fail", "switchboard is enabled but no hub URL is configured")
             return _check("skipped", "switchboard not configured")
@@ -266,26 +240,32 @@ class HealthMonitor:
             reason = probe["error"] or f"HTTP {probe['status_code']}"
             return _check("fail", f"hub /switchboard/healthz unreachable: {reason}", hub_healthz=hub_info)
         if not relay_mode:
-            self._relay_down_since = None
             return _check("ok", "hub /switchboard/healthz answered 200", hub_healthz=hub_info)
 
-        relay_url = sb.get("relay_url")
-        connected, why = self._probes.relay_connection(relay_url if isinstance(relay_url, str) else "")
+        channels = as_dict(hb_cfg.get("channels"))
+        host = channels.get("host", "127.0.0.1")
+        if host in ("", "0.0.0.0"):
+            host = "127.0.0.1"
+        elif host == "::":
+            host = "[::1]"
+        elif ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = channels.get("port", 8080)
+        observation = http_get_json(f"http://{host}:{port}/relay/status", 3.0)
+        state = as_dict(observation["body"])
         grace = self._cfg.relay_grace_seconds
-        relay: dict[str, Any] = {"connected": connected, "grace_seconds": grace, "down_for_s": None}
-        if connected is None:
-            return _check("warn", f"relay connection state unknown: {why}", hub_healthz=hub_info, relay=relay)
-        if connected:
-            self._relay_down_since = None
-            return _check("ok", "hub answered and the relay link is connected", hub_healthz=hub_info, relay=relay)
-        now = self._probes.monotonic()
-        if self._relay_down_since is None:
-            self._relay_down_since = now
-        down_for = now - self._relay_down_since
-        relay["down_for_s"] = round(down_for)
-        if down_for >= grace:
-            return _check("fail", f"relay disconnected for {down_for:.0f}s: {why}", hub_healthz=hub_info, relay=relay)
-        return _check("warn", f"relay disconnected for {down_for:.0f}s: {why}", hub_healthz=hub_info, relay=relay)
+        relay: dict[str, Any] = {"connected": None, "grace_seconds": grace, "down_for_s": None}
+        age = state.get("down_for_s")
+        if observation["ok"] and "down_for_s" in state:
+            if age is None:
+                relay["connected"] = True
+                return _check("ok", "hub answered and the relay link is connected", hub_healthz=hub_info, relay=relay)
+            if (type(age) is int or (type(age) is float and math.isfinite(age))) and age >= 0:
+                relay.update(connected=False, down_for_s=round(age))
+                return _check("fail" if age >= grace else "warn", f"relay disconnected for {round(age)}s",
+                              hub_healthz=hub_info, relay=relay)
+        return _check("warn", "relay connection state unknown: daemon status unavailable or invalid",
+                      hub_healthz=hub_info, relay=relay)
 
     def _check_workspace_pull(self) -> dict[str, Any]:
         path = self._cfg.workspace_pull_status

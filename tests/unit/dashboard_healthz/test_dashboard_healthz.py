@@ -26,13 +26,23 @@ NOW = 1_800_000_000.0
 
 
 class _HubHandler(BaseHTTPRequestHandler):
+    healthy = True
+    relay_down_for: float | None = None
+
     def log_message(self, format: str, *args: Any) -> None:
         return None
 
     def do_GET(self) -> None:
         ok = self.path == "/switchboard/healthz"
-        raw = json.dumps({"status": "ok"} if ok else {"error": "not found"}).encode()
-        self.send_response(200 if ok else 404)
+        if self.path == "/relay/status":
+            raw = json.dumps({"down_for_s": self.relay_down_for}).encode()
+            self.send_response(200)
+        elif not self.healthy:
+            self.close_connection = True
+            return
+        else:
+            raw = json.dumps({"status": "ok"} if ok else {"error": "not found"}).encode()
+            self.send_response(200 if ok else 404)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
@@ -62,7 +72,8 @@ def _closed_port() -> str:
 class Env:
     root: Path
     hub: str
-    relay: list[tuple[bool | None, str]] = field(default_factory=lambda: [(True, "established")])
+    enabled: bool = True
+    daemon: str = ""
     wall: list[float] = field(default_factory=lambda: [NOW])
     mono: list[float] = field(default_factory=lambda: [1000.0])
     workspace_pull_status: Path | None = None
@@ -82,8 +93,12 @@ class Env:
 [runtime]
 db_path = "./state/hibernaut.db"
 
+[channels]
+host = "127.0.0.1"
+port = {(self.daemon or self.hub).split(":")[1]}
+
 [switchboard]
-enabled = true
+enabled = {str(self.enabled).lower()}
 mode = "relay"
 relay_url = "ws://{self.hub}/switchboard/ws/relay?token={SECRETS[2]}"
 mcp_url = "http://{self.hub}/switchboard/mcp"
@@ -107,14 +122,14 @@ token = "{SECRETS[0]}"
         finally:
             conn.close()
 
-    def server(self) -> DashboardServer:
+    def server(self, *, hub_url: str | None = None) -> DashboardServer:
         cfg = resolve_config(
             config_path=self.write_config(),
+            hub_url=hub_url,
             hub_deploy_dir=self.root / "deploy",
             workspace_pull_status=self.workspace_pull_status,
         )
         probes = HealthProbes(
-            relay_connection=lambda _url: self.relay[0],
             clock=lambda: self.wall[0],
             monotonic=lambda: self.mono[0],
         )
@@ -151,8 +166,8 @@ def _get(server: DashboardServer, path: str = "/healthz") -> tuple[int, dict[str
         return exc.code, json.loads(raw), raw
 
 
-def _probe(env: Env, path: str = "/healthz") -> tuple[int, dict[str, Any], str]:
-    server = env.server()
+def _probe(env: Env, path: str = "/healthz", *, hub_url: str | None = None) -> tuple[int, dict[str, Any], str]:
+    server = env.server(hub_url=hub_url)
     server.start()
     try:
         return _get(server, path)
@@ -236,27 +251,52 @@ def test_unreachable_switchboard_is_503(env: Env) -> None:
     assert body["checks"]["hb_db"]["status"] == "ok"
 
 
-def test_relay_disconnect_warns_then_fails_after_grace(env: Env) -> None:
-    env.relay[0] = (False, "no established connection")
-    server = env.server()
-    server.start()
-    try:
-        code, body, _ = _get(server)
-        assert code == 200
-        assert body["status"] == "degraded"
-        assert body["checks"]["switchboard"]["status"] == "warn"
+def test_shadow_skips_retained_switchboard_urls(env: Env) -> None:
+    env.enabled = False
+    env.hub = _closed_port()
+    code, body, _ = _probe(env)
+    assert code == 200
+    assert body["checks"]["switchboard"]["status"] == "skipped"
+    code, body, _ = _probe(env, hub_url=f"http://{env.hub}")
+    assert code == 503
+    assert body["checks"]["switchboard"]["status"] == "fail"
 
-        env.mono[0] += 301
-        code, body, _ = _get(server, "/healthz?force=1")
-        assert code == 503
-        assert body["checks"]["switchboard"]["status"] == "fail"
 
-        env.relay[0] = (True, "established")
-        code, body, _ = _get(server, "/healthz?force=1")
-        assert code == 200
-        assert body["checks"]["switchboard"]["status"] == "ok"
-    finally:
-        server.stop()
+def test_daemon_unavailable_is_unknown(env: Env) -> None:
+    env.daemon = _closed_port()
+    code, body, _ = _probe(env)
+    assert code == 200
+    check = body["checks"]["switchboard"]
+    assert check["status"] == "warn"
+    assert check["relay"]["connected"] is None
+
+
+def test_disconnect_age_survives_dashboard_restart(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Each request starts a new dashboard. The hub still accepts HTTP on the relay port.
+    for down_for, expected_code, status in ((299, 200, "warn"), (300, 503, "fail"), (None, 200, "ok")):
+        monkeypatch.setattr(_HubHandler, "relay_down_for", down_for)
+        code, body, _ = _probe(env)
+        assert code == expected_code
+        check = body["checks"]["switchboard"]
+        assert check["status"] == status
+        assert check["relay"]["down_for_s"] == down_for
+        assert check["relay"]["connected"] is (down_for is None)
+
+
+def test_crashed_check_named_without_secret(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    from dashboard.health import HealthMonitor
+
+    def crash(*args):
+        raise RuntimeError(SECRETS[0])
+
+    monkeypatch.setattr(HealthMonitor, "_check_switchboard", crash)
+    code, body, raw = _probe(env)
+    assert code == 503
+    assert body["checks"]["switchboard"]["status"] == "fail"
+    assert "RuntimeError" in body["checks"]["switchboard"]["detail"]
+    assert body["checks"]["hb_db"]["status"] == "ok"
+    assert body["checks"]["workspace_pull"]["status"] == "skipped"
+    assert SECRETS[0] not in raw
 
 
 def test_zombie_lease_with_waiting_work_is_503(env: Env) -> None:
@@ -307,19 +347,29 @@ def test_workspace_pull_status_file(env: Env) -> None:
     assert body["checks"]["workspace_pull"]["status"] == "fail"
 
 
-def test_results_are_cached_until_ttl_or_force(env: Env) -> None:
+def test_results_are_cached_until_ttl_or_force(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
     server = env.server()
     server.start()
     try:
-        _, first, _ = _get(server)
-        env.hub = _closed_port()
+        code, first, _ = _get(server)
+        assert code == 200
+        monkeypatch.setattr(_HubHandler, "healthy", False)
         _event(env, 1, "proj:a", "failed")
-        _, cached, _ = _get(server)
+        code, cached, _ = _get(server)
+        assert code == 200 and cached["cached"]
         assert cached["checked_at"] == first["checked_at"]
         assert cached["degraded"]["failed_events"] == 0
         code, fresh, _ = _get(server, "/healthz?force=1")
-        assert code == 200
+        assert code == 503 and not fresh["cached"]
+        assert fresh["checks"]["switchboard"]["status"] == "fail"
+        assert fresh["checks"]["switchboard"]["hub_healthz"]["status_code"] is None
         assert fresh["degraded"]["failed_events"] == 1
+        monkeypatch.setattr(_HubHandler, "healthy", True)
+        assert _get(server)[0] == 503
+        env.mono[0] += 4
+        code, recovered, _ = _get(server)
+        assert code == 200 and not recovered["cached"]
+        assert recovered["checks"]["switchboard"]["status"] == "ok"
     finally:
         server.stop()
 

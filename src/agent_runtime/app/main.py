@@ -531,6 +531,7 @@ class AlwaysOnDaemon:
     gdrive_result_writer: DriveResultWriter | None = None
     mcp_server: MCPServerAdapter | None = None
     switchboard_bridge: SwitchboardInboundBridge | None = None
+    relay_disconnected_for: Callable[[], float | None] | None = None
     worktree_sweeper: WorktreeReclaimSweeper | None = None
     worktree_sweep_interval_seconds: float = DEFAULT_SWEEP_INTERVAL_SECONDS
     node_reclaimer: NodeWorkspaceReclaimer | None = None
@@ -567,6 +568,7 @@ class AlwaysOnDaemon:
         return webhook_request_handler(
             self.handler,
             mcp_adapter=self.mcp_server,
+            relay_disconnected_for=self.relay_disconnected_for,
         )
 
     async def run(
@@ -2056,6 +2058,8 @@ def build_daemon_from_config(
             sessions=daemon.sessions,
         )
 
+    if isinstance(switchboard, SwitchboardRelayLink):
+        daemon.relay_disconnected_for = switchboard.agent.disconnected_for
     if switchboard is not None and attach:
         attach_switchboard(daemon, switchboard, config.switchboard.consumer_id, entrances)
 
