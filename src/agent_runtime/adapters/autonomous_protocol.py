@@ -6,8 +6,9 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Final, Protocol, cast, runtime_checkable
+from typing import Any, Final, Literal, Protocol, cast, runtime_checkable
 
+from agent_runtime.adapters.delivery import DeliveryConfig, delivery_settings
 from agent_runtime.adapters.session_json import forward_from_json, forward_to_json, task_link_from_json, task_link_to_json
 from agent_runtime.core.models import (
     DeliveryOutcome,
@@ -371,8 +372,13 @@ def pack_envelope(
     inner_checkpoint: str | None = None,
     inner_executor_session_id: str | None = None,
     pending_request_id: str | None = None,
+    delivery: DeliveryConfig | Literal["node"] | None = "node",
 ) -> dict[str, Any]:
+    # delivery: the project's delivery on the control host, which the node follows (None: the project has none);
+    # "node" sends nothing and leaves the node to its own configuration.
+    sent = {} if delivery == "node" else {"delivery": delivery_settings(delivery) if delivery is not None else None}
     return {
+        **sent,
         "events": [serialize_event(e) for e in events],
         "session": serialize_session(
             session,
@@ -396,3 +402,13 @@ def unpack_envelope(raw: Mapping[str, Any]) -> tuple[list[Event], SessionRef | N
     if not work_key:
         raise ValueError("autonomous_envelope.work_key must be non-empty")
     return events, session, work_key
+
+
+def envelope_delivery(raw: Mapping[str, Any]) -> Mapping[str, Any] | Literal["node"] | None:
+    # "node": a host from before the host's delivery travelled with the Run sent none.
+    if "delivery" not in raw:
+        return "node"
+    value = raw["delivery"]
+    if value is not None and not isinstance(value, Mapping):
+        raise ValueError("autonomous_envelope.delivery must be a table or null")
+    return cast(Mapping[str, Any] | None, value)

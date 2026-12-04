@@ -13,7 +13,8 @@ prompt = sys.stdin.read()
 log = os.environ.get("FAKE_ROLE_LOG")
 if log:
     with open(log, "a", encoding="utf-8") as f:
-        f.write(json.dumps({"argv": argv, "prompt": prompt, "cwd": os.getcwd()}) + "\n")
+        agents_md = Path("AGENTS.md").read_text(encoding="utf-8") if Path("AGENTS.md").is_file() else None
+        f.write(json.dumps({"argv": argv, "prompt": prompt, "cwd": os.getcwd(), "agents_md": agents_md}) + "\n")
 if os.environ.get("FAKE_ROLE_WRITE"):
     Path(os.environ["FAKE_ROLE_WRITE"]).write_text("written by the role\n", encoding="utf-8")
 if os.environ.get("FAKE_ROLE_STAGE"):

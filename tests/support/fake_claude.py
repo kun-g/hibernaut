@@ -43,6 +43,8 @@ def write_log(**extra):
         "launcher": os.environ.get("FAKE_LAUNCHER"),
         "config_dir": os.environ.get("CLAUDE_CONFIG_DIR"),
         "mark": os.environ.get("FAKE_MARK"),
+        # What Claude Code would load as the project's instructions from the directory it starts in.
+        "agents_md": Path("AGENTS.md").read_text(encoding="utf-8") if Path("AGENTS.md").is_file() else None,
         **extra,
     }
     # One write on an O_APPEND descriptor: fakes running side by side never interleave inside a record.
