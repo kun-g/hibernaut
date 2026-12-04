@@ -156,6 +156,9 @@ class RunnerCapabilities:
     # Writable Runs that ask for it (metadata.return_bundle) send their commits back as a bundle. A node that does not
     # say so (an older one included) is never given such a run.
     returns_bundle: bool = False
+    # Its Runs go on when the relay connection drops, and the same request sent again (same run_id) waits for that
+    # Run or returns its result. A control host stops without waiting only for the Runs of a node that says so.
+    keeps_runs: bool = False
     schema_version: str = SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, Any]:
@@ -171,6 +174,7 @@ class RunnerCapabilities:
             "slots": self.slots.to_dict(),
             "reported_at": self.reported_at,
             **({"returns_bundle": True} if self.returns_bundle else {}),
+            **({"keeps_runs": True} if self.keeps_runs else {}),
         }
 
     @classmethod
@@ -200,6 +204,7 @@ class RunnerCapabilities:
             reported_at=_req_str(raw, "reported_at"),
             labels={str(k): str(v) for k, v in cast(Mapping[Any, Any], labels_raw).items()},
             returns_bundle=raw.get("returns_bundle") is True,
+            keeps_runs=raw.get("keeps_runs") is True,
         )
 
 
