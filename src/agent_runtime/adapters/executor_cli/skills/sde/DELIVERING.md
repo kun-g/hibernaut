@@ -10,7 +10,7 @@ This project lets you deliver your own work (delivery driver "agent"). After you
   - CI failed (`kind` ci): read the failed checks, tests and log excerpt. A test that fails only sometimes is a bug in the test or the code: make it deterministic rather than retrying. A failure outside this repository (a runner outage, an expired token) is not yours to fix: end the turn and say so.
   - The base conflicts (`kind` conflict): merge the base yourself (`git merge <base>`), resolve every conflict so both sides keep working (read what the base commits changed), and commit the merge.
   - The repository checks failed after the base merge (`kind` checks): fix what the new base expects of this change.
-  - Fix test-first, rerun the full checks, commit, and report done with fresh test_evidence and change_kind for the whole branch. Do not call `open_pr` or `merge` again in that turn: they refuse changes the review has not seen. Hibernaut reviews your fix, then gives you a delivery turn again.
+  - Fix test-first, rerun the checks the project guidance asks for before a commit, commit, and report done with fresh test_evidence and change_kind for the whole branch. Do not call `open_pr` or `merge` again in that turn: they refuse changes the review has not seen. Hibernaut reviews your fix, then gives you a delivery turn again.
 - Any other `problem`: end the turn and report what the tool said.
 - `merged`: the delivery is complete; report done.
 
