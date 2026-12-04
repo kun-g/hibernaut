@@ -242,6 +242,7 @@ class RunnerHandle:
             runner=self._port,
             executor_id=executor_id,
             project_key=project.name,
+            delivery=project.delivery,
             on_workspace_finished=reclaimer.finished if reclaimer else None,
             legacy=legacy, local=local, readonly=readonly, portable=portable, work_key_for=work_key_for,
             thin=self.remote_development(project, resume=True) if legacy is not None else None,

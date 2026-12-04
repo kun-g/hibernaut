@@ -431,6 +431,7 @@
   可写 SDE 合并后的回收请求持久化到 `node_workspaces`，重试仍核验工作树干净及已交付的提交。重新启用和回收使用同一把工作区派发锁，只有锁内仍匹配待回收记录的请求能发往节点。
 
   自治写树在 Relay 派发时登记到主控 `node_workspaces`；同时保存 Inbox 的存储键与节点路由键。关闭或放弃后，主控服务循环向原节点重试回收。原节点在独占操作内核对 Git 工作树、保全变更，并检查移除后的磁盘路径。bundle 回执保存在节点 SQLite，主控导入失败或连接中断后仍可重取。
+  节点上的交付以主控为准：`AutonomousRunnerBridge` 把主控 `[projects.<p>.delivery]` 去掉 `NODE_DELIVERY_KEYS`（`remote`、`git_command`、`gh_command`）后放进信封的 `delivery`（项目没有交付时为 `null`），节点的 `AutonomousNodeDaemon` 交给组装根的 `host_delivery`，用 `node_delivery` 补上节点自己的这三项、按主控同样的校验生成 `DeliveryConfig`，再由 `SDEExecutor.with_delivery` 换上这次 Run 的交付（`driver = "agent"` 因此在节点上生效）。信封里没有这个字段（旧主控）时节点用自己的配置；校验不过（节点不认识的键、主控发了节点自己的键）时拒绝这个 Run。节点配置因此只留接线：自己是谁、连哪个主控、能跑哪些执行器、项目检出在哪。
   `include_host_node` 可将本机注册到同一调度器，热重载保留在途 Run 的中断句柄。[配置与启动示例](requirements/autonomous-runner-v2.md)
 
 ## 13. 只读状态看板（`src/dashboard/`）
