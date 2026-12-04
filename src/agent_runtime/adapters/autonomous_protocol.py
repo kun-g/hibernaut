@@ -17,6 +17,7 @@ from agent_runtime.core.models import (
     EmitStatus,
     Event,
     EventStatus,
+    HANDOVER_SOURCE,
     MergeHold,
     RunOutcome,
     RunTelemetry,
@@ -29,6 +30,27 @@ from agent_runtime.core.models import (
 AUTONOMOUS_ENVELOPE_KEY: Final = "autonomous_envelope"
 AUTONOMOUS_OUTCOME_KEY: Final = "autonomous_outcome"
 AUTONOMOUS_CHECKPOINT_KIND: Final = "autonomous_checkpoint"
+
+
+@dataclass(frozen=True, slots=True)
+class Handover:
+    # What a node is told about a task this host ran before the executor moved to nodes. The bridge sends it as a
+    # HANDOVER_SOURCE event, which no public entrance accepts (INTERNAL_SOURCES).
+    text: str
+    # The task's open PR and its branch, where the node goes on; "" when it has none, so the node starts afresh.
+    branch: str = ""
+    pr_url: str = ""
+
+
+def handover_pr(events: Sequence[Event]) -> tuple[str, str] | None:
+    # (branch, PR URL) the task's delivery goes on with, from the bridge's handover note.
+    for event in reversed(events):
+        if event.source != HANDOVER_SOURCE:
+            continue
+        branch, url = event.payload.get("branch"), event.payload.get("pr_url")
+        if isinstance(branch, str) and branch and isinstance(url, str) and url:
+            return branch, url
+    return None
 
 
 @runtime_checkable
@@ -48,6 +70,9 @@ class AutonomousCheckpoint:
     inner_executor_session_id: str | None = None
     pending_request_id: str | None = None
     uncertain_run_id: str | None = None
+    # The request of uncertain_run_id as sent (RunRequest.to_dict()): sent again to runner_id, it joins that Run on a
+    # node that keeps Runs, or gets its result. Older checkpoints have none and only ask the node for a receipt.
+    uncertain_request: dict[str, Any] | None = None
     notice_route: dict[str, str] | None = None
     deferred_key: str | None = None
     deferred_id: str | None = None
@@ -68,6 +93,7 @@ class AutonomousCheckpoint:
                 "inner_executor_session_id": self.inner_executor_session_id,
                 "pending_request_id": self.pending_request_id,
                 "uncertain_run_id": self.uncertain_run_id,
+                **({"uncertain_request": self.uncertain_request} if self.uncertain_request is not None else {}),
                 "notice_route": self.notice_route,
                 "deferred_key": self.deferred_key,
                 "deferred_id": self.deferred_id,
@@ -100,6 +126,7 @@ class AutonomousCheckpoint:
         inner_sid = data.get("inner_executor_session_id")
         req_id = data.get("pending_request_id")
         pending: list[Mapping[str, Any]] = data.get("pending_events", [])
+        sent = data.get("uncertain_request")
         return cls(
             work_key=work_key,
             runner_id=runner_id if isinstance(runner_id, str) and runner_id else None,
@@ -107,6 +134,7 @@ class AutonomousCheckpoint:
             inner_executor_session_id=inner_sid if isinstance(inner_sid, str) and inner_sid else None,
             pending_request_id=req_id if isinstance(req_id, str) and req_id else None,
             uncertain_run_id=data.get("uncertain_run_id"),
+            uncertain_request=cast(dict[str, Any], sent) if isinstance(sent, dict) else None,
             notice_route=data.get("notice_route"),
             deferred_key=data.get("deferred_key"),
             deferred_id=data.get("deferred_id"),

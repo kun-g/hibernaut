@@ -146,7 +146,7 @@ Switchboard 自己的配置在 `switchboard.toml`（模板 [`switchboard.example
 python3 scripts/run_updating.py --config hibernaut.toml
 ```
 
-除 `--interval` 与 `--wait-log-interval` 外的参数原样传给 daemon。它每 300 秒检查一次 `origin/main`，能快进时让旧 daemon 停机排空，旧 daemon 退出后再更新代码并重启；检出不干净、不在 `main` 或历史分叉时保持现状，排空期间检出被改动则跳过这次更新。origin 必须是你信任其提供可执行代码的来源。
+除 `--interval`、`--wait-log-interval` 与 `--drain-timeout` 外的参数原样传给 daemon。它每 300 秒检查一次 `origin/main`，能快进时让旧 daemon 停机排空，旧 daemon 退出后再更新代码并重启；检出不干净、不在 `main` 或历史分叉时保持现状，排空期间检出被改动则跳过这次更新。origin 必须是你信任其提供可执行代码的来源。
 
 停机（SIGINT / SIGTERM，自动更新也走这条路）分两步：先只停止认领新事件，进行中的 Run 照常跑完并写回结果（正在等 Orca 终端里 agent 结果的 Run 例外：旧进程不等它、不关终端，登记和 `runs/` 下的状态目录留给新进程接着等，agent 不会收到重复任务），期间 HTTP 入口（`/events`、`/mcp`）照常接收入库并返回 202、留给下一个进程处理，Outbox 投递、定时器和 Drive 轮询照常运行（worktree 回收清扫不再开始新一轮）；Run 全部结束后才关闭 HTTP（等已接收的请求写完）、停后台服务并退出。新进程启动后先接回这些 Run，再处理同一 Inbox 的新事件。
 
@@ -154,7 +154,25 @@ python3 scripts/run_updating.py --config hibernaut.toml
 
 再发一次 SIGINT / SIGTERM（直接发给 daemon，或发给 `run_updating.py`，它会转给 daemon）则不再等待：进行中的 Run 按中断处理，不写半成品，事件回到 `pending`，由下一个进程重跑。
 
-`run_updating.py` 把 daemon 放在独立会话里运行，终端的 Ctrl-C 只到监督进程、由它转给 daemon。监督进程收到 SIGHUP（如关闭终端、断开 SSH）也按停机处理，排空后连同 daemon 一起退出。SIGKILL 无法捕获：监督进程被 `kill -9` 时 daemon 不会收到信号，会继续运行，需另行停止（`pgrep -f agent_runtime.app.main` 查找）。监督进程等 daemon 退出不设上限（不会因排空太久而强杀），但每 `--wait-log-interval` 秒（默认 60）在 stderr 记一行监督进程 PID、daemon PID 与已等待秒数；daemon 卡住不退时据此找到它，再发一次信号或手动处理。
+### 更新时会发生什么
+
+`run_updating.py` 发现 `origin/main` 能快进后，按上面的停机两步换代码。排空等的只有本进程里还在跑的 Run，最多 `--drain-timeout` 秒（默认 600，`0` 表示一直等）：
+
+| 停机时在做的事 | 更新时 | 新进程里 |
+| :--- | :--- | :--- |
+| 转给自治节点、节点声明 `keeps_runs` 的 Run | 不等。登记和 `runs/` 下的状态目录（请求与节点）留给新进程，节点上的 Run 照跑 | 启动时把同一请求（同一 `run_id`）发回原节点：还在跑就等它，跑完了直接取结果；不重跑，不重复发消息 |
+| 转给没声明 `keeps_runs` 的节点（旧版本节点）的 Run | 和本机的 Run 一样等，到上限后取消；节点随连接断开中断它 | 事件回到 `pending`，新进程重跑这一批 |
+| 本机的 Run（Steward、评审、本机 CLI 等） | 等它写完结果；到上限还没完，监督进程替你发第二次停止信号（日志 `Runs still in progress after …s`），Run 按中断处理 | 事件回到 `pending`，在原会话、原工作区重跑：已推的提交和已开的 PR 沿用（交付记录按任务的 `work_key` 存），被取消的 Run 不写 Outbox |
+| 等 Orca 终端里 agent 结果的 Run | 不等（见上） | 接着等同一个终端 |
+| 挂起的会话（等 CI、等审批、等节点上线） | 不占 Run，不等 | 定时器或答复照常唤醒 |
+
+节点断线（主控重启或网络中断）期间，声明 `keeps_runs` 的节点上的 Run 继续跑；这期间它要问主控的工具授权最多等 90 秒，主控回来（重发同一请求）后就在新连接上问，等不到才按拒绝处理。只有节点自己停机时它的 Run 才中断，结果记为 `interrupted`，主控取到后告知任务失败。
+
+节点要更新到带 `keeps_runs` 的版本才不被等。主控和节点版本混跑时：新主控 + 旧节点按上表第二行；旧主控 + 新节点要避免：旧主控照旧等节点的 Run，但它断线后查不到还在跑的 Run 的回执，会把任务报失败，节点却会跑完。所以先更新主控再更新节点，回退时先回退节点。
+
+只取消本机 Run、仍等节点会有活锁：Hibernaut 自己合并 PR 时每合并一次就排空一次，合并频繁时节点上 30–60 分钟的 SDE Run 会被反复取消、永远跑不完。所以节点上的 Run 必须靠续接，而不是靠上限。
+
+`run_updating.py` 把 daemon 放在独立会话里运行，终端的 Ctrl-C 只到监督进程、由它转给 daemon。监督进程收到 SIGHUP（如关闭终端、断开 SSH）也按停机处理，排空后连同 daemon 一起退出。SIGKILL 无法捕获：监督进程被 `kill -9` 时 daemon 不会收到信号，会继续运行，需另行停止（`pgrep -f agent_runtime.app.main` 查找）。监督进程等 daemon 退出不设上限（不会因排空太久而强杀；更新时到 `--drain-timeout` 只是代发第二次信号，人发的停机不受它限制），但每 `--wait-log-interval` 秒（默认 60）在 stderr 记一行监督进程 PID、daemon PID 与已等待秒数；daemon 卡住不退时据此找到它，再发一次信号或手动处理。
 
 查看版本：`PYTHONPATH=src python3 -m agent_runtime.app.main --version`。版本规则见 [`docs/process/versioning.md`](docs/process/versioning.md)。
 
@@ -167,7 +185,7 @@ python3 scripts/run_updating.py --config hibernaut.toml
 | [`docs/taskboard.md`](docs/taskboard.md) | Taskboard 完整设计方案：职责边界、5 态状态机、DAG 解锁与异常传播、Flow 展开、与 Switchboard 的 Schema 契约、DDL 与门禁 |
 | [`docs/observability-ledger-design.md`](docs/observability-ledger-design.md) | 执行账本（Observability / Ledger）设计基线：定位与边界、双层数据契约、错误分类与分流、日志与计费、重放与 Memory 闸门；接线见架构文档 §11 |
 | [`docs/runner.md`](docs/runner.md) | Runner 执行面设计（v1.0 定稿）：`RunnerPort` 协议与双模传输、多节点注册与亲和、worktree 三道保险、CLI 驱动与看门狗；交互蓝图 [`docs/runner_blueprint.html`](docs/runner_blueprint.html) |
-| [自治执行节点](docs/requirements/autonomous-runner-v2.md) | 每台机器一个进程，同时接收开发、独立评审、CLI 和自定义执行器。通过 `[runner.autonomous].executors` 选择，挂起后回原节点续跑。任务结束后主控自动回收原节点写树，离线或持租时等待重试。 |
+| [自治执行节点](docs/requirements/autonomous-runner-v2.md) | 每台机器一个进程，同时接收开发、独立评审、CLI 和自定义执行器。通过 `[runner.autonomous].executors` 选择，挂起后回原节点续跑。主控上做完、PR 还开着的旧任务转到节点续时，节点接着用原分支（本机有原工作树就复用，没有就从远端检出），推到原 PR，标题不变。任务结束后主控自动回收原节点写树，离线或持租时等待重试。 |
 | [`docs/glossary.md`](docs/glossary.md) | 术语表（术语以它为准） |
 | [`docs/requirements/system-steward.md`](docs/requirements/system-steward.md) | 系统 Steward 的需求（R/C 编号） |
 | [`AGENTS.md`](AGENTS.md) | 开发规范与提交门禁 |
@@ -205,18 +223,18 @@ schemas/connectors/v1/  # 连接器 Grant 与审计回执的 JSON Schema（Draft
 schemas/v1/         # 执行账本的 AuditRecord / RunRecord（ADR-0001）、Memory Hub 与协作（收口卡、专家、简报）的 JSON Schema（Draft 2020-12）
 ```
 
-测试按是否启动外部进程分在 `tests/unit/` 和 `tests/integration/`，共用工具在 `tests/support/`。串行计时命令见 [AGENTS.md](AGENTS.md#5-提交前必跑的四道门禁命令)。
+测试按是否启动外部进程分在 `tests/unit/` 和 `tests/integration/`，共用工具在 `tests/support/`。开发和提交前怎么跑测试、需要时怎么串行计时，见 [AGENTS.md](AGENTS.md#5-测试要求与四道门禁)。
 
 Steward 路由测试在配置的工作目录启动模拟 CLI，通过 MCP 调用工具。要验证终端启动、账号检查和进程清理，见 [`test_terminal_processes.py`](tests/integration/test_terminal_processes.py)。
 
-提交前四道门禁必须全绿（CI 并行跑同样四道）：
+四道门禁（交付检查和 CI 都跑这四道，CI 并行；开发时 pytest 先跑定向测试，提交前全量最多一次，见 AGENTS.md 第 5 节）：
 
 ```bash
 pip install -e ".[dev]"
 python -m agent_runtime.app.main --config hibernaut.toml --check   # 只校验部署配置
 lint-imports   # 分层与反向依赖检查
 ruff check     # 查 bug 类问题，规则在 pyproject.toml 的 [tool.ruff.lint]，不查格式
-pytest -n auto --dist worksteal -v   # 单元和集成测试全量（本地快检可用 pytest -n auto $(python scripts/select_tests.py)）
+pytest -n auto --dist worksteal -v   # 单元和集成测试全量（定向测试可用 pytest -n auto $(python scripts/select_tests.py)）
 pyright        # src/ 下全部包的 strict 类型检查
 ```
 

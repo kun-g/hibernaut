@@ -54,6 +54,10 @@ from runner.protocol import (
 
 notice_run_id: ContextVar[str] = ContextVar("autonomous_notice_run", default="")
 
+# How long a tool call of a Run waits for the control host to come back after its connection dropped: below the
+# 120 s hook timeout the CLIs are given, above a control host's usual restart.
+REATTACH_SECONDS = 90.0
+
 ReclaimHandler = Callable[[ReclaimRequest, bool], ReclaimResult]
 # The executor that runs one Run, given its project, the executor configured here and the project's delivery the
 # control host sent (None: the project has no delivery there). Raises ValueError for settings this node cannot use.
@@ -203,34 +207,60 @@ class _RelayPermissionProxy:
         authorizer: ToolAuthorizer | None,
         relay_loop: asyncio.AbstractEventLoop,
         timeout_seconds: float = 30.0,
+        reattach_seconds: float = REATTACH_SECONDS,
     ) -> None:
         self._run_id = run_id
         self._authorizer = authorizer
         self._relay_loop = relay_loop
         self._timeout = timeout_seconds
+        self._reattach = reattach_seconds
+        self._changed = threading.Condition()
+        self._generation = 0
+
+    def attach(self, authorizer: ToolAuthorizer) -> None:
+        # The control host sent the Run again (it restarted, or its connection dropped): its calls go there now.
+        with self._changed:
+            self._authorizer = authorizer
+            self._generation += 1
+            self._changed.notify_all()
 
     def check(self, tool_name: str, args: dict[str, Any]) -> PermissionDecision:
-        if self._authorizer is None:
-            return PermissionDecision(action="block", reason="no hub tool authorizer attached")
         call = ToolCall(
             run_id=self._run_id,
             call_id=new_id("req"),
             tool_name=tool_name,
             args=dict(args),
         )
-        auth = self._authorizer
+        deadline = time.monotonic() + self._reattach
+        while True:
+            with self._changed:
+                auth, generation = self._authorizer, self._generation
+            if auth is None:
+                return PermissionDecision(action="block", reason="no hub tool authorizer attached")
 
-        async def _ask() -> ToolDecision:
-            return await auth(call)
+            async def _ask(a: ToolAuthorizer = auth) -> ToolDecision:
+                return await a(call)
 
-        fut = asyncio.run_coroutine_threadsafe(_ask(), self._relay_loop)
-        try:
-            decision = fut.result(timeout=self._timeout)
-        except Exception as exc:  # noqa: BLE001
-            fut.cancel()
-            return PermissionDecision(action="block", reason=f"hub permission relay failed: {exc}")
-        return PermissionDecision(action=decision.action, reason=decision.reason,
-                                  request_id=call.call_id if decision.action == "defer" else None)
+            fut = asyncio.run_coroutine_threadsafe(_ask(), self._relay_loop)
+            try:
+                decision = fut.result(timeout=self._timeout)
+            except ConnectionError as exc:
+                # The connection it went out on is gone. The Run goes on, so wait (within the CLI's hook timeout) for
+                # the control host to come back and send the Run again, then ask there.
+                with self._changed:
+                    back = self._changed.wait_for(lambda g=generation: self._generation != g,
+                                                  timeout=max(0.0, deadline - time.monotonic()))
+                if back:
+                    continue
+                return PermissionDecision(
+                    action="block",
+                    reason=f"hub permission relay failed: {exc}; the control host did not reconnect within "
+                           f"{self._reattach:g}s")
+            except Exception as exc:  # noqa: BLE001
+                fut.cancel()
+                return PermissionDecision(action="block", reason=f"hub permission relay failed: {exc}")
+            return PermissionDecision(action=decision.action, reason=decision.reason,
+                                      request_id=call.call_id if decision.action == "defer" else None)
 
 
 class _NodeRunCapabilities:
@@ -283,7 +313,10 @@ class _NodeRunCapabilities:
 class _ActiveAutonomousRun:
     future: asyncio.Future[RunResult]
     interrupted: threading.Event
+    permissions: _RelayPermissionProxy
     cancel_fn: Callable[[], None] | None = None
+    task: asyncio.Task[None] | None = None
+    started: bool = False
 
     def cancel(self) -> None:
         if not self.interrupted.is_set():
@@ -389,6 +422,7 @@ class AutonomousNodeDaemon:
                 available=avail,
             ),
             labels=dict(self._labels),
+            keeps_runs=True,
         )
 
     def knows_run(self, run_id: str) -> bool:
@@ -412,6 +446,17 @@ class AutonomousNodeDaemon:
         if req.run_id in self._completed_runs:
             return InterruptResult(run_id=req.run_id, accepted=False, state="already_finished")
         return InterruptResult(run_id=req.run_id, accepted=False, state="not_found")
+
+    async def stop_runs(self) -> None:
+        # The node is stopping: Runs no longer end with their connection, so they are interrupted here and recorded.
+        # A task cancelled before its first step would skip drive()'s cleanup: the slot and the waiters' answer.
+        while any(not active.started for active in self._active_runs.values()):
+            await asyncio.sleep(0)
+        tasks = [active.task for active in self._active_runs.values() if active.task is not None]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.wait(tasks)
 
     async def reclaim_workspace(self, req: ReclaimRequest, *, caller_id: str = "hibernaut") -> ReclaimResult:
         key = (req.namespace, req.project_key, req.owner_scope, req.work_key)
@@ -455,7 +500,10 @@ class AutonomousNodeDaemon:
         if req.run_id in self._active_runs:
             if self._run_identities.get(req.run_id) != ident:
                 return self._refused(req, started_at, started_mono, "run_id reused with different request")
-            return await asyncio.shield(self._active_runs[req.run_id].future)
+            joined = self._active_runs[req.run_id]
+            if authorizer is not None:
+                joined.permissions.attach(authorizer)
+            return await asyncio.shield(joined.future)
 
         receipt = self._worktrees.receipt(req.run_id)
         if receipt is not None:
@@ -515,7 +563,13 @@ class AutonomousNodeDaemon:
         relay_loop = asyncio.get_running_loop()
         interrupted = threading.Event()
         fut: asyncio.Future[RunResult] = relay_loop.create_future()
-        active = _ActiveAutonomousRun(future=fut, interrupted=interrupted)
+        perm_proxy = _RelayPermissionProxy(
+            run_id=req.run_id,
+            authorizer=authorizer,
+            relay_loop=relay_loop,
+            timeout_seconds=self._permission_timeout,
+        )
+        active = _ActiveAutonomousRun(future=fut, interrupted=interrupted, permissions=perm_proxy)
         if not req.readonly:
             self._worktrees.register(
                 namespace=req.namespace,
@@ -536,115 +590,122 @@ class AutonomousNodeDaemon:
         self._run_identities[req.run_id] = ident
         self._active_slots += 1
 
-        perm_proxy = _RelayPermissionProxy(
-            run_id=req.run_id,
-            authorizer=authorizer,
-            relay_loop=relay_loop,
-            timeout_seconds=self._permission_timeout,
-        )
         caps: RunCapabilities = _NodeRunCapabilities(
             permissions=perm_proxy,
             interrupted=interrupted,
             memory=self._memory_by_project.get(req.project_key),
         )
 
-        async def _execute() -> RunOutcome:
-            notice_run_id.set(req.run_id)
-            loop = asyncio.get_running_loop()
-            task = asyncio.create_task(executor.execute(events, session, caps))
-            def cancel() -> None:
-                loop.call_soon_threadsafe(task.cancel)
+        async def drive() -> None:
+            active.started = True
+            async def _execute() -> RunOutcome:
+                notice_run_id.set(req.run_id)
+                loop = asyncio.get_running_loop()
+                task = asyncio.create_task(executor.execute(events, session, caps))
+                def cancel() -> None:
+                    loop.call_soon_threadsafe(task.cancel)
 
-            active.cancel_fn = cancel
-            try:
-                if interrupted.is_set():
-                    task.cancel()
-                return await asyncio.wait_for(task, timeout=req.timeout_seconds)
-            finally:
-                active.cancel_fn = None
-
-        def _run_in_thread() -> RunOutcome:
-            return asyncio.run(_execute())
-
-        result: RunResult
-        worker = relay_loop.run_in_executor(None, _run_in_thread)
-        try:
-            outcome = await asyncio.shield(worker)
-            duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
-            result = RunResult(
-                run_id=req.run_id,
-                runner_id=self._runner_id,
-                status="succeeded",
-                executor_id=req.executor_id,
-                started_at=started_at,
-                ended_at=utc_now_iso(),
-                duration_ms=duration_ms,
-                structured_output={AUTONOMOUS_OUTCOME_KEY: serialize_outcome(outcome)},
-            )
-        except asyncio.CancelledError:
-            # A disconnected relay cancels its submit task. Drain the executor before advertising a free slot.
-            active.cancel()
-            while not worker.done():
+                active.cancel_fn = cancel
                 try:
-                    await asyncio.wait({worker})
-                except asyncio.CancelledError:
-                    continue
-            if not worker.cancelled():
-                worker.exception()
-            duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
-            result = RunResult(
-                run_id=req.run_id,
-                runner_id=self._runner_id,
-                status="interrupted",
-                executor_id=req.executor_id,
-                started_at=started_at,
-                ended_at=utc_now_iso(),
-                duration_ms=duration_ms,
-                error_summary="autonomous run interrupted",
-            )
-        except TimeoutError:
-            duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
-            result = RunResult(
-                run_id=req.run_id,
-                runner_id=self._runner_id,
-                status="timed_out",
-                executor_id=req.executor_id,
-                started_at=started_at,
-                ended_at=utc_now_iso(),
-                duration_ms=duration_ms,
-                error_kind="timeout",
-                error_summary=f"autonomous run timed out after {req.timeout_seconds}s",
-            )
-        except Exception as exc:  # noqa: BLE001
-            duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
-            result = RunResult(
-                run_id=req.run_id,
-                runner_id=self._runner_id,
-                status="failed",
-                executor_id=req.executor_id,
-                started_at=started_at,
-                ended_at=utc_now_iso(),
-                duration_ms=duration_ms,
-                error_kind="crash",
-                error_summary=f"{type(exc).__name__}: {exc}",
-            )
-        finally:
-            # N1-A: Always release the node slot immediately on Emit, Suspend, Silent, or failure.
-            self._active_slots = max(0, self._active_slots - 1)
-            self._active_runs.pop(req.run_id, None)
-            if not req.readonly:
-                self._busy_workspaces.remove(key)
-                logging.getLogger(__name__).info("workspace_lease released run=%s key=%s", req.run_id, key)
-            elif reads_workspace:
-                self._workspace_readers[key] -= 1
-                if not self._workspace_readers[key]:
-                    del self._workspace_readers[key]
+                    if interrupted.is_set():
+                        task.cancel()
+                    return await asyncio.wait_for(task, timeout=req.timeout_seconds)
+                finally:
+                    active.cancel_fn = None
 
-        self._worktrees.save_receipt(ident, result)
-        self._completed_runs[req.run_id] = result
-        if not fut.done():
-            fut.set_result(result)
-        return result
+            def _run_in_thread() -> RunOutcome:
+                return asyncio.run(_execute())
+
+            result: RunResult
+            worker = relay_loop.run_in_executor(None, _run_in_thread)
+            try:
+                outcome = await asyncio.shield(worker)
+                duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
+                result = RunResult(
+                    run_id=req.run_id,
+                    runner_id=self._runner_id,
+                    status="succeeded",
+                    executor_id=req.executor_id,
+                    started_at=started_at,
+                    ended_at=utc_now_iso(),
+                    duration_ms=duration_ms,
+                    structured_output={AUTONOMOUS_OUTCOME_KEY: serialize_outcome(outcome)},
+                )
+            except asyncio.CancelledError:
+                # Only stop_runs() cancels drive() (the node is stopping). Drain the executor before freeing the slot.
+                active.cancel()
+                while not worker.done():
+                    try:
+                        await asyncio.wait({worker})
+                    except asyncio.CancelledError:
+                        continue
+                if not worker.cancelled():
+                    worker.exception()
+                duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
+                result = RunResult(
+                    run_id=req.run_id,
+                    runner_id=self._runner_id,
+                    status="interrupted",
+                    executor_id=req.executor_id,
+                    started_at=started_at,
+                    ended_at=utc_now_iso(),
+                    duration_ms=duration_ms,
+                    error_summary="autonomous run interrupted",
+                )
+            except TimeoutError:
+                duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
+                result = RunResult(
+                    run_id=req.run_id,
+                    runner_id=self._runner_id,
+                    status="timed_out",
+                    executor_id=req.executor_id,
+                    started_at=started_at,
+                    ended_at=utc_now_iso(),
+                    duration_ms=duration_ms,
+                    error_kind="timeout",
+                    error_summary=f"autonomous run timed out after {req.timeout_seconds}s",
+                )
+            except Exception as exc:  # noqa: BLE001
+                duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
+                result = RunResult(
+                    run_id=req.run_id,
+                    runner_id=self._runner_id,
+                    status="failed",
+                    executor_id=req.executor_id,
+                    started_at=started_at,
+                    ended_at=utc_now_iso(),
+                    duration_ms=duration_ms,
+                    error_kind="crash",
+                    error_summary=f"{type(exc).__name__}: {exc}",
+                )
+            finally:
+                # N1-A: Always release the node slot immediately on Emit, Suspend, Silent, or failure.
+                self._active_slots = max(0, self._active_slots - 1)
+                self._active_runs.pop(req.run_id, None)
+                if not req.readonly:
+                    self._busy_workspaces.remove(key)
+                    logging.getLogger(__name__).info("workspace_lease released run=%s key=%s", req.run_id, key)
+                elif reads_workspace:
+                    self._workspace_readers[key] -= 1
+                    if not self._workspace_readers[key]:
+                        del self._workspace_readers[key]
+
+            self._worktrees.save_receipt(ident, result)
+            self._completed_runs[req.run_id] = result
+            if not fut.done():
+                fut.set_result(result)
+
+        def settled(task: asyncio.Task[None]) -> None:
+            # drive() sets the result on every path; anything it raised must still answer the callers.
+            if not fut.done():
+                raised = None if task.cancelled() else task.exception()
+                fut.set_exception(raised or RuntimeError(f"autonomous run {req.run_id} ended without a result"))
+
+        # The Run belongs to this node, not to the connection that sent it: a caller that goes away (the control host
+        # restarts or its connection drops) stops waiting, and the Run goes on. The same request sent again joins it.
+        active.task = relay_loop.create_task(drive())
+        active.task.add_done_callback(settled)
+        return await asyncio.shield(fut)
 
     def _refused(self, req: RunRequest, started_at: str, started_mono: float, reason: str,
                  *, error_kind: ErrorKind = "config_error") -> RunResult:

@@ -396,6 +396,7 @@ async def serve(config: AutonomousNodeServiceConfig, token: str, stop: asyncio.E
     finally:
         stopping.cancel()
         await agent.stop()
+        await daemon.stop_runs()
         daemon.close()
         db.close()
         _log.info("autonomous node %s stopped", config.runner_id)

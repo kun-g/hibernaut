@@ -49,8 +49,11 @@ CLOSEOUT_SOURCE = "agent:closeout"
 QUESTION_SOURCE = "agent:development_question"
 ADVICE_SOURCE = "agent:development_answer"
 PR_WAKE_SOURCE = "agent:pr_update"
+# The note the autonomous bridge adds for a node when a task this host ran moves there; its "branch" picks the
+# branch the node's worktree goes on from.
+HANDOVER_SOURCE = "hb:handover"
 INTERNAL_SOURCES = frozenset({FORWARD_SOURCE, RETURN_SOURCE, RETURN_CANCELLED_SOURCE, CLOSE_SOURCE, CLOSEOUT_SOURCE,
-                              QUESTION_SOURCE, ADVICE_SOURCE, PR_WAKE_SOURCE})
+                              QUESTION_SOURCE, ADVICE_SOURCE, PR_WAKE_SOURCE, HANDOVER_SOURCE})
 MCP_APPROVAL_SOURCE = "mcp:approval"
 NODE_RECEIPT_REQUEST = "node_receipt"
 
