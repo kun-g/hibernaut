@@ -95,19 +95,37 @@ def _is_rule(line: str) -> bool:
     return _RULE.match(_MD_ESCAPE.sub(r"\1", line)) is not None
 
 
+def _metadata_source(line: str) -> str:
+    return _ATX_PREFIX.sub("", line.lstrip())
+
+
 def _metadata_text(line: str) -> str:
     # Google's Markdown export turns metadata lines into headings and escapes punctuation such as executor\_id.
-    return _MD_ESCAPE.sub(r"\1", _ATX_PREFIX.sub("", line.strip()).rstrip("#").strip())
+    return _MD_ESCAPE.sub(r"\1", _metadata_source(line).rstrip().rstrip("#").rstrip())
 
 
-def _split_known_keys(text: str, dropped: list[str], *, unclosed: bool = False) -> dict[str, str] | None:
+def _body_suffix(line: str, offset: int) -> str:
+    # The split point is in unescaped metadata, but the body must keep its original Markdown.
+    source = _metadata_source(line)
+    for escape in _MD_ESCAPE.finditer(source):
+        if escape.start() >= offset:
+            break
+        offset += 1
+    return source[offset:].lstrip()
+
+
+def _split_known_keys(text: str, dropped: list[str], *, unclosed: bool = False) -> tuple[dict[str, str], int | None]:
     field = _JOINED_KEY.match(text)
     if field is None or (field.group(2) and not unclosed):
-        return None
+        return {}, None
     pairs: dict[str, str] = {}
     unknown: list[str] = []
     while field is not None:
         known = field.group(1)
+        if not known and unclosed and pairs:
+            dropped.extend(unknown)
+            dropped.append(field.group(2))
+            return pairs, field.end()
         start = field.end()
         while start < len(text) and text[start].isspace():
             start += 1
@@ -131,10 +149,9 @@ def _split_known_keys(text: str, dropped: list[str], *, unclosed: bool = False) 
             unknown.append(field.group(2))
         field = nxt
     # An unknown-only line in an unclosed block belongs to the body, including its keys.
-    if not pairs:
-        return None
-    dropped.extend(unknown)
-    return pairs
+    if pairs:
+        dropped.extend(unknown)
+    return pairs, None
 
 
 def parse_task_markdown(raw_text: str, dropped: list[str] | None = None) -> tuple[dict[str, str], str]:
@@ -171,8 +188,8 @@ def parse_task_markdown(raw_text: str, dropped: list[str] | None = None) -> tupl
             content = _metadata_text(line)
             if not content or block_list.take(content):
                 continue
-            known = _split_known_keys(content, dropped)
-            if known is not None:
+            known, _ = _split_known_keys(content, dropped)
+            if known:
                 meta.update(known)
             elif not line.strip().startswith("#") and (match := _ANY_KEY_LINE.match(content)):
                 meta[match.group(1)] = _unquote(match.group(2))
@@ -188,10 +205,14 @@ def parse_task_markdown(raw_text: str, dropped: list[str] | None = None) -> tupl
         if block_list.take(content):
             body_from = idx + 1
             continue
-        known = _split_known_keys(content, dropped, unclosed=True)
-        if known is None:
+        known, body_at = _split_known_keys(content, dropped, unclosed=True)
+        if not known:
             break
         meta.update(known)
+        if body_at is not None:
+            lines[idx] = _body_suffix(lines[idx], body_at)
+            body_from = idx
+            break
         block_list.after_key_line(content)
         body_from = idx + 1
     block_list.flush()
