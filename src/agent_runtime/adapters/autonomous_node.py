@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import sqlite3
@@ -609,7 +610,16 @@ class AutonomousNodeDaemon:
                 try:
                     if interrupted.is_set():
                         task.cancel()
-                    return await asyncio.wait_for(task, timeout=req.timeout_seconds)
+                    done, _ = await asyncio.wait({task}, timeout=req.timeout_seconds)
+                    if done:
+                        return task.result()
+                    # Interrupted before cancelled: work the executor runs in threads (a delivery's checks) stops
+                    # at its next check of caps.is_interrupted instead of holding the slot past the limit.
+                    interrupted.set()
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await task
+                    raise TimeoutError
                 finally:
                     active.cancel_fn = None
 

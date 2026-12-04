@@ -1,0 +1,49 @@
+# 12-04 (MBP, pr-228): the delivery's pytest ran on for 111 s after the autonomous Run's time limit, because a check
+# was waited for to the end. A running check stops as soon as the delivery is stopped, and at its own time limit,
+# with the processes it started.
+import os
+import threading
+import time
+
+from agent_runtime.adapters.delivery import DeliveryInterrupted
+from tests.support.fakes import InMemoryPermission
+from tests.support.pr_delivery import DeliveryCase
+
+
+def _gone(pid: int) -> bool:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+class TestDeliveryCheckStops(DeliveryCase):
+    def _slow_check(self) -> tuple[tuple[str, ...], ...]:
+        self.worker = self.root / "worker.pid"
+        return (("/bin/sh", "-c", f'sleep 60 & echo $! > "{self.worker}"; wait'),)
+
+    def test_a_stopped_delivery_stops_its_running_check(self):
+        wt = self.task("task-a", {"calc.py": "def divide(a, b):\n    return a / b\n"})
+        stop = threading.Event()
+        threading.Timer(0.5, stop.set).start()
+        started = time.monotonic()
+        with self.assertRaises(DeliveryInterrupted):
+            self.delivery(checks=self._slow_check()).deliver(self.request(wt), permissions=InMemoryPermission(),
+                                                            is_interrupted=stop.is_set)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertTrue(_gone(int(self.worker.read_text())))
+        self.assertEqual(self.gh_state().get("prs", []), [])
+
+    def test_a_check_past_its_time_limit_fails_with_its_processes_stopped(self):
+        wt = self.task("task-b", {"calc.py": "def divide(a, b):\n    return a / b\n"})
+        started = time.monotonic()
+        rec = self.delivery(checks=self._slow_check(), check_timeout_seconds=1).deliver(
+            self.request(wt), permissions=InMemoryPermission())
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual([c["exit_code"] for c in rec.checks], [124])
+        self.assertIn("timed out after 1s", rec.problem)
+        self.assertTrue(_gone(int(self.worker.read_text())))
