@@ -1,5 +1,5 @@
-# follow_origin brings a project's main checkout to origin's default branch when nothing local is in the way, and
-# otherwise leaves it and says why; a role written as data gets the same before its turn.
+# A read-only run in a project's main checkout first brings it to origin's default branch when nothing local is in the
+# way and no other run is reading it, and otherwise leaves it and says why; a role written as data gets the same.
 from __future__ import annotations
 
 import asyncio
@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_runtime.adapters.executor_cli.checkout_follow import follow_origin
+from agent_runtime.adapters.executor_cli.checkout_follow import reading
 from agent_runtime.adapters.executor_cli.role_executor import RoleExecutor
 from agent_runtime.app.config import parse_config
 from agent_runtime.app.main import permission_scope
@@ -29,6 +29,14 @@ def commit(repo: Path, rules: str) -> None:
     (repo / "AGENTS.md").write_text(rules)
     git(repo, "add", "AGENTS.md")
     git(repo, "commit", "-qm", rules.strip())
+
+
+def follow_origin(checkout: Path) -> str:
+    async def turn() -> str:
+        async with reading(checkout) as note:
+            return note
+
+    return asyncio.run(turn())
 
 
 @pytest.fixture
@@ -70,7 +78,7 @@ def test_local_work_is_left_where_it_is_and_named(behind: tuple[Path, Path], loc
     before = git(checkout, "rev-parse", "HEAD")
     files = {p.name: p.read_text() for p in checkout.iterdir() if p.is_file()}
     note = follow_origin(checkout)
-    assert reason in note and "git show origin/main:AGENTS.md" in note
+    assert reason in note and "1 commits behind origin/main" in note
     assert git(checkout, "rev-parse", "HEAD") == before
     assert {p.name: p.read_text() for p in checkout.iterdir() if p.is_file()} == files
     # The fetch still ran, so origin's rules are there to read.
@@ -82,8 +90,62 @@ def test_an_unreachable_origin_still_moves_to_what_was_fetched_and_is_named(behi
     git(checkout, "fetch", "-q", "origin")
     git(checkout, "remote", "set-url", "origin", str(origin.parent / "gone"))
     note = follow_origin(checkout)
-    assert "origin could not be reached" in note and "at the commit of origin/main" in note
+    assert "origin could not be reached (git ls-remote exited 128), so origin/main is as last fetched" in note
+    assert "at the commit of origin/main" in note
+    # What git said (a remote or credential helper writes it) stays out of the prompt.
+    assert "gone" not in note and "fatal" not in note
     assert (checkout / "AGENTS.md").read_text() == NEW
+
+
+def test_a_run_started_while_another_reads_the_checkout_does_not_move_it(behind: tuple[Path, Path]) -> None:
+    origin, checkout = behind
+    first = git(checkout, "rev-parse", "HEAD")
+
+    async def two_runs() -> tuple[str, str]:
+        async with reading(checkout) as earlier:
+            assert git(checkout, "rev-parse", "HEAD") == git(origin, "rev-parse", "HEAD")
+            commit(origin, "newer rules\n")
+            async with reading(checkout) as later:
+                assert (checkout / "AGENTS.md").read_text() == NEW
+                return earlier, later
+
+    earlier, later = asyncio.run(two_runs())
+    assert first != git(checkout, "rev-parse", "HEAD")
+    assert earlier == "" and "another run is reading it" in later and "1 commits behind origin/main" in later
+    # Once both ended, the next run moves it.
+    assert follow_origin(checkout) == "" and (checkout / "AGENTS.md").read_text() == "newer rules\n"
+
+
+def test_a_changed_default_branch_on_origin_is_followed(behind: tuple[Path, Path]) -> None:
+    origin, checkout = behind
+    git(origin, "switch", "-q", "-c", "trunk")
+    commit(origin, "trunk rules\n")
+    note = follow_origin(checkout)
+    assert "it is on branch main, not trunk" in note and "origin/trunk" in note
+    assert (checkout / "AGENTS.md").read_text() == OLD
+    git(checkout, "switch", "-q", "-c", "trunk", "origin/trunk")
+    assert follow_origin(checkout) == ""
+
+
+def test_a_checkout_inside_a_bigger_repository_is_not_moved(behind: tuple[Path, Path]) -> None:
+    _, checkout = behind
+    (checkout / "sub").mkdir()
+    (checkout / "sub" / "keep").write_text("x\n")
+    git(checkout, "add", "sub")
+    git(checkout, "commit", "-qm", "sub")
+    before = git(checkout, "rev-parse", "HEAD")
+    note = follow_origin(checkout / "sub")
+    assert "is a directory inside the repository" in note
+    assert git(checkout, "rev-parse", "HEAD") == before
+
+
+def test_local_commits_alone_are_named_as_ahead(behind: tuple[Path, Path]) -> None:
+    origin, checkout = behind
+    git(checkout, "pull", "-q", "--ff-only")
+    commit(checkout, "a local commit\n")
+    note = follow_origin(checkout)
+    assert "it has 1 commits that are not on origin/main" in note and "with everything origin/main has" in note
+    assert git(checkout, "rev-parse", "HEAD~1") == git(origin, "rev-parse", "HEAD")
 
 
 def test_without_origin_there_is_nothing_to_follow(tmp_path: Path) -> None:

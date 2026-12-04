@@ -5,12 +5,13 @@ import hashlib
 import json
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
 from agent_runtime.adapters.executor_cli import steward_mcp
-from agent_runtime.adapters.executor_cli.checkout_follow import follow_origin
+from agent_runtime.adapters.executor_cli.checkout_follow import reading
 from agent_runtime.adapters.executor_cli.claude_code import (
     ClaudeCodeError,
     ClaudeCodeProfile,
@@ -606,15 +607,23 @@ class StewardExecutor:
     async def _converse(
         self, native: str | None, prompt: str, caps: RunCapabilities, tools: StewardTools
     ) -> dict[str, Any]:
-        p = self._profile
         if self._branch:
             await asyncio.to_thread(_check_branch, tools.checkout, self._branch)
-        scope = self._scope
-        # Claude Code loads the project's AGENTS.md from the main checkout it starts in, so that comes up to date first.
-        stale = await asyncio.to_thread(follow_origin, tools.checkout) if scope is None and not self._workdir else ""
         terminal = self._terminal
         if isinstance(terminal, TerminalUnavailable):
             raise _NotRun(f"it needs an Orca terminal, but {terminal.reason}")
+        # Claude Code loads the project's AGENTS.md from the main checkout it starts in, so that comes up to date first,
+        # and stays put until the turn ends.
+        follows = self._scope is None and not self._workdir
+        async with reading(tools.checkout) if follows else nullcontext("") as stale:
+            return await self._turn(native, prompt, caps, tools, terminal, stale)
+
+    async def _turn(
+        self, native: str | None, prompt: str, caps: RunCapabilities, tools: StewardTools,
+        terminal: OrcaCommandTerminal, stale: str,
+    ) -> dict[str, Any]:
+        p = self._profile
+        scope = self._scope
         rendered = self._manifest() if scope is None else scope.manifest(tools.inbox_id)
         manifest = f"# Routing manifest\nRendered from the running configuration for this turn.\n\n{rendered}"
         if scope is None:
@@ -643,7 +652,9 @@ class StewardExecutor:
         if scope is None and not tools.advisory and not tools.look_around:
             parts.append(open_tasks_prompt(self._open_tasks()))
         if stale:
-            parts.append(f"## Main checkout\n{stale}")
+            parts.append(f"## Main checkout\n{stale} Read the project's current files from that origin branch with "
+                         "the git tool (show <branch>:<path>, AGENTS.md first) and say so in your reply so a person can "
+                         "look at the checkout.")
         async with tools.serve() as socket_path:
             server = {"command": sys.executable, "args": [*_launcher_args(), socket_path]}
             role_args = (
