@@ -386,10 +386,6 @@ class OrcaWorktreeManager:
         local = self._commit(primary, f"refs/heads/{branch}")
         if not remote and not local:
             return None
-        if local and remote and local != remote and self._runner(
-                ["git", "merge-base", "--is-ancestor", local, remote], primary).returncode == 0:
-            # Only a fast-forward: commits the local branch has beyond origin stay, and the push reports a divergence.
-            self._runner(["git", "update-ref", f"refs/heads/{branch}", remote, local], primary)
         base_dir = self._worktree_base_dir if self._worktree_base_dir is not None else primary.parent
         with _NAMING_LOCK:
             if existing is None:
@@ -403,6 +399,11 @@ class OrcaWorktreeManager:
             else:
                 workdir = Path(existing.workdir)
             self._claim(key, primary, inbox_id, branch, workdir, existing)
+            if local and remote and local != remote and self._runner(
+                    ["git", "merge-base", "--is-ancestor", local, remote], primary).returncode == 0:
+                # Only once claimed, and only a fast-forward: commits the local branch has beyond origin stay, and
+                # the push reports a divergence.
+                self._runner(["git", "update-ref", f"refs/heads/{branch}", remote, local], primary)
         reported = None
         if not local and self._backend == "orca":
             made, reported = self._create_via_orca(primary=primary, dir_name=workdir.name, base_commit=remote,
@@ -424,7 +425,10 @@ class OrcaWorktreeManager:
         actual = self._worktree_path(self._registered_worktrees(primary), primary, branch)
         if reported is not None and reported != actual:
             raise RuntimeError(f"Orca returned {reported} for {branch!r}, Git registered {actual}")
-        self._store.mark_ready(key, workdir=str(actual), branch=branch)
+        with _NAMING_LOCK:
+            # Orca chooses the path itself: it may not be the one claimed.
+            self._unclaimed(key, primary, branch, actual)
+            self._store.mark_ready(key, workdir=str(actual), branch=branch)
         if self._backend == "orca" and self._create_terminal:
             self._runner(["orca", "terminal", "create", "--workdir", str(actual)], primary)
         return actual

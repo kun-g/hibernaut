@@ -1042,8 +1042,10 @@ class SDEExecutor:
         if named is not None:
             self._delivery.continue_pr(key, branch=named[0], pr_url=named[1])
             return named
-        if self._worktrees.workspace_record(key) is not None:
+        record = self._worktrees.workspace_record(key)
+        if record is not None and record.status == "ready":
             return None
+        # No workspace, or one whose creation did not finish: made again from the PR's branch, not the base.
         return self._delivery.open_pr_of(key)
 
     def _continue_delivery(self, inbox_id: str, work_key: str, continued: tuple[str, str], requirements: str) -> str:

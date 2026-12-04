@@ -50,3 +50,5 @@ class TestDeliveryOnAnExistingPR(DeliveryCase):
         second = self._next_task_on_the_branch(wt, "and the second screen")
         self.assertIn("PR #1 of hb/task-a was closed without merging", second.problem)
         self.assertEqual(self.gh_state()["prs"][1]["body"], "theirs")
+        # Nothing was pushed: the branch, which #2 shows too, stays where the first delivery left it.
+        self.assertNotIn("next message", git(self.bare, "log", "--format=%s", "hb/task-a"))
