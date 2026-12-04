@@ -148,6 +148,8 @@ class RunnerRelayHub:
         self._conns: dict[str, _RunnerConn] = {}
         self._local_daemons: dict[str, tuple[int, RelayDaemonPort]] = {}
         self._run_to_runner: dict[str, str] = {}
+        # Runs a node has accepted, by run_id: runner_of() names a node only once it took the Run, not one tried first.
+        self._accepted: dict[str, str] = {}
         # Connection epoch each in-flight run was submitted on; a run belongs to that connection only.
         self._run_epoch: dict[str, int] = {}
         self._pending_ack: dict[str, asyncio.Future[dict[str, Any]]] = {}
@@ -237,8 +239,17 @@ class RunnerRelayHub:
         return online[0].capabilities
 
     def runner_of(self, run_id: str) -> str | None:
-        # The node a Run in flight was sent to, once it is sent.
-        return self._run_to_runner.get(run_id)
+        # The node that accepted a Run in flight; None before it did (another node may still take it after a refusal).
+        return self._accepted.get(run_id)
+
+    async def wait_online(self, runner_id: str, timeout: float) -> bool:
+        # True once the node is connected; False after timeout.
+        deadline = asyncio.get_running_loop().time() + timeout
+        while runner_id not in self._conns and runner_id not in self._local_daemons:
+            if asyncio.get_running_loop().time() >= deadline:
+                return False
+            await asyncio.sleep(0.05)
+        return True
 
     def keeps_runs(self, runner_id: str) -> bool:
         # A node in this process stops with it; a remote one says whether its Runs outlive the connection.
@@ -306,11 +317,15 @@ class RunnerRelayHub:
             runner_id, res_fut = await self._dispatch(req, caller_id, rejoin)
         finally:
             self._leave_dispatch_gate(req, gate)
+        self._accepted[req.run_id] = runner_id
         try:
             return await res_fut
         finally:
             self._forget_run(req.run_id)
-            self._registry.release_slot(runner_id)
+            self._accepted.pop(req.run_id, None)
+            if rejoin is None:
+                # A rejoined Run took no slot here: the node counted it in its hello, and the next heartbeat corrects it.
+                self._registry.release_slot(runner_id)
             if runner_id in self._local_daemons:
                 self.refresh_local_node(runner_id)
             if self.on_run_finished is not None and not req.remote_readonly_ok:

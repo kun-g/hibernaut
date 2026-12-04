@@ -316,6 +316,7 @@ class _ActiveAutonomousRun:
     permissions: _RelayPermissionProxy
     cancel_fn: Callable[[], None] | None = None
     task: asyncio.Task[None] | None = None
+    started: bool = False
 
     def cancel(self) -> None:
         if not self.interrupted.is_set():
@@ -448,6 +449,9 @@ class AutonomousNodeDaemon:
 
     async def stop_runs(self) -> None:
         # The node is stopping: Runs no longer end with their connection, so they are interrupted here and recorded.
+        # A task cancelled before its first step would skip drive()'s cleanup: the slot and the waiters' answer.
+        while any(not active.started for active in self._active_runs.values()):
+            await asyncio.sleep(0)
         tasks = [active.task for active in self._active_runs.values() if active.task is not None]
         for task in tasks:
             task.cancel()
@@ -593,6 +597,7 @@ class AutonomousNodeDaemon:
         )
 
         async def drive() -> None:
+            active.started = True
             async def _execute() -> RunOutcome:
                 notice_run_id.set(req.run_id)
                 loop = asyncio.get_running_loop()

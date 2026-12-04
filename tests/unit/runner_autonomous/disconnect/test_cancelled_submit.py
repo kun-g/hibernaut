@@ -79,3 +79,23 @@ def test_stopping_the_node_interrupts_its_runs_before_releasing_the_slot():
             node.close()
 
     asyncio.run(run())
+
+
+def test_stopping_the_node_right_after_a_submit_still_frees_the_slot_and_answers():
+    async def run():
+        class Executor:
+            async def execute(self, events, session, caps):
+                await asyncio.Event().wait()
+
+        node = AutonomousNodeDaemon(runner_id="test", max_concurrent=1, executors_by_project={"demo": {"sde": Executor()}})
+        try:
+            submit = asyncio.create_task(node.run(_request("run_early")))
+            while not node.knows_run("run_early"):
+                await asyncio.sleep(0)
+            await node.stop_runs()
+            assert (await asyncio.wait_for(submit, 3)).status == "interrupted"
+            assert node.capabilities_sync().slots.available == 1
+        finally:
+            node.close()
+
+    asyncio.run(run())

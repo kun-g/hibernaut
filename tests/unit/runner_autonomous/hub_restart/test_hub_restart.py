@@ -109,6 +109,22 @@ class TestHubRestartRejoinsNodeRuns(HubRestartCase):
         self.assertEqual(self.status(evt), "done")
         self.assertEqual(self.executor.launches, 1)
 
+    async def test_the_next_process_waits_for_the_node_to_reconnect(self):
+        await self.start_node()
+        evt = await self.stop_old_process()
+        await self.hub.stop()
+        # The new process resumes before the node is back.
+        self.hub = RunnerRelayHub(shared_token="t", affinity=self.affinity)
+        resumed = asyncio.create_task(self.worker("new", {"sde": self.bridge()}).process_inbox(INBOX))
+        await asyncio.sleep(0.3)
+        self.assertFalse(resumed.done())
+        await self.hub.start(self.host, self.port)
+        self.executor.finish.set()
+        await asyncio.wait_for(resumed, 10)
+        self.assertEqual(self.messages(), ["node result"])
+        self.assertEqual(self.status(evt), "done")
+        self.assertEqual(self.executor.launches, 1)
+
 
 class TestOldNodeIsWaitedFor(HubRestartCase):
     async def test_a_node_that_does_not_keep_runs_is_waited_for(self):

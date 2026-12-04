@@ -54,6 +54,8 @@ HANDOVER_SOURCE = "hb:handover"
 _DEFAULT_NODE_WAIT_RETRY_SECONDS = 300
 # state.json in the run directory of a Run sent to a node that keeps Runs: its request and that node.
 _STATE_FORMAT = 1
+# How long a restarted control host waits for the node of a detached Run to reconnect before it waits by timer.
+_REJOIN_WAIT_SECONDS = 60.0
 
 
 def _sent_run(data: Mapping[str, Any] | None) -> tuple[RunRequest, str] | None:
@@ -153,6 +155,7 @@ class AutonomousRunnerBridge:
         legacy: PreviousOwner | None = None,
         thin: Any = None,
         delivery: DeliveryConfig | Literal["node"] | None = "node",
+        rejoin_wait_seconds: float = _REJOIN_WAIT_SECONDS,
     ) -> None:
         self._runner = runner
         self._executor_id = executor_id
@@ -173,6 +176,7 @@ class AutonomousRunnerBridge:
         # The project's delivery here, sent with every Run: the node delivers by it, not by its own configuration.
         self._delivery: DeliveryConfig | Literal["node"] | None = delivery
         self._spent: set[str] = set()
+        self._rejoin_wait = rejoin_wait_seconds
 
     @property
     def executor_id(self) -> str:
@@ -205,7 +209,9 @@ class AutonomousRunnerBridge:
         # A stopped process left this Run on a node that keeps Runs: the same request goes to that node again, which
         # joins the Run or answers with its result. Without a recorded request it never reached such a node and
         # starts over.
-        data, _ = await asyncio.to_thread(read_state, run.run_dir, _STATE_FORMAT)
+        # Read without an await: an interrupt that came in while this process was away must reach the Run on the node
+        # (follow_run interrupts it there), not cancel this before it rejoins.
+        data, _ = read_state(run.run_dir, _STATE_FORMAT)
         return await self._execute(events, session, caps, run, _sent_run(data))
 
     async def _execute(
@@ -340,7 +346,9 @@ class AutonomousRunnerBridge:
 
         policy = ToolPolicy(permissions=caps.permissions, spent=self._spent)
 
-        if checkpoint and checkpoint.deferred_key and pending_req_id:
+        # An approval goes with the submission it answers. A Run rejoined after a restart may already have used it, and
+        # the spent ones are not kept across processes, so a repeated call is asked again instead of allowed twice.
+        if checkpoint and checkpoint.deferred_key and pending_req_id and sent_before is None:
             answers = _answers(forward_events, pending_req_id)
             if answers:
                 if all(e.payload.get("approved") is True for e in answers):
@@ -394,7 +402,10 @@ class AutonomousRunnerBridge:
             runner_id = hub.runner_of(req.run_id)
             if runner_id is None or not hub.keeps_runs(runner_id):
                 return None
-            write_state(run.run_dir, {"format": _STATE_FORMAT, "request": req.to_dict(), "runner_id": runner_id})
+            try:
+                write_state(run.run_dir, {"format": _STATE_FORMAT, "request": req.to_dict(), "runner_id": runner_id})
+            except OSError:
+                return None  # Nothing recorded for the next process, so a stop waits for this Run as before.
             return run
 
         stop = asyncio.Event()
@@ -405,6 +416,10 @@ class AutonomousRunnerBridge:
             nonlocal interrupted
             if hub is None:
                 raise ValueError("rejoining an autonomous run needs the relay hub")
+            if run is not None:
+                # Right after a restart the node may not have reconnected yet; its Run's tool calls wait for this.
+                with run.detachable():
+                    await hub.wait_online(runner_id, self._rejoin_wait)
             task = asyncio.create_task(hub.run(req, authorizer=policy.authorize, rejoin=runner_id))
             interrupted = await follow_run((self._runner,), task, req.run_id, caps, stop, self._poll, park=park)
             return task.result()
