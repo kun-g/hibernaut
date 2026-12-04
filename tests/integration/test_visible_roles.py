@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -384,11 +385,11 @@ class TestVisibleRolesThroughEvents(unittest.TestCase):
                 conn.close()
 
         def outbox():
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn:
                 return [row[0] for row in conn.execute("SELECT content FROM outbox ORDER BY seq")]
 
         def sessions():
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn:
                 return {row[0]: row[1:] for row in conn.execute(
                     "SELECT correlation_key, executor_id, executor_session_id, session_id FROM sessions")}
 
@@ -446,7 +447,7 @@ class TestVisibleRolesThroughEvents(unittest.TestCase):
                 self.assertIn(f"Orca terminal: {handles[0]} (Claude Code session {sde_native})", delivered)
                 self.assertIn(f"Orca terminal: {handles[1]}", delivered)
                 self.assertIn(f"Orca terminal: {handles[2]} (Claude Code session {rev_native})", standalone)
-                with sqlite3.connect(db_path) as conn:
+                with closing(sqlite3.connect(db_path)) as conn:
                     bound = conn.execute("SELECT handle, native_session_id FROM terminal_bindings WHERE session_id = ?",
                                          (sde_session,)).fetchone()
                 self.assertEqual(bound, (handles[0], sde_native))
