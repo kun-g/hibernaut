@@ -772,6 +772,24 @@ class PRDelivery:
     def record(self, work_key: str) -> DeliveryRecord:
         return DeliveryRecord.from_dict(self._store.get(work_key))
 
+    def continue_pr(self, work_key: str, *, branch: str, pr_url: str) -> None:
+        # A task that moved here with its PR open starts its record with that PR, unless it has one already.
+        rec = self.record(work_key)
+        number = pr_url.rstrip("/").rsplit("/", 1)[-1]
+        if rec.pr_number or not number.isdigit():
+            return
+        # Only the PR's identity: nothing has been pushed from here yet, so the state stays as it is.
+        rec.branch, rec.pr_number, rec.pr_url = branch, int(number), pr_url
+        rec.history.append(f"continues PR #{number} of {branch}")
+        self._store.save(work_key, rec.to_dict())
+
+    def open_pr_of(self, work_key: str) -> tuple[str, str] | None:
+        # (branch, URL) of the PR this delivery goes on with: recorded, neither merged nor abandoned.
+        rec = self.record(work_key)
+        if rec.pr_number and rec.pr_url and rec.branch and rec.state not in ("merged", "abandoned"):
+            return rec.branch, rec.pr_url
+        return None
+
     def add_history(self, work_key: str, line: str) -> None:
         rec = self.record(work_key)
         rec.history.append(line)
@@ -936,6 +954,7 @@ class PRDelivery:
                 raise _Problem("worktree HEAD changed while waiting for the PR", "等待 PR 时工作区提交已变化")
         else:
             rec.wait_id, rec.base_moves = "", 0
+            self._refuse_closed(req, rec)
             self._prepare(req, rec, is_interrupted)
             self._push(req, rec, exact=exact, vet=vet)
             self._open_pr(req, rec)
@@ -1511,6 +1530,25 @@ class PRDelivery:
         # Checked before preparing: once the pushed head is merged, merging the base back in would bump again.
         return self._adopt_merged(rec, self._list_prs(req.workdir, rec.branch), rec.pushed_sha)
 
+    def _refuse_closed(self, req: DeliveryRequest, rec: DeliveryRecord) -> None:
+        # Before anything is pushed: the branch may carry another PR too, which a push would change.
+        if not rec.pr_number or rec.state == "merged":
+            return
+        view = self._gh(req.workdir, "pr", "view", str(rec.pr_number), "--json", "state")
+        try:
+            state = cast(dict[str, Any], json.loads(view.stdout)).get("state")
+        except (json.JSONDecodeError, TypeError, AttributeError):
+            state = None
+        if state == "CLOSED":
+            raise self._closed(rec)
+
+    @staticmethod
+    def _closed(rec: DeliveryRecord) -> _Problem:
+        # A person closed this delivery's PR without merging it; another one on the branch is not ours to change.
+        return _Problem(f"PR #{rec.pr_number} of {rec.branch} was closed without merging, so no new PR was opened; "
+                        "reopen it and approve to retry, or abandon the delivery",
+                        f"本任务的 PR #{rec.pr_number} 已被关闭，没有再开新 PR")
+
     def _open_pr(self, req: DeliveryRequest, rec: DeliveryRecord) -> None:
         cwd = req.workdir
         if req.session_id and self._config.auto_merge:
@@ -1524,14 +1562,22 @@ class PRDelivery:
         prs = self._list_prs(cwd, rec.branch)
         if self._adopt_merged(rec, prs, rec.head_sha):
             return
-        title, body = self._title(req), self._body(req, rec)
+        body = self._body(req, rec)
+        recorded = next((p for p in prs if rec.pr_number and int(p["number"]) == rec.pr_number), None)
+        if recorded is not None and recorded.get("state") == "CLOSED":
+            raise self._closed(rec)
         existing = next((p for p in prs if p.get("state") == "OPEN"), None)
         if existing is not None:
+            found = rec.pr_number != int(existing["number"])
             rec.pr_number, rec.pr_url = int(existing["number"]), str(existing["url"])
             rec.state = "pr_open"
             self._store.save(req.work_key, rec.to_dict())
-            self._gh(cwd, "pr", "edit", str(rec.pr_number), "--title", title, "--body", body)
+            # The PR keeps its title: a later task on its branch (the next message of the same work) is not its name.
+            self._gh(cwd, "pr", "edit", str(rec.pr_number), "--body", body)
+            if found:
+                rec.history.append(f"PR #{rec.pr_number} updated")
             return
+        title = self._title(req)
         proc = self._gh(cwd, "pr", "create", "--base", self._config.base_branch, "--head", rec.branch,
                         "--title", title, "--body", body)
         url = next((line.strip() for line in reversed(proc.stdout.splitlines()) if line.strip()), "")

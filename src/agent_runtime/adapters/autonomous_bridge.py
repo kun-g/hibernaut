@@ -9,6 +9,7 @@ from agent_runtime.adapters.autonomous_protocol import (
     AUTONOMOUS_ENVELOPE_KEY,
     AUTONOMOUS_OUTCOME_KEY,
     AutonomousCheckpoint,
+    Handover,
     deserialize_outcome,
     pack_envelope,
 )
@@ -24,6 +25,7 @@ from agent_runtime.adapters.runner_bridge import (
     submit_waiting,
 )
 from agent_runtime.core.models import (
+    HANDOVER_SOURCE,
     MCP_APPROVAL_SOURCE,
     NODE_RECEIPT_REQUEST,
     Emit,
@@ -50,7 +52,6 @@ from runner.registry import AffinityBusyError, NoEligibleRunnerError, NodeAffini
 from runner.transport.relay_hub import RunnerConnectionLostError, RunnerRelayHub
 
 _DEFAULT_NAMESPACE = "hb"
-HANDOVER_SOURCE = "hb:handover"
 _DEFAULT_NODE_WAIT_RETRY_SECONDS = 300
 # state.json in the run directory of a Run sent to a node that keeps Runs: its request and that node.
 _STATE_FORMAT = 1
@@ -107,8 +108,9 @@ def _answers(events: Sequence[Event], request_id: str | None) -> list[Event]:
 class PreviousOwner(Protocol):
     def owns_checkpoint(self, checkpoint: str | None) -> bool: ...
     def previous_owner(self, session: SessionRef, thin: Any) -> ExecutorPort: ...
-    # What a node needs to know about a finished task this host's session ran: where its work was.
-    def handover(self, session: SessionRef) -> str: ...
+    # What a node needs to know about a finished task this host's session ran: where its work was, and the branch
+    # of its open PR, which the node's worktree goes on from.
+    def handover(self, session: SessionRef) -> Handover: ...
 
 
 def _brings_a_task(events: Sequence[Event]) -> bool:
@@ -117,7 +119,7 @@ def _brings_a_task(events: Sequence[Event]) -> bool:
                for e in target_events(events) for k in ("requirements", "text", "title", "body"))
 
 
-def _handover_event(events: Sequence[Event], session: SessionRef, executor_id: str, details: str) -> Event:
+def _handover_event(events: Sequence[Event], session: SessionRef, executor_id: str, details: Handover) -> Event:
     lines = [
         "## Moved from the control host",
         f"This task began in a {executor_id} session on the control host"
@@ -126,12 +128,14 @@ def _handover_event(events: Sequence[Event], session: SessionRef, executor_id: s
         "conversation did not come along. If the message refers to something you cannot see, say so in your reply "
         "rather than guess.",
     ]
-    if details:
-        lines.append(details)
+    if details.text:
+        lines.append(details.text)
     first = events[0]
+    payload: dict[str, Any] = {"text": "\n\n".join(lines)}
+    if details.branch and details.pr_url:
+        payload.update(branch=details.branch, pr_url=details.pr_url)
     return Event(inbox_id=first.inbox_id, source=HANDOVER_SOURCE, external_id=f"handover:{session.session_id}",
-                 payload={"text": "\n\n".join(lines)}, session_id=session.session_id,
-                 correlation_key=first.correlation_key)
+                 payload=payload, session_id=session.session_id, correlation_key=first.correlation_key)
 
 
 class AutonomousRunnerBridge:
@@ -249,7 +253,7 @@ class AutonomousRunnerBridge:
                 # A finished task this host ran before the executor moved to nodes: the host no longer runs it, so
                 # the next message goes on in a new session on a node, told what the old one left behind.
                 if _brings_a_task(events):
-                    details = self._legacy.handover(session) if self._legacy is not None else ""
+                    details = self._legacy.handover(session) if self._legacy is not None else Handover("")
                     handover = _handover_event(events, session, self._executor_id, details)
                 # A no-op event (a bare comment) leaves the host's ID in place, so the handover still comes with
                 # the first message that brings work.
@@ -515,6 +519,10 @@ class AutonomousRunnerBridge:
         # session ID is not kept in its place (the worker keeps the stored one when given None).
         owned_native = (f"autonomous:{native}" if native
                         else ("" if moved or checkpoint is not None else None))
+        if moved and not native and isinstance(outcome, Emit) and outcome.status in ("failed", "refused"):
+            # The node may not have taken the task over (its worktree on the PR's branch, say): None keeps the host's
+            # ID, so the next message brings the handover again instead of starting the task afresh.
+            owned_native = None
         if isinstance(outcome, Emit):
             should_reclaim = outcome.close_session or (
                 outcome.delivery is not None and outcome.delivery.state in ("merged", "abandoned")
