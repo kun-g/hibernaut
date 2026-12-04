@@ -17,6 +17,7 @@ from agent_runtime.adapters.autonomous_protocol import (
     AUTONOMOUS_ENVELOPE_KEY,
     AUTONOMOUS_OUTCOME_KEY,
     WorkspaceRoute,
+    envelope_delivery,
     serialize_outcome,
     unpack_envelope,
 )
@@ -54,6 +55,9 @@ from runner.protocol import (
 notice_run_id: ContextVar[str] = ContextVar("autonomous_notice_run", default="")
 
 ReclaimHandler = Callable[[ReclaimRequest, bool], ReclaimResult]
+# The executor that runs one Run, given its project, the executor configured here and the project's delivery the
+# control host sent (None: the project has no delivery there). Raises ValueError for settings this node cannot use.
+DeliveryAdopter = Callable[[str, ExecutorPort, Mapping[str, Any] | None], ExecutorPort]
 
 
 class AutonomousWorktreeRegistry:
@@ -305,6 +309,7 @@ class AutonomousNodeDaemon:
         memory_by_project: Mapping[str, MemoryPort] | None = None,
         reclaim_handler: ReclaimHandler | None = None,
         permission_timeout_seconds: float = 30.0,
+        adopt_delivery: DeliveryAdopter | None = None,
     ) -> None:
         if max_concurrent < 1:
             raise ValueError("max_concurrent must be >= 1")
@@ -320,6 +325,7 @@ class AutonomousNodeDaemon:
         self._workspace_free = workspace_free
         self._memory_by_project = dict(memory_by_project) if memory_by_project else {}
         self._reclaim_handler = reclaim_handler
+        self._adopt_delivery = adopt_delivery
         self._permission_timeout = permission_timeout_seconds
         self._worktrees = AutonomousWorktreeRegistry(
             db_path=(state_dir / "autonomous_workspaces.db") if state_dir is not None else None
@@ -343,6 +349,7 @@ class AutonomousNodeDaemon:
         if self._runner_id != next_node._runner_id:
             raise ValueError("changing host runner_id requires a restart")
         self._reclaim_handler = next_node._reclaim_handler
+        self._adopt_delivery = next_node._adopt_delivery
         self._executors = next_node._executors
         self._max_concurrent = next_node._max_concurrent
         self._interactive_surface = next_node._interactive_surface
@@ -481,6 +488,7 @@ class AutonomousNodeDaemon:
             return self._refused(req, started_at, started_mono, "missing autonomous_envelope in metadata")
         try:
             events, session, work_key = unpack_envelope(cast(Mapping[str, Any], env_raw))
+            delivery = envelope_delivery(cast(Mapping[str, Any], env_raw))
         except (KeyError, TypeError, ValueError) as exc:
             return self._refused(req, started_at, started_mono, f"invalid autonomous_envelope: {exc}")
 
@@ -490,6 +498,12 @@ class AutonomousNodeDaemon:
             return self._refused(req, started_at, started_mono, "envelope does not match routed workspace")
 
         executor = proj_execs[req.executor_id]
+        if delivery != "node" and self._adopt_delivery is not None:
+            try:
+                executor = self._adopt_delivery(req.project_key, executor, delivery)
+            except ValueError as exc:
+                return self._refused(req, started_at, started_mono,
+                                     f"cannot deliver by the control host's settings ({exc}); update this node")
         # Keep an attached worktree alive for readers. Independent snapshots never touch this lease.
         reads_workspace = False
         if req.readonly and isinstance(executor, WorkspaceRoute) and executor.reads_workspace(events):

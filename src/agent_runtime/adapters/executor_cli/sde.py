@@ -593,6 +593,10 @@ def _approval(events: Sequence[Event], request_id: str | None) -> tuple[bool, st
     return None
 
 
+def _agent_driver(delivery: PRDelivery | None) -> bool:
+    return delivery is not None and delivery.config.open_pr and (delivery.config.driver or _SPEC.delivery) == "agent"
+
+
 class SDEExecutor:
     def __init__(
         self,
@@ -640,9 +644,7 @@ class SDEExecutor:
         # None: the task ends with local commits. Otherwise Hibernaut's delivery step publishes the change.
         self._delivery = delivery
         # The developer session calls the delivery tools itself (driver "agent"); see _agent_delivery.
-        self._agent_driver = (
-            delivery is not None and delivery.config.open_pr and (delivery.config.driver or _SPEC.delivery) == "agent"
-        )
+        self._agent_driver = _agent_driver(delivery)
         # Reports live exchanges with this task's developer (an independent reviewer); they keep its terminal open.
         self._live_peers = live_peers
         # None: development turns run here. Otherwise on a writable Runner node; review and delivery stay here.
@@ -665,6 +667,13 @@ class SDEExecutor:
         # Not for work on a runner node (previous_owner may attach one later): its session cannot reach this host's
         # tools.
         return self._agent_driver and self._remote is None
+
+    def with_delivery(self, delivery: PRDelivery | None) -> SDEExecutor:
+        # The same developer delivering by another project's delivery: a runner node's Run by the control host's.
+        executor = copy.copy(self)
+        executor._delivery = delivery
+        executor._agent_driver = _agent_driver(delivery)
+        return executor
 
     def owns_checkpoint(self, checkpoint: str | None) -> bool:
         return suspended_stage(checkpoint) is not None
