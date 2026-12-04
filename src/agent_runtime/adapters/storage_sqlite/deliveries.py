@@ -28,6 +28,26 @@ class SQLiteDeliveryStore:
                 out.append((str(row["work_key"]), cast(dict[str, Any], data)))
         return out
 
+    def in_state(self, state: str, since: str = "") -> list[tuple[str, dict[str, Any]]]:
+        # (work_key, record) of the deliveries in this state, last changed at or after since, newest first.
+        rows = self._db.fetchall(
+            "SELECT work_key, record_json FROM deliveries WHERE state = ? AND updated_at >= ? "
+            "ORDER BY updated_at DESC, work_key", (state, since),
+        )
+        out: list[tuple[str, dict[str, Any]]] = []
+        for row in rows:
+            data: object = json.loads(str(row["record_json"]))
+            if isinstance(data, dict):
+                out.append((str(row["work_key"]), cast(dict[str, Any], data)))
+        return out
+
+    def merged_as(self, sha: str) -> list[str]:
+        # The work_keys of the deliveries whose PR was merged as this commit.
+        if not sha:
+            return []
+        rows = self._db.fetchall("SELECT work_key FROM deliveries WHERE state = 'merged' AND merge_sha = ?", (sha,))
+        return [str(row["work_key"]) for row in rows]
+
     def pr_wait(self, repo: str, number: int, branch: str, head: str) -> dict[str, Any] | None:
         rows = self._db.fetchall(
             "SELECT record_json FROM deliveries WHERE json_extract(record_json, '$.wait_repo') = ? "

@@ -207,6 +207,20 @@ class SQLiteInboxAdapter:
                     found[event.session_id] = event
         return found
 
+    def events_by_id(self, event_ids: Collection[str]) -> dict[str, Event]:
+        found: dict[str, Event] = {}
+        ids = list(dict.fromkeys(event_ids))
+        for start in range(0, len(ids), 500):
+            part = ids[start : start + 500]
+            placeholders = ",".join("?" for _ in part)
+            rows = self._db.fetchall(
+                f"SELECT {_EVENT_COLUMNS} FROM event_inbox WHERE event_id IN ({placeholders})", tuple(part)
+            )
+            for row in rows:
+                event = self._row_to_event(row)
+                found[event.event_id] = event
+        return found
+
     def claim_pending(self, inbox_id: str, event_ids: Collection[str] | None = None) -> list[Event]:
         wanted = set(event_ids) if event_ids is not None else None
         with self._db.transaction() as conn:

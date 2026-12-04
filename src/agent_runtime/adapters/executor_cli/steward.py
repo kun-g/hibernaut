@@ -372,6 +372,9 @@ class StewardExecutor:
             if scope.report is not None:
                 # Kept at once: a later step that fails must not lose what was already done.
                 await asyncio.to_thread(scope.report.record, triage)
+            if triage.suggestions:
+                # Follow-ups the permission table leaves to a person, with the suggestions the Steward makes.
+                await asyncio.to_thread(scope.publish_suggestions, triage.suggestions)
         summary, failed = await tools.call("runtime_status", {})
         if failed:
             raise _NotRun(summary)
