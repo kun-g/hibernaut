@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -19,7 +21,7 @@ from agent_runtime.adapters.executor_cli.sde import SDEExecutor, SDEOptions
 from agent_runtime.adapters.storage_sqlite import SQLiteDatabase, SQLiteDeliveryStore, SQLiteSessionStoreAdapter
 from agent_runtime.adapters.storage_sqlite.tasks import SQLiteTaskMetadataStore
 from agent_runtime.adapters.storage_sqlite.workspaces import SQLiteWorkspaceStore
-from agent_runtime.core.models import Emit, Event, SessionRef
+from agent_runtime.core.models import Emit, Event, SessionRef, Suspend
 from runner.registry import WorkspaceAffinityStore
 from runner.transport.relay_hub import RunnerRelayHub
 from tests.support.autonomous_runner import FakePermissions, HubMemoryCaps
@@ -74,13 +76,16 @@ class TestNodeContinuesDelivery(DeliveryCase):
             delivery=FixtureDelivery(self.config, store, env=self.env, sleep=self.sleeps.append),
         )
 
-    def _continue_on_node(self, node_checkout: Path, host_workdir: Path) -> tuple[Emit, list[str]]:
+    def _continue_on_node(self, node_checkout: Path, host_workdir: Path,
+                          rounds: tuple[Callable[[], None], ...] = (lambda: None,)) -> tuple[Any, list[str]]:
+        # Each round runs its setup, then sends the next message of the session through the bridge.
         host = self._host_sde(host_workdir)
         db = SQLiteDatabase(self.root / "node.db")
         self.addCleanup(db.close)
         node_workspaces = SQLiteWorkspaceStore(db)
         node_sde = self._sde(db, node_workspaces, SQLiteDeliveryStore(db), {INBOX: str(node_checkout)})
         prompts: list[str] = []
+        self.outcomes: list[Emit | Suspend] = []
 
         async def develop(sde: SDEExecutor, session_id: str, native: str | None, state: Any, prompt: str, caps: Any,
                           progress: Any = None) -> tuple[dict[str, Any], str | None]:
@@ -91,7 +96,7 @@ class TestNodeContinuesDelivery(DeliveryCase):
             git(workdir, "commit", "-qm", "stock numbers")
             return dev(code_change=True)["output"], "node-cli"
 
-        async def scenario() -> Emit:
+        async def scenario() -> None:
             affinity = WorkspaceAffinityStore(self.root / "aff.db")
             hub = RunnerRelayHub(shared_token="test", affinity=affinity)
             node = AutonomousNodeDaemon(runner_id="mbp-auto", max_concurrent=1,
@@ -100,22 +105,27 @@ class TestNodeContinuesDelivery(DeliveryCase):
             bridge = AutonomousRunnerBridge(runner=hub, executor_id="sde", project_key="demo", legacy=host)
             session = SessionRef(session_id="sess_2864f0c8867a", inbox_id=INBOX, executor_id="sde",
                                  executor_session_id="old-host-cli", correlation_key=KEY, work_key=KEY)
-            event = Event(inbox_id=INBOX, source="agent:forward", external_id="forward:1",
-                          payload={"text": MESSAGE, "supplement": True}, session_id=session.session_id,
-                          correlation_key=KEY)
             try:
-                with patch.object(SDEExecutor, "_develop", develop):
-                    outcome = await bridge.execute([event], session, HubMemoryCaps(FakePermissions({})))
+                for n, setup in enumerate(rounds):
+                    setup()
+                    event = Event(inbox_id=INBOX, source="agent:forward", external_id=f"forward:{n}",
+                                  payload={"text": MESSAGE, "supplement": True}, session_id=session.session_id,
+                                  correlation_key=KEY)
+                    with patch.object(SDEExecutor, "_develop", develop):
+                        outcome = await bridge.execute([event], session, HubMemoryCaps(FakePermissions({})))
+                    assert isinstance(outcome, (Emit, Suspend)), outcome
+                    self.outcomes.append(outcome)
+                    if outcome.executor_session_id is not None:
+                        # As the worker stores it: None keeps the session's ID.
+                        session = replace(session, executor_session_id=outcome.executor_session_id)
             finally:
                 await hub.stop()
                 affinity.close()
                 node.close()
-            assert isinstance(outcome, Emit), outcome
-            return outcome
 
-        outcome = asyncio.run(scenario())
-        [record] = node_workspaces.list_all()
-        return outcome, [record.workdir, record.branch, *prompts]
+        asyncio.run(scenario())
+        records = node_workspaces.list_all()
+        return self.outcomes[-1], [*([records[0].workdir, records[0].branch] if records else ["", ""]), *prompts]
 
     def _assert_same_pr(self, outcome: Emit) -> None:
         prs = self.gh_state()["prs"]
@@ -143,3 +153,52 @@ class TestNodeContinuesDelivery(DeliveryCase):
         self._assert_same_pr(outcome)
         self.assertEqual((Path(workdir).name, branch), ("hb-task-172", BRANCH))
         self.assertIn("stock font", git(Path(workdir), "log", "--format=%s"))
+
+    def test_a_pr_closed_meanwhile_is_not_replaced(self) -> None:
+        state = self.gh_state()
+        state["prs"][0]["state"] = "CLOSED"
+        self.state_file.write_text(json.dumps(state))
+        outcome, _ = self._continue_on_node(self.clone("node", None), Path("/elsewhere/hb-task-172"))
+        # The delivery stops and asks a person, instead of opening a second PR.
+        self.assertIsInstance(outcome, Suspend)
+        self.assertIn("本任务的 PR #1 已被关闭，没有再开新 PR", outcome.prompt)
+        self.assertEqual(self.gh_calls("create"), [])
+        self.assertEqual(len(self.gh_state()["prs"]), 1)
+
+    def test_a_branch_gone_everywhere_is_told_and_starts_afresh(self) -> None:
+        git(self.bare, "branch", "-D", BRANCH)
+        outcome, (_, branch, prompt) = self._continue_on_node(self.clone("node", None), Path("/elsewhere/x"))
+        self.assertNotEqual(branch, BRANCH)
+        self.assertIn(f"not on {BRANCH} of https://github.example/o/r/pull/1", prompt)
+        self.assertIn("PR #2 created", outcome.messages[0])
+
+    def test_a_node_that_could_not_take_the_task_over_gets_the_handover_again(self) -> None:
+        node_checkout = self.clone("node", None)
+        url = git(node_checkout, "remote", "get-url", "origin")
+
+        def cut() -> None:
+            git(node_checkout, "remote", "set-url", "origin", str(self.root / "unreachable.git"))
+
+        def mend() -> None:
+            git(node_checkout, "remote", "set-url", "origin", url)
+
+        outcome, (workdir, branch, *prompts) = self._continue_on_node(node_checkout, Path("/elsewhere/x"), (cut, mend))
+        first = self.outcomes[0]
+        self.assertEqual(first.status, "failed", first.messages)
+        self.assertIsNone(first.executor_session_id)
+        self.assertEqual((Path(workdir).name, branch), ("hb-task-172", BRANCH))
+        self.assertIn("Moved from the control host", prompts[-1])
+        self._assert_same_pr(outcome)
+
+    def test_a_reused_worktree_behind_the_pr_catches_up(self) -> None:
+        node_checkout = self.clone("node", None)
+        original = self.root / "worktrees" / "hb-task-172"
+        git(node_checkout, "fetch", "-q", "origin")
+        git(node_checkout, "worktree", "add", "-q", "-b", BRANCH, str(original), f"origin/{BRANCH}")
+        other = self.clone("other", None)
+        git(other, "checkout", "-q", BRANCH)
+        git(other, "commit", "-q", "--allow-empty", "-m", "pushed from another machine")
+        git(other, "push", "-q", "origin", BRANCH)
+        self.delivered = git(other, "rev-parse", "HEAD")
+        outcome, _ = self._continue_on_node(node_checkout, original)
+        self._assert_same_pr(outcome)

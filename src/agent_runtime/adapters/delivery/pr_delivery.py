@@ -740,6 +740,17 @@ class PRDelivery:
     def record(self, work_key: str) -> DeliveryRecord:
         return DeliveryRecord.from_dict(self._store.get(work_key))
 
+    def continue_pr(self, work_key: str, *, branch: str, pr_url: str) -> None:
+        # A task that moved here with its PR open starts its record with that PR, unless it has one already.
+        rec = self.record(work_key)
+        number = pr_url.rstrip("/").rsplit("/", 1)[-1]
+        if rec.pr_number or not number.isdigit():
+            return
+        # Only the PR's identity: nothing has been pushed from here yet, so the state stays as it is.
+        rec.branch, rec.pr_number, rec.pr_url = branch, int(number), pr_url
+        rec.history.append(f"continues PR #{number} of {branch}")
+        self._store.save(work_key, rec.to_dict())
+
     def add_history(self, work_key: str, line: str) -> None:
         rec = self.record(work_key)
         rec.history.append(line)
@@ -1495,13 +1506,14 @@ class PRDelivery:
         body = self._body(req, rec)
         existing = next((p for p in prs if p.get("state") == "OPEN"), None)
         if existing is not None:
-            if rec.pr_number != int(existing["number"]):
-                rec.history.append(f"PR #{existing['number']} updated")
+            found = rec.pr_number != int(existing["number"])
             rec.pr_number, rec.pr_url = int(existing["number"]), str(existing["url"])
             rec.state = "pr_open"
             self._store.save(req.work_key, rec.to_dict())
             # The PR keeps its title: a later task on its branch (the next message of the same work) is not its name.
             self._gh(cwd, "pr", "edit", str(rec.pr_number), "--body", body)
+            if found:
+                rec.history.append(f"PR #{rec.pr_number} updated")
             return
         closed = next((p for p in prs if p.get("state") == "CLOSED" and int(p["number"]) == rec.pr_number), None)
         if closed is not None:

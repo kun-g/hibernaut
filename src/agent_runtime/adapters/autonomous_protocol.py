@@ -16,6 +16,7 @@ from agent_runtime.core.models import (
     EmitStatus,
     Event,
     EventStatus,
+    HANDOVER_SOURCE,
     MergeHold,
     RunOutcome,
     RunTelemetry,
@@ -28,23 +29,26 @@ from agent_runtime.core.models import (
 AUTONOMOUS_ENVELOPE_KEY: Final = "autonomous_envelope"
 AUTONOMOUS_OUTCOME_KEY: Final = "autonomous_outcome"
 AUTONOMOUS_CHECKPOINT_KIND: Final = "autonomous_checkpoint"
-# The note a node gets with the first message of a task this host ran before the executor moved to nodes. Only the
-# bridge makes it; its payload "branch" is the branch of the task's open PR, where the node goes on.
-HANDOVER_SOURCE: Final = "hb:handover"
 
 
 @dataclass(frozen=True, slots=True)
 class Handover:
+    # What a node is told about a task this host ran before the executor moved to nodes. The bridge sends it as a
+    # HANDOVER_SOURCE event, which no public entrance accepts (INTERNAL_SOURCES).
     text: str
-    # The task's open PR's branch; "" when it has none, so the node starts a branch of its own.
+    # The task's open PR and its branch, where the node goes on; "" when it has none, so the node starts afresh.
     branch: str = ""
+    pr_url: str = ""
 
 
-def handover_branch(events: Sequence[Event]) -> str | None:
+def handover_pr(events: Sequence[Event]) -> tuple[str, str] | None:
+    # (branch, PR URL) the task's delivery goes on with, from the bridge's handover note.
     for event in reversed(events):
-        branch = event.payload.get("branch") if event.source == HANDOVER_SOURCE else None
-        if isinstance(branch, str) and branch:
-            return branch
+        if event.source != HANDOVER_SOURCE:
+            continue
+        branch, url = event.payload.get("branch"), event.payload.get("pr_url")
+        if isinstance(branch, str) and branch and isinstance(url, str) and url:
+            return branch, url
     return None
 
 

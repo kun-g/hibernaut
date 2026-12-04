@@ -8,7 +8,6 @@ from typing import Any, Protocol, cast, runtime_checkable
 from agent_runtime.adapters.autonomous_protocol import (
     AUTONOMOUS_ENVELOPE_KEY,
     AUTONOMOUS_OUTCOME_KEY,
-    HANDOVER_SOURCE,
     AutonomousCheckpoint,
     Handover,
     deserialize_outcome,
@@ -24,6 +23,7 @@ from agent_runtime.adapters.runner_bridge import (
     submit_waiting,
 )
 from agent_runtime.core.models import (
+    HANDOVER_SOURCE,
     MCP_APPROVAL_SOURCE,
     NODE_RECEIPT_REQUEST,
     Emit,
@@ -113,8 +113,8 @@ def _handover_event(events: Sequence[Event], session: SessionRef, executor_id: s
         lines.append(details.text)
     first = events[0]
     payload: dict[str, Any] = {"text": "\n\n".join(lines)}
-    if details.branch:
-        payload["branch"] = details.branch
+    if details.branch and details.pr_url:
+        payload.update(branch=details.branch, pr_url=details.pr_url)
     return Event(inbox_id=first.inbox_id, source=HANDOVER_SOURCE, external_id=f"handover:{session.session_id}",
                  payload=payload, session_id=session.session_id, correlation_key=first.correlation_key)
 
@@ -409,6 +409,10 @@ class AutonomousRunnerBridge:
         # session ID is not kept in its place (the worker keeps the stored one when given None).
         owned_native = (f"autonomous:{native}" if native
                         else ("" if moved or checkpoint is not None else None))
+        if moved and not native and isinstance(outcome, Emit) and outcome.status in ("failed", "refused"):
+            # The node may not have taken the task over (its worktree on the PR's branch, say): None keeps the host's
+            # ID, so the next message brings the handover again instead of starting the task afresh.
+            owned_native = None
         if isinstance(outcome, Emit):
             should_reclaim = outcome.close_session or (
                 outcome.delivery is not None and outcome.delivery.state in ("merged", "abandoned")

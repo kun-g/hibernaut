@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from agent_runtime.adapters.autonomous_protocol import AutonomousCheckpoint, Handover, handover_branch
+from agent_runtime.adapters.autonomous_protocol import AutonomousCheckpoint, Handover, handover_pr
 from agent_runtime.adapters.delivery import (
     CHANGE_KINDS,
     DeliveryDetached,
@@ -683,7 +683,7 @@ class SDEExecutor:
                          "worktree has that branch checked out (the same worktree when this machine has it, otherwise "
                          "fetched from the remote), and the delivery step pushes it and updates that PR. Do not "
                          "start another branch.")
-        return Handover("\n\n".join(lines), branch)
+        return Handover("\n\n".join(lines), branch, delivery.pr_url if delivery is not None and branch else "")
 
     async def execute(
         self,
@@ -1015,10 +1015,12 @@ class SDEExecutor:
             primary_checkout=checkout or Path(str(explicit)),
             explicit_workdir=explicit,
             inbox_id=inbox_id,
-            branch=handover_branch(targets),
+            branch=continued[0] if (continued := handover_pr(targets)) else None,
         )
         if not workdir.is_dir():
             raise ReviewAborted(f"workdir {workdir} does not exist")
+        if continued is not None:
+            requirements = await asyncio.to_thread(self._continue_delivery, inbox_id, work_key, continued, requirements)
         state = _State(stage="develop", workdir=str(workdir), base_ref=last_text(targets, "base_ref") or "",
                        requirements=requirements, work_key=work_key, inbox_id=inbox_id, thin_development=self._remote is not None, title=last_text(targets, "title") or "",
                        issue=source_issue(targets, work_key), reply=task_reply_route(events, session))
@@ -1027,6 +1029,22 @@ class SDEExecutor:
         except ValueError as exc:
             raise ReviewAborted(str(exc)) from exc
         return state
+
+    def _continue_delivery(self, inbox_id: str, work_key: str, continued: tuple[str, str], requirements: str) -> str:
+        # A task moved here from the host with its PR open: its delivery record names that PR, so a PR a person closed
+        # meanwhile stops the delivery instead of being replaced. When the worktree could not go on from the PR's
+        # branch, the developer is told so rather than what the handover promised.
+        branch, url = continued
+        key = self._worktrees.workspace_key(inbox_id, work_key)
+        record = self._worktrees.workspace_record(key)
+        if record is None or record.branch != branch:
+            on = record.branch if record is not None else "a new branch"
+            return (f"{requirements}\n\nNote: this worktree is on {on}, not on {branch} of {url}, which was found "
+                    "neither in this checkout nor on the remote. The delivery step opens a new PR for it; say so in "
+                    "your report.")
+        if self._delivery is not None:
+            self._delivery.continue_pr(key, branch=branch, pr_url=url)
+        return requirements
 
     def _pin(self, state: _State, selection: Selection) -> None:
         # One commit per task: a later task on the same work_key and workdir keeps the recorded one.
