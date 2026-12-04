@@ -223,18 +223,18 @@ schemas/connectors/v1/  # 连接器 Grant 与审计回执的 JSON Schema（Draft
 schemas/v1/         # 执行账本的 AuditRecord / RunRecord（ADR-0001）、Memory Hub 与协作（收口卡、专家、简报）的 JSON Schema（Draft 2020-12）
 ```
 
-测试按是否启动外部进程分在 `tests/unit/` 和 `tests/integration/`，共用工具在 `tests/support/`。串行计时命令见 [AGENTS.md](AGENTS.md#5-提交前必跑的四道门禁命令)。
+测试按是否启动外部进程分在 `tests/unit/` 和 `tests/integration/`，共用工具在 `tests/support/`。开发和提交前怎么跑测试、需要时怎么串行计时，见 [AGENTS.md](AGENTS.md#5-测试要求与四道门禁)。
 
 Steward 路由测试在配置的工作目录启动模拟 CLI，通过 MCP 调用工具。要验证终端启动、账号检查和进程清理，见 [`test_terminal_processes.py`](tests/integration/test_terminal_processes.py)。
 
-提交前四道门禁必须全绿（CI 并行跑同样四道）：
+四道门禁（交付检查和 CI 都跑这四道，CI 并行；开发时 pytest 先跑定向测试，提交前全量最多一次，见 AGENTS.md 第 5 节）：
 
 ```bash
 pip install -e ".[dev]"
 python -m agent_runtime.app.main --config hibernaut.toml --check   # 只校验部署配置
 lint-imports   # 分层与反向依赖检查
 ruff check     # 查 bug 类问题，规则在 pyproject.toml 的 [tool.ruff.lint]，不查格式
-pytest -n auto --dist worksteal -v   # 单元和集成测试全量（本地快检可用 pytest -n auto $(python scripts/select_tests.py)）
+pytest -n auto --dist worksteal -v   # 单元和集成测试全量（定向测试可用 pytest -n auto $(python scripts/select_tests.py)）
 pyright        # src/ 下全部包的 strict 类型检查
 ```
 
