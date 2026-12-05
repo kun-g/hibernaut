@@ -55,6 +55,8 @@ HANDOVER_SOURCE = "hb:handover"
 INTERNAL_SOURCES = frozenset({FORWARD_SOURCE, RETURN_SOURCE, RETURN_CANCELLED_SOURCE, CLOSE_SOURCE, CLOSEOUT_SOURCE,
                               QUESTION_SOURCE, ADVICE_SOURCE, PR_WAKE_SOURCE, HANDOVER_SOURCE})
 MCP_APPROVAL_SOURCE = "mcp:approval"
+# The decision an Outbox file's curl command posts to /events.
+FILE_APPROVAL_SOURCE = "events:approval"
 NODE_RECEIPT_REQUEST = "node_receipt"
 
 

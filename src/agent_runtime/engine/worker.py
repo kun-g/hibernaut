@@ -17,6 +17,7 @@ from agent_runtime.core.models import (
     FORWARD_SOURCE,
     INTERNAL_SOURCES,
     PR_WAKE_SOURCE,
+    FILE_APPROVAL_SOURCE,
     MCP_APPROVAL_SOURCE,
     RETURN_CANCELLED_SOURCE,
     AgentNotAllowed,
@@ -2210,7 +2211,9 @@ class AgentWorker:
         return isinstance(request_id, str) and bool(request_id)
 
     def _matches_pending_approval(self, event: Event) -> bool:
-        if (event.payload.get("event_type") != "approval.decided" and event.source not in (MCP_APPROVAL_SOURCE, ADVICE_SOURCE, PR_WAKE_SOURCE)
+        # A decision posted from an Outbox file for a request no longer open must not start a new session (12-01).
+        if (event.payload.get("event_type") != "approval.decided"
+                and event.source not in (MCP_APPROVAL_SOURCE, FILE_APPROVAL_SOURCE, ADVICE_SOURCE, PR_WAKE_SOURCE)
                 and not is_timed_resume(event)):
             return True
         request_id = event.payload.get("approval_request_id")

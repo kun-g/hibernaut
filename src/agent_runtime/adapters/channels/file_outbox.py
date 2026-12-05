@@ -15,13 +15,13 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
-from agent_runtime.core.models import TASK_CONTEXT_KEY, TASK_SYNC_KIND
+from agent_runtime.core.models import FILE_APPROVAL_SOURCE, TASK_CONTEXT_KEY, TASK_SYNC_KIND
 from agent_runtime.core.ports import ChannelPort
 
 _log = logging.getLogger(__name__)
 
 NONE = "无"
-APPROVAL_EVENT_SOURCE = "events:approval"
+APPROVAL_EVENT_SOURCE = FILE_APPROVAL_SOURCE
 _MAX_REMEMBERED = 1024
 
 _STATUS_LABELS = {
