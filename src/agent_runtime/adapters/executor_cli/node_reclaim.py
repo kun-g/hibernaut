@@ -1,6 +1,3 @@
-# Reclaims a task's worktree on a writable Runner node once the task ended without a merge (abandoned, stopped, its
-# session closed): the SDE reclaims it itself only after a merge. Requests are recorded in node_workspaces and sent
-# from this host's event loop: at once, again whenever a node connects, and every interval while any wait.
 from __future__ import annotations
 
 import asyncio
@@ -17,7 +14,7 @@ from pathlib import Path
 
 from agent_runtime.adapters.delivery.pr_delivery import remote_env
 from agent_runtime.adapters.storage_sqlite.node_workspaces import NodeWorkspaceRecord, SQLiteNodeWorkspaceStore
-from runner.protocol import ReclaimRequest, ReclaimResult, RunnerCapabilities, RunnerPort, RunRequest
+from runner.protocol import RETURN_BUNDLE_KEY, ReclaimRequest, ReclaimResult, RunnerCapabilities, RunRequest
 from runner.registry import AffinityBusyError
 from runner.transport.relay_hub import RunnerRelayHub
 
@@ -78,12 +75,19 @@ def keep_bundle(checkout: Path, bundle: bytes, *, remote: str, runner_id: str, b
     raise RuntimeError(f"every name under {base} is taken")
 
 
+async def send_pending(hub: RunnerRelayHub, store: SQLiteNodeWorkspaceStore, row: NodeWorkspaceRecord) -> ReclaimResult:
+    req = ReclaimRequest(namespace=NAMESPACE, project_key=row.project_key, owner_scope=row.owner_scope,
+                         work_key=row.routed_work_key or row.work_key, keep_leftovers=row.merged_head is None,
+                         merged_head_sha=row.merged_head or None)
+    return await hub.reclaim_pending(req, row.runner_id, still_pending=lambda: store.get(row.owner_scope, row.work_key) == row)
+
+
 class NodeWorkspaceReclaimer:
     def __init__(
         self,
         *,
         store: SQLiteNodeWorkspaceStore,
-        runner: RunnerPort,
+        runner: RunnerRelayHub,
         target_for: Callable[[str], NodeReclaimTarget | None],
         storage_key: Callable[[str, str, str], str] = lambda project, inbox, key: key,
         log: Callable[[str], None] = _stderr,
@@ -117,6 +121,9 @@ class NodeWorkspaceReclaimer:
             if not self._store.note(owner_scope=req.owner_scope, project_key=req.project_key, runner_id=runner_id,
                                     work_key=key, routed_work_key=req.work_key):
                 raise AffinityBusyError(f"workspace {key!r} is still being reclaimed", busy=(runner_id,))
+        elif not req.readonly and req.metadata.get(RETURN_BUNDLE_KEY) is True:
+            self._store.note(owner_scope=req.owner_scope, project_key=req.project_key, runner_id=runner_id,
+                             work_key=req.work_key)
 
     def finished(self, req: RunRequest) -> None:
         key = self._storage_key(req.project_key, req.owner_scope, req.work_key)
@@ -187,16 +194,7 @@ class NodeWorkspaceReclaimer:
             return NodeReclaimOutcome(row.work_key, runner_id or row.runner_id, False, reason)
 
         try:
-            req = ReclaimRequest(
-                namespace=NAMESPACE, project_key=row.project_key, owner_scope=row.owner_scope,
-                work_key=row.routed_work_key or row.work_key,
-                keep_leftovers=True,
-            )
-            if row.routed_work_key and isinstance(self._runner, RunnerRelayHub):
-                res = await self._runner.reclaim_pending(req, row.runner_id,
-                    still_pending=lambda: self._store.get(row.owner_scope, row.work_key) == row)
-            else:
-                res = await self._runner.reclaim_workspace(req)
+            res = await send_pending(self._runner, self._store, row)
         except Exception as exc:  # noqa: BLE001 -- the node went away mid-call; the row waits for it
             outcome = waiting(f"{type(exc).__name__}: {exc}")
             await asyncio.to_thread(self._store.settle, row, reclaimed=False, result=outcome.reason)

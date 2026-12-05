@@ -9,7 +9,7 @@ from agent_runtime.core.models import utc_now_iso
 NodeWorkspaceStatus: TypeAlias = Literal["active", "pending", "reclaimed"]
 
 _COLUMNS = ("owner_scope, work_key, project_key, runner_id, status, cause, result, kept_ref, attempts, created_at, "
-            "updated_at, routed_work_key")
+            "updated_at, routed_work_key, merged_head")
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +27,8 @@ class NodeWorkspaceRecord:
     created_at: str
     updated_at: str
     routed_work_key: str | None = None
+    # NULL requests leftovers, an empty string requests the merge gates without a vouched-for HEAD.
+    merged_head: str | None = None
 
 
 class SQLiteNodeWorkspaceStore:
@@ -41,23 +43,23 @@ class SQLiteNodeWorkspaceStore:
             owner_scope=str(r["owner_scope"]), work_key=str(r["work_key"]), project_key=str(r["project_key"]),
             runner_id=str(r["runner_id"]), status=cast(NodeWorkspaceStatus, str(r["status"])), cause=str(r["cause"]),
             result=str(r["result"]), kept_ref=str(r["kept_ref"]), attempts=int(str(r["attempts"])),
-            routed_work_key=cast(str | None, r["routed_work_key"]),
+            merged_head=cast(str | None, r["merged_head"]), routed_work_key=cast(str | None, r["routed_work_key"]),
             created_at=str(r["created_at"]), updated_at=str(r["updated_at"]),
         )
 
     def note(self, *, owner_scope: str, work_key: str, project_key: str, runner_id: str = "",
              routed_work_key: str | None = None) -> bool:
-        # A development turn is going to a node, or came back from one: the task uses the worktree there again.
+        # A development turn is waiting for a node or has just been assigned one.
         now = utc_now_iso()
         with self._db.transaction() as conn:
             changed = conn.execute(
                 f"""
                 INSERT INTO node_workspaces ({_COLUMNS})
-                VALUES (?, ?, ?, ?, 'active', '', '', '', 0, ?, ?, ?)
+                VALUES (?, ?, ?, ?, 'active', '', '', '', 0, ?, ?, ?, NULL)
                 ON CONFLICT(owner_scope, work_key) DO UPDATE SET
                     project_key = excluded.project_key, routed_work_key = excluded.routed_work_key,
                     runner_id = CASE WHEN excluded.runner_id <> '' THEN excluded.runner_id ELSE runner_id END,
-                    status = 'active', cause = '', kept_ref = '', result = '', attempts = 0, updated_at = excluded.updated_at
+                    status = 'active', merged_head = NULL, cause = '', kept_ref = '', result = '', attempts = 0, updated_at = excluded.updated_at
                 WHERE excluded.routed_work_key IS NULL OR node_workspaces.status <> 'pending'
                 """,
                 (owner_scope, work_key, project_key, runner_id, now, now, routed_work_key),
@@ -84,10 +86,25 @@ class SQLiteNodeWorkspaceStore:
             cur = conn.execute(
                 "UPDATE node_workspaces SET status = 'pending', cause = CASE WHEN status='active' THEN ? ELSE cause END, "
                 "updated_at = CASE WHEN status='active' THEN ? ELSE updated_at END "
-                f"WHERE work_key = ? AND status IN ('active', 'pending'){scope}",
+                # A merge already owns the reclaim, even without a vouched-for HEAD (empty string).
+                f"WHERE work_key = ? AND merged_head IS NULL AND status IN ('active', 'pending'){scope}",
                 params,
             )
             return cur.rowcount
+
+    def request_merged(self, *, owner_scope: str, work_key: str, project_key: str, runner_id: str,
+                       merged_head: str | None) -> NodeWorkspaceRecord:
+        with self._db.transaction() as conn:
+            if self.get(owner_scope, work_key) is None:
+                # Sessions started before the workspace ledger still know their node.
+                self.note(owner_scope=owner_scope, work_key=work_key, project_key=project_key, runner_id=runner_id)
+            conn.execute("UPDATE node_workspaces SET status='pending', cause='PR merged', merged_head=?, updated_at=?, "
+                         "runner_id=CASE WHEN runner_id='' THEN ? ELSE runner_id END "
+                         "WHERE owner_scope=? AND work_key=? AND status <> 'reclaimed' AND merged_head IS NULL",
+                         (merged_head or "", utc_now_iso(), runner_id, owner_scope, work_key))
+            row = self.get(owner_scope, work_key)
+            assert row is not None
+            return row
 
     def settle(
         self, record: NodeWorkspaceRecord, *, reclaimed: bool, result: str, runner_id: str = "", kept_ref: str = "",

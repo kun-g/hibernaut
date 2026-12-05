@@ -9,11 +9,13 @@ from agent_runtime.adapters.autonomous_protocol import (
     AUTONOMOUS_ENVELOPE_KEY,
     AUTONOMOUS_OUTCOME_KEY,
     AutonomousCheckpoint,
+    Handover,
     deserialize_outcome,
     pack_envelope,
 )
 from agent_runtime.adapters.delivery import DeliveryConfig
-from agent_runtime.adapters.executor_cli.process import target_events, task_reply_route, task_work_key
+from agent_runtime.adapters.executor_cli.process import is_approval, target_events, task_reply_route, task_work_key
+from agent_runtime.adapters.executor_cli.run_state import read_state, write_state
 from agent_runtime.adapters.runner_bridge import (
     Grant,
     ToolPolicy,
@@ -23,8 +25,10 @@ from agent_runtime.adapters.runner_bridge import (
     submit_waiting,
 )
 from agent_runtime.core.models import (
+    HANDOVER_SOURCE,
     MCP_APPROVAL_SOURCE,
     NODE_RECEIPT_REQUEST,
+    PR_WAKE_SOURCE,
     Emit,
     Event,
     RunCancelled,
@@ -37,19 +41,37 @@ from agent_runtime.core.models import (
     is_timed_resume,
     new_id,
 )
-from agent_runtime.core.ports import ExecutorPort, RunCapabilities, SessionStorePort
+from agent_runtime.core.ports import ExecutorPort, RunCapabilities, RunContext, SessionStorePort
 from runner.protocol import (
     PINNED_RUNNER_KEY,
     ReclaimRequest,
     RunRequest,
+    RunResult,
     RunnerPort,
 )
 from runner.registry import AffinityBusyError, NoEligibleRunnerError, NodeAffinityOfflineError
 from runner.transport.relay_hub import RunnerConnectionLostError, RunnerRelayHub
 
 _DEFAULT_NAMESPACE = "hb"
-HANDOVER_SOURCE = "hb:handover"
 _DEFAULT_NODE_WAIT_RETRY_SECONDS = 300
+# state.json in the run directory of a Run sent to a node that keeps Runs: its request and that node.
+_STATE_FORMAT = 1
+# How long a restarted control host waits for the node of a detached Run to reconnect before it waits by timer.
+_REJOIN_WAIT_SECONDS = 60.0
+# Runs of one batch that may end at the time limit in a row: each next one goes on from the worktree the last left.
+TIMEOUT_LIMIT = 3
+
+
+def _sent_run(data: Mapping[str, Any] | None) -> tuple[RunRequest, str] | None:
+    if data is None:
+        return None
+    raw, runner_id = data.get("request"), data.get("runner_id")
+    if not isinstance(raw, Mapping) or not isinstance(runner_id, str) or not runner_id:
+        return None
+    try:
+        return RunRequest.from_dict(cast(Mapping[str, Any], raw)), runner_id
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def _strip_runner_suffix(session_id: str | None) -> tuple[str | None, str | None]:
@@ -89,8 +111,16 @@ def _answers(events: Sequence[Event], request_id: str | None) -> list[Event]:
 class PreviousOwner(Protocol):
     def owns_checkpoint(self, checkpoint: str | None) -> bool: ...
     def previous_owner(self, session: SessionRef, thin: Any) -> ExecutorPort: ...
-    # What a node needs to know about a finished task this host's session ran: where its work was.
-    def handover(self, session: SessionRef) -> str: ...
+    # What a node needs to know about a finished task this host's session ran: where its work was, and the branch
+    # of its open PR, which the node's worktree goes on from.
+    def handover(self, session: SessionRef) -> Handover: ...
+
+
+def _decided(events: Sequence[Event], request_id: str | None) -> bool:
+    # A person's (or the dispatcher's) decision on the node's open request, as opposed to a timer or PR wake.
+    return bool(request_id) and any(
+        is_approval(e) and e.payload.get("approval_request_id") == request_id and not is_timed_resume(e)
+        and e.source != PR_WAKE_SOURCE for e in events)
 
 
 def _brings_a_task(events: Sequence[Event]) -> bool:
@@ -99,7 +129,7 @@ def _brings_a_task(events: Sequence[Event]) -> bool:
                for e in target_events(events) for k in ("requirements", "text", "title", "body"))
 
 
-def _handover_event(events: Sequence[Event], session: SessionRef, executor_id: str, details: str) -> Event:
+def _handover_event(events: Sequence[Event], session: SessionRef, executor_id: str, details: Handover) -> Event:
     lines = [
         "## Moved from the control host",
         f"This task began in a {executor_id} session on the control host"
@@ -108,12 +138,28 @@ def _handover_event(events: Sequence[Event], session: SessionRef, executor_id: s
         "conversation did not come along. If the message refers to something you cannot see, say so in your reply "
         "rather than guess.",
     ]
-    if details:
-        lines.append(details)
+    if details.text:
+        lines.append(details.text)
     first = events[0]
+    payload: dict[str, Any] = {"text": "\n\n".join(lines)}
+    if details.branch and details.pr_url:
+        payload.update(branch=details.branch, pr_url=details.pr_url)
     return Event(inbox_id=first.inbox_id, source=HANDOVER_SOURCE, external_id=f"handover:{session.session_id}",
-                 payload={"text": "\n\n".join(lines)}, session_id=session.session_id,
-                 correlation_key=first.correlation_key)
+                 payload=payload, session_id=session.session_id, correlation_key=first.correlation_key)
+
+
+def _timeout_note(events: Sequence[Event], session: SessionRef | None, timeouts: int, limit: int,
+                  seconds: float) -> Event:
+    # Sent with the batch again after a Run ended at the time limit: the node's worktree kept that Run's work.
+    first = events[0]
+    text = ("## The previous run timed out\n"
+            f"The previous run of this task stopped at its time limit ({seconds:g}s), {timeouts} time(s) in a row; "
+            f"after {limit} it stops and the task waits for a person. The worktree was kept as that run left it: "
+            "the commits on this branch and any uncommitted changes are its work. Check `git log` and `git status` "
+            "first and go on from there. Do not start over, and do not open another branch or PR.")
+    session_id = session.session_id if session is not None else first.session_id
+    return Event(inbox_id=first.inbox_id, source=HANDOVER_SOURCE, external_id=f"timeout:{session_id}:{timeouts}",
+                 payload={"text": text}, session_id=session_id, correlation_key=first.correlation_key)
 
 
 class AutonomousRunnerBridge:
@@ -137,6 +183,8 @@ class AutonomousRunnerBridge:
         legacy: PreviousOwner | None = None,
         thin: Any = None,
         delivery: DeliveryConfig | Literal["node"] | None = "node",
+        rejoin_wait_seconds: float = _REJOIN_WAIT_SECONDS,
+        timeout_limit: int = TIMEOUT_LIMIT,
     ) -> None:
         self._runner = runner
         self._executor_id = executor_id
@@ -157,6 +205,8 @@ class AutonomousRunnerBridge:
         # The project's delivery here, sent with every Run: the node delivers by it, not by its own configuration.
         self._delivery: DeliveryConfig | Literal["node"] | None = delivery
         self._spent: set[str] = set()
+        self._rejoin_wait = rejoin_wait_seconds
+        self._timeout_limit = max(1, timeout_limit)
 
     @property
     def executor_id(self) -> str:
@@ -167,6 +217,40 @@ class AutonomousRunnerBridge:
         events: Sequence[Event],
         session: SessionRef | None,
         caps: RunCapabilities,
+    ) -> RunOutcome:
+        return await self._execute(events, session, caps)
+
+    async def execute_resumable(
+        self,
+        events: Sequence[Event],
+        session: SessionRef | None,
+        caps: RunCapabilities,
+        run: RunContext,
+    ) -> RunOutcome:
+        return await self._execute(events, session, caps, run)
+
+    async def resume(
+        self,
+        events: Sequence[Event],
+        session: SessionRef | None,
+        caps: RunCapabilities,
+        run: RunContext,
+    ) -> RunOutcome:
+        # A stopped process left this Run on a node that keeps Runs: the same request goes to that node again, which
+        # joins the Run or answers with its result. Without a recorded request it never reached such a node and
+        # starts over.
+        # Read without an await: an interrupt that came in while this process was away must reach the Run on the node
+        # (follow_run interrupts it there), not cancel this before it rejoins.
+        data, _ = read_state(run.run_dir, _STATE_FORMAT)
+        return await self._execute(events, session, caps, run, _sent_run(data))
+
+    async def _execute(
+        self,
+        events: Sequence[Event],
+        session: SessionRef | None,
+        caps: RunCapabilities,
+        run: RunContext | None = None,
+        sent: tuple[RunRequest, str] | None = None,
     ) -> RunOutcome:
         if not events:
             return Silent()
@@ -195,7 +279,7 @@ class AutonomousRunnerBridge:
                 # A finished task this host ran before the executor moved to nodes: the host no longer runs it, so
                 # the next message goes on in a new session on a node, told what the old one left behind.
                 if _brings_a_task(events):
-                    details = self._legacy.handover(session) if self._legacy is not None else ""
+                    details = self._legacy.handover(session) if self._legacy is not None else Handover("")
                     handover = _handover_event(events, session, self._executor_id, details)
                 # A no-op event (a bare comment) leaves the host's ID in place, so the handover still comes with
                 # the first message that brings work.
@@ -241,9 +325,16 @@ class AutonomousRunnerBridge:
         if session is not None:
             session = replace(session, checkpoint=inner_checkpoint, executor_session_id=inner_exec_sid,
                               pending_request_id=pending_req_id)
+        timeouts = checkpoint.timeouts if checkpoint else 0
+        # The note goes only to the node: a wait keeps the batch as it came, and the next note counts again. A turn
+        # resuming the node's own stage (a pending request) goes on from that stage without it: the executor would
+        # take the note for a person's follow-up and develop again.
+        sent_events = ([*forward_events, _timeout_note(forward_events, session, timeouts, self._timeout_limit,
+                                                       self._timeout)]
+                       if timeouts and not pending_req_id else forward_events)
 
         envelope = pack_envelope(
-            events=forward_events,
+            events=sent_events,
             session=session,
             work_key=work_key,
             delivery=self._delivery,
@@ -260,7 +351,16 @@ class AutonomousRunnerBridge:
             metadata[PINNED_RUNNER_KEY] = pinned_runner
 
         uncertain = checkpoint.uncertain_run_id if checkpoint else None
-        req = RunRequest(
+        sent_before = sent[0] if sent is not None else None
+        if sent_before is None and checkpoint and uncertain and checkpoint.uncertain_request is not None:
+            try:
+                sent_before = RunRequest.from_dict(checkpoint.uncertain_request)
+            except (KeyError, TypeError, ValueError):
+                sent_before = None
+        # Only a request as it was sent may be sent again under its run_id; one rebuilt for an older checkpoint's
+        # uncertain run is only good for asking the node for its receipt.
+        as_sent = sent_before is not None or not uncertain
+        req = sent_before if sent_before is not None else RunRequest(
             run_id=uncertain or new_id("run"),
             namespace=self._namespace,
             project_key=self._project_key,
@@ -277,10 +377,15 @@ class AutonomousRunnerBridge:
             autonomous=True,
             metadata=metadata,
         )
+        if sent is not None:
+            # Detached by a stop: the outcome is that request's, whatever this batch would build now.
+            uncertain = req.run_id
 
         policy = ToolPolicy(permissions=caps.permissions, spent=self._spent)
 
-        if checkpoint and checkpoint.deferred_key and pending_req_id:
+        # An approval goes with the submission it answers. A Run rejoined after a restart may already have used it, and
+        # the spent ones are not kept across processes, so a repeated call is asked again instead of allowed twice.
+        if checkpoint and checkpoint.deferred_key and pending_req_id and sent_before is None:
             answers = _answers(forward_events, pending_req_id)
             if answers:
                 if all(e.payload.get("approved") is True for e in answers):
@@ -297,8 +402,9 @@ class AutonomousRunnerBridge:
             return None, None
 
         def wait_for_node(owner: str | None, unconfirmed: str | None = None, *, offline: Sequence[str] = (),
-                          busy: Sequence[str] = ()) -> Suspend:
-            deferred_id, key = deferred_call()
+                          busy: Sequence[str] = (), timed_out: int = timeouts, ran: bool = False) -> Suspend:
+            # A Run that went on may have used the approval it carried (N1-A): the next one asks again.
+            deferred_id, key = (None, None) if ran else deferred_call()
             wait_cp = AutonomousCheckpoint(
                 work_key=work_key,
                 runner_id=owner,
@@ -306,12 +412,14 @@ class AutonomousRunnerBridge:
                 inner_executor_session_id=inner_exec_sid,
                 pending_request_id=pending_req_id,
                 uncertain_run_id=unconfirmed,
+                uncertain_request=req.to_dict() if as_sent and unconfirmed == req.run_id else None,
                 deferred_id=deferred_id, deferred_key=key,
                 notice_route=notice_route,
                 waiting_node=True,
                 pending_events=tuple(forward_events),
                 offline_nodes=tuple(offline),
                 busy_nodes=tuple(busy),
+                timeouts=timed_out,
             )
             return Suspend(
                 request_id=new_id(NODE_RECEIPT_REQUEST if unconfirmed else "node_wait"),
@@ -323,20 +431,56 @@ class AutonomousRunnerBridge:
                 resume_after_seconds=self._node_wait_retry,
             )
 
+        hub = self._runner if isinstance(self._runner, RunnerRelayHub) else None
+
+        def park() -> RunContext | None:
+            # Once the hub has sent the Run to a node that keeps Runs, a stop need not wait for it: the request and
+            # the node are recorded for the next process, and the wait becomes detachable.
+            if run is None or hub is None:
+                return None
+            runner_id = hub.runner_of(req.run_id)
+            if runner_id is None or not hub.keeps_runs(runner_id):
+                return None
+            try:
+                write_state(run.run_dir, {"format": _STATE_FORMAT, "request": req.to_dict(), "runner_id": runner_id})
+            except OSError:
+                return None  # Nothing recorded for the next process, so a stop waits for this Run as before.
+            return run
+
         stop = asyncio.Event()
         interrupted = False
+
+        async def rejoin(runner_id: str) -> RunResult:
+            # The same request to the same node, which joins the Run still going there or answers with its result.
+            nonlocal interrupted
+            if hub is None:
+                raise ValueError("rejoining an autonomous run needs the relay hub")
+            if run is not None:
+                # Right after a restart the node may not have reconnected yet; its Run's tool calls wait for this.
+                with run.detachable():
+                    await hub.wait_online(runner_id, self._rejoin_wait)
+            task = asyncio.create_task(hub.run(req, authorizer=policy.authorize, rejoin=runner_id))
+            interrupted = await follow_run((self._runner,), task, req.run_id, caps, stop, self._poll, park=park)
+            return task.result()
+
         try:
-            if uncertain:
+            if sent is not None:
+                res = await rejoin(sent[1])
+            elif uncertain:
                 if not pinned_runner or not isinstance(self._runner, RunnerRelayHub):
                     raise ValueError("missing relay owner for an unconfirmed autonomous run")
-                res = await self._runner.recover_run(pinned_runner, uncertain)
+                found = await self._runner.recover_run(pinned_runner, uncertain)
+                if found is None and sent_before is not None and self._runner.keeps_runs(pinned_runner):
+                    # No receipt yet: the Run went on there when the connection dropped (or never arrived), so wait.
+                    found = await rejoin(pinned_runner)
+                res = found
                 if res is None:
                     return Emit(messages=(f"{pinned_runner} has no receipt for {uncertain}. Check its workspace "
                                           "before submitting another task.",), status="failed",
                                 session_id=session.session_id if session else None)
             else:
                 task = asyncio.create_task(submit_waiting(self._runner, req, policy.authorize, stop, self._node_wait))
-                interrupted = await follow_run((self._runner,), task, req.run_id, caps, stop, self._poll)
+                interrupted = await follow_run((self._runner,), task, req.run_id, caps, stop, self._poll, park=park)
                 res = task.result()
         except (NodeAffinityOfflineError, AffinityBusyError, NoEligibleRunnerError, RunnerConnectionLostError) as exc:
             # Node offline or busy: wait via timer without firing an approval card or counting as failure.
@@ -364,6 +508,31 @@ class AutonomousRunnerBridge:
                 # The node refused before starting. Keep the approval and retry it on its owner.
                 return wait_for_node(res.runner_id if reason == "workspace_busy" else pinned_runner,
                                      busy=(res.runner_id,) if res.runner_id else ())
+
+        if res.status == "timed_out" and not self._readonly:
+            # The node keeps the task's worktree as the Run left it (commits and changes alike). The batch goes to
+            # the same node again and on from there, until too many Runs in a row ran out of time.
+            # A Run that went on from a decision may have used it (N1-A: one approval, one go), and the node's stage
+            # would take the same decision again: it stops here like at the limit, the worktree kept.
+            used_decision = _decided(forward_events, pending_req_id)
+            if timeouts + 1 < self._timeout_limit and not used_decision:
+                return replace(wait_for_node(res.runner_id or pinned_runner, timed_out=timeouts + 1, ran=True),
+                               telemetry=run_telemetry(res))
+            owner = res.runner_id or pinned_runner
+            native = _tag_runner_suffix(inner_exec_sid, owner) if owner else inner_exec_sid
+            where = f" on {res.runner_id}" if res.runner_id else ""
+            summary = res.error_summary or f"autonomous run timed out after {self._timeout:g}s"
+            why = ("it went on from an approval, which is not used twice" if used_decision
+                   else f"{timeouts + 1} runs in a row ran out of time")
+            return Emit(
+                messages=(f"[autonomous:{self._executor_id}] {summary}: {why}, so the task stops here. Its "
+                          f"worktree{where} keeps the work so far; a message to this task goes on from there.",),
+                session_id=session.session_id if session is not None else None,
+                # Nodes own the session now: the next message goes to its worktree, not to a handover.
+                executor_session_id=f"autonomous:{native}" if native else "",
+                status="failed",
+                telemetry=run_telemetry(res),
+            )
 
         so = res.structured_output
         if res.status != "succeeded" or not isinstance(so, Mapping) or AUTONOMOUS_OUTCOME_KEY not in so:
@@ -410,6 +579,10 @@ class AutonomousRunnerBridge:
         # session ID is not kept in its place (the worker keeps the stored one when given None).
         owned_native = (f"autonomous:{native}" if native
                         else ("" if moved or checkpoint is not None else None))
+        if moved and not native and isinstance(outcome, Emit) and outcome.status in ("failed", "refused"):
+            # The node may not have taken the task over (its worktree on the PR's branch, say): None keeps the host's
+            # ID, so the next message brings the handover again instead of starting the task afresh.
+            owned_native = None
         if isinstance(outcome, Emit):
             should_reclaim = outcome.close_session or (
                 outcome.delivery is not None and outcome.delivery.state in ("merged", "abandoned")

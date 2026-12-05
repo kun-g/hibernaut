@@ -33,7 +33,7 @@ RunOutcomeKind: TypeAlias = Literal[
     "error",
 ]
 
-EmitStatus: TypeAlias = Literal["done", "failed", "stopped", "refused"]
+EmitStatus: TypeAlias = Literal["done", "failed", "stopped", "refused", "needs_person"]
 
 ErrorKind: TypeAlias = Literal[
     "rate_limit",
