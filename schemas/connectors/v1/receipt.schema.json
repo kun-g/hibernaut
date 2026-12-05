@@ -92,6 +92,7 @@
         "no_operator",
         "busy",
         "empty",
+        "",
         "call_grant_malformed",
         "call_grant_signature",
         "call_grant_expired",
@@ -101,7 +102,7 @@
         "call_grant_arguments",
         "call_grant_replayed"
       ],
-      "description": "Reason for refusal, empty when the upstream returned no payload, or null when there is no further reason."
+      "description": "Refusal code, or null when there is no further reason. For a missing upstream payload HostBroker emits 'empty'; the empty string is also accepted."
     },
     "result_sha256": {
       "type": [

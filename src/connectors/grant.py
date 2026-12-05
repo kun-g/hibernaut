@@ -105,14 +105,15 @@ class GrantVerifier:
         if not hmac.compare_digest(claims.args_sha256, digest):
             raise GrantRefused("arguments")
         with self.lock:
-            # A concurrent verifier may already have pruned nonces that expired since the first clock read.
+            # Preserve the replay decision even if this cleanup removes the consumed nonce.
+            replayed = claims.nonce in self.seen
             now = self.clock()
-            if claims.exp <= now:
-                raise GrantRefused("expired")
             for nonce in [n for n, exp in self.seen.items() if exp <= now]:
                 del self.seen[nonce]
-            if claims.nonce in self.seen:
+            if replayed:
                 raise GrantRefused("replayed")
+            if claims.exp <= now:
+                raise GrantRefused("expired")
             self.seen[claims.nonce] = claims.exp
         return claims
 

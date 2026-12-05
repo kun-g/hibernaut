@@ -24,6 +24,13 @@ def test_schema_rejects_unknown_reason():
         validate_against_schema({**make_receipt(), "reason": "call_grant_unknown"}, SCHEMA)
 
 
+@pytest.mark.parametrize("reason", ["empty", ""])
+def test_no_payload_receipt_accepts_both_spellings(reason):
+    record = receipt(connector="host", operation="call", outcome="upstream_error", started=time.monotonic(), reason=reason)
+    assert record["reason"] == reason
+    validate_against_schema(record, SCHEMA)
+
+
 def test_builder_accepts_every_registered_reason():
     reasons = json.loads(SCHEMA.read_text())["properties"]["reason"]["enum"]
     assert set(reasons) == REASONS

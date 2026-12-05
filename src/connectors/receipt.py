@@ -11,7 +11,7 @@ from typing import Any
 OUTCOMES = frozenset({"ok", "approved", "denied", "refused", "rate_limited", "upstream_error", "unavailable"})
 
 REASONS = frozenset({
-    None, "profile_grant", "whitelist", "arguments", "policy", "no_operator", "busy", "empty",
+    None, "profile_grant", "whitelist", "arguments", "policy", "no_operator", "busy", "empty", "",
     "call_grant_malformed", "call_grant_signature", "call_grant_expired", "call_grant_ttl",
     "call_grant_service", "call_grant_tool", "call_grant_arguments", "call_grant_replayed",
 })
