@@ -18,13 +18,20 @@ class TestFailedFetch(TriageCase):
 
         self.assertEqual((result.handled, result.decisions), ((), ()))
         self.assertEqual(len([c for c in self.commands if c[:2] == ["git", "fetch"]]), 1)
+        self.assertCountEqual(result.notes, [
+            f"{wt.name}（{name}）：更新 origin/main 失败，保留工作区，下次巡视再检查"
+            for name, wt in zip(("first", "second"), worktrees, strict=True)
+        ])
         for name, wt in zip(("first", "second"), worktrees, strict=True):
             self.assertTrue(wt.is_dir())
             self.assertEqual(self.sessions.get(f"dev-{name}").status, "active")
             self.assertEqual(self.record(name).state, "local")
-            self.assertTrue(any(wt.name in note and "origin/main" in note for note in result.notes))
 
+        # A new task with the same effective revert as main is reclaimable on the very next round.
+        third = self.workspace("third", "third")
+        git(third, "revert", "--no-edit", "HEAD")
         git(self.primary, "remote", "set-url", "origin", str(self.bare))
         recovered = triage.run()
-        self.assertEqual(recovered.handled, ())
+        self.assertEqual([item.task for item in recovered.handled], ["hb-third（third）"])
+        self.assertFalse(third.exists())
         self.assertCountEqual([ask.task for ask in recovered.decisions], ["hb-first（first）", "hb-second（second）"])
