@@ -12,7 +12,9 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -281,6 +283,51 @@ def test_disconnect_age_survives_dashboard_restart(env: Env, monkeypatch: pytest
         assert check["status"] == status
         assert check["relay"]["down_for_s"] == down_for
         assert check["relay"]["connected"] is (down_for is None)
+
+
+def test_failed_handshakes_preserve_relay_outage(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    from switchboard import relay_agent
+    from switchboard.relay_protocol import Close, WebSocketConnection, Welcome, encode_message
+    from tests.support.switchboard_support import StaticCredentials
+
+    monkeypatch.setattr(relay_agent, "time", SimpleNamespace(monotonic=lambda: env.mono[0]))
+    agent = relay_agent.RelayAgent("ws://relay.test", "hb", lambda _: None, StaticCredentials())
+    monkeypatch.setattr(_HubHandler, "relay_down_for", property(lambda _: agent.disconnected_for()))
+    server = env.server()
+
+    def assert_health(code: int, age: int | None) -> None:
+        actual_code, body, _ = _get(server, "/healthz?force=1")
+        relay = body["checks"]["switchboard"]["relay"]
+        assert actual_code == code
+        assert relay["down_for_s"] == age
+        assert relay["connected"] is (age is None)
+
+    def welcomed(epoch: int) -> Iterator[str | Close]:
+        yield encode_message(Welcome("hb", epoch, heartbeat_sec=30, ack_timeout_sec=10))
+        assert_health(200, None)
+        env.mono[0] += 17  # Separate the disconnect timestamp from agent construction.
+        yield Close(1000)
+
+    def session(frames: Iterator[str | Close]) -> bool:
+        ws = Mock(spec=WebSocketConnection, last_received=env.mono[0])
+        ws.recv.side_effect = frames
+        monkeypatch.setattr(relay_agent, "connect", lambda *args, **kwargs: ws)
+        return agent._session()[0]
+
+    server.start()
+    try:
+        assert session(welcomed(1))
+        assert_health(200, 0)
+        env.mono[0] += 301
+        assert_health(503, 301)
+        for age in (311, 321):
+            env.mono[0] += 10
+            assert not session(iter([Close(1008)]))  # Peer closed before Welcome.
+            assert_health(503, age)
+        assert session(welcomed(2))
+    finally:
+        agent.stop()
+        server.stop()
 
 
 def test_crashed_check_named_without_secret(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
