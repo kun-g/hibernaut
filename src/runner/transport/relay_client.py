@@ -99,6 +99,8 @@ class RunnerRelayAgent:
         self._task: asyncio.Task[None] | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._conn_epoch = 0
+        # What the hub said about itself in the last welcome; {} from a hub that says nothing.
+        self.host_labels: dict[str, str] = {}
 
     @property
     def conn_epoch(self) -> int:
@@ -224,6 +226,10 @@ class RunnerRelayAgent:
                 raise WSProtocolError("expected welcome frame")
             silence = max(self._min_silence, 3 * float(welcome.get("heartbeat_sec", 0)))
             self._conn_epoch = int(welcome["conn_epoch"])
+            labels = welcome.get("host_labels")
+            self.host_labels = (
+                {str(k): str(v) for k, v in cast(Mapping[str, Any], labels).items()} if isinstance(labels, dict) else {}
+            )
             self._connected_event.set()
             _log.info("relay connected (conn_epoch %s)", self._conn_epoch)
 

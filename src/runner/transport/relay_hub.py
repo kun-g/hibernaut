@@ -131,6 +131,8 @@ class RunnerRelayHub:
         self.on_workspace_write: Callable[[RunRequest, str], None] | None = None
         self.on_run_finished: Callable[[], None] | None = None
         self.on_node_online: Callable[[str], None] | None = None
+        # About the host, sent to each node in its welcome (e.g. the code the host runs, for nodes that follow it).
+        self.host_labels: dict[str, str] = {}
         self._admit = admit
         self._token = shared_token
         self._affinity = affinity
@@ -693,6 +695,7 @@ class RunnerRelayHub:
                     "runner_id": runner_id,
                     "conn_epoch": epoch,
                     "heartbeat_sec": self._heartbeat_seconds,
+                    "host_labels": dict(self.host_labels),
                     "ts": utc_now_iso(),
                 },
             )

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Final, cast
 from urllib.parse import urlsplit
 
+from agent_runtime import __version__
 from agent_runtime.adapters.autonomous_node import AutonomousNodeDaemon, notice_run_id
 from agent_runtime.adapters.autonomous_reclaim import ManagedNodeWorkspaces
 from agent_runtime.adapters.autonomous_node import DeliveryAdopter
@@ -37,6 +38,18 @@ from agent_runtime.adapters.storage_sqlite.terminals import SQLiteTerminalBindin
 from agent_runtime.adapters.storage_sqlite.workspaces import SQLiteWorkspaceStore
 from agent_runtime.app.config import HibernautConfig, ProjectConfig, RoleConfig, STEWARD_ROLE, load_config, validate_node_executor
 from agent_runtime.app.node_executors import node_project_executors
+from agent_runtime.app.node_update import (
+    COMMIT_LABEL,
+    RESTART_EXIT,
+    UPDATE_MODES,
+    UPDATE_OFF,
+    VERSION_LABEL,
+    CheckoutFollower,
+    NodeUpdateConfig,
+    checkout_root,
+    follow_main,
+    running_commit,
+)
 from agent_runtime.app.projects import ProjectRouter
 from agent_runtime.core.ports import ExecutorPort
 from runner.protocol import InteractiveSurfaceKind, WorktreeBackendKind
@@ -52,7 +65,9 @@ _TABLES: Final[Mapping[str, frozenset[str]]] = {
     ),
     "relay": frozenset({"url", "token_file", "ca_file"}),
     "hibernaut": frozenset({"config_path", "projects", "roles", "executors"}),
+    "update": frozenset({"mode", "interval_seconds"}),
 }
+_OPTIONAL: Final = frozenset({"update"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +86,7 @@ class AutonomousNodeServiceConfig:
     roles: tuple[str, ...]
 
     executors: tuple[str, ...] = ()
+    update: NodeUpdateConfig = UPDATE_OFF
 
     def ssl_context(self) -> ssl.SSLContext | None:
         if self.ca_file is None:
@@ -88,9 +104,9 @@ def parse_autonomous_node_config(raw: Mapping[str, Any], *, base_dir: Path) -> A
     if unknown:
         raise ValueError(f"unknown tables: {', '.join(unknown)}")
     for name, keys in _TABLES.items():
-        table = raw.get(name)
+        table = raw.get(name, {} if name in _OPTIONAL else None)
         if not isinstance(table, Mapping):
-            raise ValueError(f"[{name}] is required")
+            raise ValueError(f"[{name}] is required" if table is None else f"[{name}] must be a table")
         extra = sorted(str(k) for k in cast(Mapping[str, Any], table) if k not in keys)
         if extra:
             raise ValueError(f"[{name}] has unknown keys: {', '.join(extra)}")
@@ -156,7 +172,15 @@ def parse_autonomous_node_config(raw: Mapping[str, Any], *, base_dir: Path) -> A
     exec_raw = hb.get("executors", [])
     if not isinstance(exec_raw, list) or not all(isinstance(x, str) and x.strip() for x in cast(list[object], exec_raw)):
         raise ValueError("hibernaut.executors must be a list of executor names")
+    upd = cast(Mapping[str, Any], raw.get("update", {}))
+    mode_raw = upd.get("mode", "off")
+    if mode_raw not in UPDATE_MODES:
+        raise ValueError(f"update.mode must be one of {', '.join(UPDATE_MODES)}")
+    interval = upd.get("interval_seconds", 300)
+    if isinstance(interval, bool) or not isinstance(interval, int | float) or interval < 30:
+        raise ValueError("update.interval_seconds must be a number >= 30")
     return AutonomousNodeServiceConfig(
+        update=NodeUpdateConfig(mode=mode_raw, interval_seconds=float(interval)),
         executors=tuple(str(x).strip() for x in cast(list[object], exec_raw)),
         runner_id=runner_id,
         max_concurrent=max_concurrent,
@@ -357,7 +381,9 @@ def _lock_state_dir(state_dir: Path) -> int:
     return fd
 
 
-def _build_daemon(config: AutonomousNodeServiceConfig) -> tuple[AutonomousNodeDaemon, SQLiteDatabase]:
+def _build_daemon(
+    config: AutonomousNodeServiceConfig, running: str | None = None,
+) -> tuple[AutonomousNodeDaemon, SQLiteDatabase]:
     hb_config = load_config(config.hibernaut_config_path)
     executors_by_project, db, managed = _build_node_executors(
         hb_config,
@@ -371,7 +397,9 @@ def _build_daemon(config: AutonomousNodeServiceConfig) -> tuple[AutonomousNodeDa
         executors_by_project=executors_by_project, workspace_free=hb_config.workspace_free,
         worktree_backend=config.worktree_backend,
         interactive_surface=config.interactive_surface,
-        labels=config.labels, reclaim_handler=managed.reclaim,
+        # What code the node runs, for the control host's runtime_status.
+        labels={**config.labels, VERSION_LABEL: __version__, **({COMMIT_LABEL: running} if running else {})},
+        reclaim_handler=managed.reclaim,
         state_dir=config.state_dir,
         adopt_delivery=host_delivery(hb_config.projects, db),
     )
@@ -379,7 +407,9 @@ def _build_daemon(config: AutonomousNodeServiceConfig) -> tuple[AutonomousNodeDa
 
 
 async def serve(config: AutonomousNodeServiceConfig, token: str, stop: asyncio.Event) -> int:
-    daemon, db = _build_daemon(config)
+    root = checkout_root()
+    running = await asyncio.to_thread(running_commit)
+    daemon, db = _build_daemon(config, running)
     agent = RunnerRelayAgent(
         daemon=daemon,
         hub_url=config.relay_url,
@@ -388,13 +418,28 @@ async def serve(config: AutonomousNodeServiceConfig, token: str, stop: asyncio.E
         notices=NodeReviewNotices(db),
     )
     stopping = asyncio.ensure_future(stop.wait())
+    updating: asyncio.Future[bool] | None = None
     try:
         await agent.start()
         _log.info("autonomous node %s serving %s", config.runner_id, config.relay_url)
         finished = asyncio.ensure_future(agent.wait_finished())
-        await asyncio.wait({stopping, finished}, return_when=asyncio.FIRST_COMPLETED)
+        waits: set[asyncio.Future[Any]] = {stopping, finished}
+        if config.update.mode != "off" and running is not None:
+            updating = asyncio.ensure_future(follow_main(
+                daemon, CheckoutFollower(root, config.update.mode), running,
+                host=lambda: agent.host_labels.get(COMMIT_LABEL) or None,
+                interval=config.update.interval_seconds, stop=stop,
+            ))
+            waits.add(updating)
+        elif config.update.mode != "off":
+            _log.warning("not following main: %s is not a git checkout", root)
+        await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        if updating is not None and updating.done() and not updating.cancelled() and updating.result():
+            return RESTART_EXIT
         return 0 if stop.is_set() else 1
     finally:
+        if updating is not None:
+            updating.cancel()
         stopping.cancel()
         await agent.stop()
         await daemon.stop_runs()

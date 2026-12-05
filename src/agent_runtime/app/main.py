@@ -195,6 +195,15 @@ from agent_runtime.adapters.executor_cli.sde import SDE_ROLE, approval_question,
 from agent_runtime.adapters.executor_cli.role_executor import RoleExecutor
 from agent_runtime.adapters.ledger_bridge import RunLedger
 from agent_runtime.adapters.storage_sqlite.ops_status import RunSummary, SQLiteOpsStatus
+from agent_runtime.app.node_update import (
+    NodeSeen,
+    WithNodeVersions,
+    checkout_root,
+    commits_behind,
+    host_labels,
+    node_versions,
+    running_commit,
+)
 from collaboration import CloseoutCoordinator, NotificationPolicyEngine
 from memory_hub import MemoryHubConfig
 from switchboard.ports import AuditSinkPort
@@ -1385,6 +1394,9 @@ def build_daemon_from_config(
         # A reload passes the running one, whose settings cannot change without a restart.
         daemon.runner = runner if runner is not None else open_runner(config)
         node_port = daemon.runner.node_port if daemon.runner is not None else None
+        if node_port is not None:
+            # Nodes that follow main move to the code this host runs, never ahead of it.
+            node_port.host_labels = host_labels()
         if daemon.runner is not None and node_port is not None:
             node_workspaces = SQLiteNodeWorkspaceStore(daemon.db)
             daemon.runner.attach_node_workspaces(node_workspaces)
@@ -1550,6 +1562,17 @@ def build_daemon_from_config(
             ),
         )
 
+        nodes = daemon.runner.node_port if daemon.runner is not None else None
+        if nodes is not None:
+            node_hub, root, host_commit = nodes, checkout_root(), running_commit()
+
+            def _node_versions() -> dict[str, Any]:
+                return node_versions(
+                    (NodeSeen(rec.runner_id, rec.online, rec.capabilities.labels) for rec in node_hub.registry.list_all()),
+                    host_commit=host_commit, behind=lambda commit, host: commits_behind(root, commit, host),
+                )
+
+            ops_status = WithNodeVersions(ops_status, _node_versions)
         # The chat's Steward reads the same status as the system Steward, without any system tool.
         runtime_status = RuntimeStatus(ops_status, daemon.reloads)
 
