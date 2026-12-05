@@ -100,3 +100,28 @@ def test_not_offered_without_a_readonly_runner_and_refused_by_the_generic_cli(tm
     outcome = asyncio.run(plain.execute([event], None, Caps(Policy())))
     assert isinstance(outcome, Emit) and outcome.status == "refused" and "read-only agent" in outcome.messages[0]
     assert not log.exists()
+
+
+def test_the_node_fetches_the_base_branch_before_each_query(tmp_path: Path) -> None:
+    config, _, checkout = _setup(tmp_path)
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(checkout), str(origin)], check=True)
+    subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin", str(origin)], check=True)
+    pusher = tmp_path / "pusher"
+    subprocess.run(["git", "clone", "-q", str(origin), str(pusher)], check=True)
+    (pusher / "NEW.md").write_text("new\n")
+    for args in (("add", "NEW.md"), ("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "new"),
+                 ("push", "-q", "origin", "HEAD:main")):
+        subprocess.run(["git", "-C", str(pusher), *args], check=True)
+    pushed = subprocess.run(["git", "-C", str(pusher), "rev-parse", "HEAD"], capture_output=True, text=True,
+                            check=True).stdout.strip()
+    readonly = ReadonlyAgents(runner_id="mbp-auto", state_dir=tmp_path / "state" / "readonly")
+    try:
+        executor = _built(config, tmp_path, readonly)["remote-claude"]
+        event = Event(inbox_id=INBOX, source="test", external_id="1", payload={"text": plan(("Read", {"file_path": "NEW.md"}))})
+        outcome = asyncio.run(executor.execute([event], None, Caps(Policy())))
+    finally:
+        readonly.close()
+    assert isinstance(outcome, Emit) and outcome.status == "done"
+    assert subprocess.run(["git", "-C", str(checkout), "rev-parse", "refs/remotes/origin/main"], capture_output=True,
+                          text=True, check=True).stdout.strip() == pushed
