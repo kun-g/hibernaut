@@ -264,46 +264,47 @@ def test_shadow_skips_retained_switchboard_urls(env: Env) -> None:
     assert body["checks"]["switchboard"]["status"] == "fail"
 
 
-@pytest.mark.parametrize("reply", [(404, None), (200, "bad json"), (200, {})])
-def test_unreachable_daemon_fails_after_grace_but_invalid_reply_only_warns(
+@pytest.mark.parametrize("reply", [(404, None), (200, None), (200, "bad json"), (200, {}), (200, {"down_for_s": False})])
+def test_missing_and_invalid_relay_status_share_grace(
     env: Env, monkeypatch: pytest.MonkeyPatch, reply: tuple[int, Any],
 ) -> None:
     from dashboard import health
 
     env.daemon = _closed_port()
     server = env.server()
+    get_json = health.http_get_json
+    response: tuple[int, Any] | None = None
 
-    def expect(code: int, status: str) -> None:
+    def probe(url: str, timeout: float) -> dict[str, Any]:
+        if url == f"http://{env.daemon}/relay/status" and response is not None:
+            code, body = response
+            return {"ok": code == 200, "status_code": code, "body": body}
+        return get_json(url, timeout)
+
+    def expect(code: int, status: str, connected: bool | None = None) -> None:
         actual, body, _ = _get(server, "/healthz?force=1")
         check = body["checks"]["switchboard"]
-        assert (actual, check["status"]) == (code, status)
-        assert check["relay"]["connected"] is None
-        assert check["relay"]["down_for_s"] is None
+        assert (actual, check["status"], check["relay"]["connected"]) == (code, status, connected)
 
+    monkeypatch.setattr(health, "http_get_json", probe)
     server.start()
     try:
-        expect(200, "warn")
+        expect(200, "warn")  # Connection refused.
+        response = reply
         env.mono[0] += 299
         expect(200, "warn")
         env.mono[0] += 1
         expect(503, "fail")
-
-        get_json = health.http_get_json
-
-        def reachable(url: str, timeout: float) -> dict[str, Any]:
-            if url == f"http://{env.daemon}/relay/status":
-                code, body = reply
-                return {"ok": code == 200, "status_code": code, "body": body}
-            return get_json(url, timeout)
-
-        with monkeypatch.context() as patch:
-            patch.setattr(health, "http_get_json", reachable)
-            expect(200, "warn")
-            env.mono[0] += 600
-            expect(200, "warn")
-        expect(200, "warn")  # Fresh grace period on the same port.
-        env.mono[0] += 300
-        expect(503, "fail")
+        for age in (None, 400):
+            response = (200, {"down_for_s": age})
+            if age is None:
+                expect(200, "ok", True)
+            else:
+                expect(503, "fail", False)
+            response = reply
+            expect(200, "warn")  # Either valid state starts a fresh grace period.
+            env.mono[0] += 300
+            expect(503, "fail")
     finally:
         server.stop()
 

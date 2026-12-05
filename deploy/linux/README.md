@@ -223,7 +223,7 @@ PYTHONPATH=src python3 -m dashboard --config hibernaut.toml --host 127.0.0.1 --p
 硬检查（`checks` 里逐项给 `status`：`ok` / `warn` / `fail` / `skipped`，和 `detail`）：
 
 - `hb_db`：`hibernaut.db` 能只读打开，且有 `event_inbox`、`sessions`、`worker_leases`。
-- `switchboard`：启用时探测 Hub 的 `/switchboard/healthz`。影子配置禁用时跳过预留的 URL；命令行显式指定 `--hub-url` 时仍探测该 Hub。relay 模式从 hb daemon 的 `/relay/status` 读取当前 WebSocket 会话状态。客户端从启动或最近一次断线起计时，握手成功后清零。断线达到 `--relay-grace`（默认 300 秒）记 `fail`，看板重启不影响计时。若 daemon 未响应 HTTP，看板从第一次发现不可达起计时：宽限期内记 `warn`，期满记 `fail`（503），不要求 Inbox 有待办。此计时在看板重启或收到 HTTP 响应时清零。旧 daemon 返回 404 或返回无效状态时，relay 状态未知，只记 `warn`。
+- `switchboard`：启用时探测 Hub 的 `/switchboard/healthz`。影子配置禁用时跳过预留的 URL；命令行显式指定 `--hub-url` 时仍探测该 Hub。relay 模式从 hb daemon 的 `/relay/status` 读取当前 WebSocket 会话状态。客户端从启动或最近一次断线起计时，握手成功后清零。断线达到 `--relay-grace`（默认 300 秒）记 `fail`，看板重启不影响计时。若看板拿不到有效状态（如连不上、读正文超时、旧 daemon 返回 404、JSON 无效或缺少 `down_for_s`），从首次失败起连续计时：宽限期内记 `warn`，期满记 `fail`（503），不要求 Inbox 有待办。收到有效状态即结束本次计时；看板重启后此计时从头开始。
 - `worker_leases`：租约过期超过 `--lease-grace`（默认 300 秒）而它的 Inbox 还有 `pending` / `processing` 事件，即没人接手的卡死队列。hb 崩溃后留下的过期租约行在下一次取租约前一直在，Inbox 没有待办时不算故障，只计入 `stale_idle`。
 - `workspace_pull`：配了 `--workspace-pull-status`（或 `$HIBERNAUT_WORKSPACE_PULL_STATUS`）才检查：文件缺失、最后一次是 `fail`、或超过 `--workspace-pull-max-age`（默认 1800 秒，即错过约 3 次定时）都是 `fail`；没配是 `skipped`。
 

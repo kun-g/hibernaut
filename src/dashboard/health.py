@@ -65,7 +65,7 @@ class HealthMonitor:
         # Concurrent requests share one evaluation.
         self._lock = threading.Lock()
         self._cached: tuple[float, int, dict[str, Any]] | None = None
-        self._unreachable_daemon: tuple[str, float] | None = None
+        self._status_outage: tuple[str, float] | None = None
 
     def check(self, *, force: bool = False) -> tuple[int, dict[str, Any]]:
         with self._lock:
@@ -229,7 +229,7 @@ class HealthMonitor:
         relay_mode = enabled and sb.get("mode") == "relay"
         hub = self._cfg.hub_base_url
         if not relay_mode:
-            self._unreachable_daemon = None
+            self._status_outage = None
         if not enabled and not self._cfg.hub_url_explicit:
             return _check("skipped", "switchboard disabled")
         if not hub:
@@ -258,26 +258,23 @@ class HealthMonitor:
         observation = http_get_json(url, 3.0)
         grace = self._cfg.relay_grace_seconds
         relay: dict[str, Any] = {"connected": None, "grace_seconds": grace, "down_for_s": None}
-        if observation["status_code"] is None:
-            now = self._probes.monotonic()
-            if self._unreachable_daemon is None or self._unreachable_daemon[0] != url:
-                self._unreachable_daemon = (url, now)
-            elapsed = now - self._unreachable_daemon[1]
-            return _check("fail" if elapsed >= grace else "warn", f"daemon status unreachable for {elapsed:.0f}s",
-                          hub_healthz=hub_info, relay=relay)
-
-        self._unreachable_daemon = None
         state = as_dict(observation["body"])
         age = state.get("down_for_s")
         if observation["ok"] and "down_for_s" in state:
             if age is None:
+                self._status_outage = None
                 relay["connected"] = True
                 return _check("ok", "hub answered and the relay link is connected", hub_healthz=hub_info, relay=relay)
             if (type(age) is int or (type(age) is float and math.isfinite(age))) and age >= 0:
+                self._status_outage = None
                 relay.update(connected=False, down_for_s=round(age))
                 return _check("fail" if age >= grace else "warn", f"relay disconnected for {round(age)}s",
                               hub_healthz=hub_info, relay=relay)
-        return _check("warn", "relay connection state unknown: daemon status unavailable or invalid",
+        now = self._probes.monotonic()
+        if self._status_outage is None or self._status_outage[0] != url:
+            self._status_outage = (url, now)
+        elapsed = now - self._status_outage[1]
+        return _check("fail" if elapsed >= grace else "warn", f"no valid daemon relay status for {elapsed:.0f}s",
                       hub_healthz=hub_info, relay=relay)
 
     def _check_workspace_pull(self) -> dict[str, Any]:
