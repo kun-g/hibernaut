@@ -103,6 +103,7 @@ class RunnerRelayHub:
         path: str = "/ws/runner",
         auth_timeout_seconds: float = 5.0,
         heartbeat_seconds: float = 20.0,
+        stale_after_seconds: float = 180.0,
         ack_timeout_seconds: float = 10.0,
         admit: Callable[[RunnerCapabilities], str | None] | None = None,
         ssl_context: ssl.SSLContext | None = None,
@@ -143,6 +144,10 @@ class RunnerRelayHub:
         self._path = path
         self._auth_timeout = auth_timeout_seconds
         self._heartbeat_seconds = heartbeat_seconds
+        # How long a node may go without answering before its connection and Runs are dropped. A node behind a NetBird
+        # relay loses its tunnel for 40-90 s while the tunnel is rebuilt (MBP, 12-05: 56 rebuilds in two days); TCP
+        # carries on once it is back, so a shorter wait turns each rebuild into lost Runs. Never under two heartbeats.
+        self._stale_after = max(stale_after_seconds, 2 * heartbeat_seconds)
         self._ack_timeout = ack_timeout_seconds
 
         self._server: asyncio.AbstractServer | None = None
@@ -693,6 +698,7 @@ class RunnerRelayHub:
                     "runner_id": runner_id,
                     "conn_epoch": epoch,
                     "heartbeat_sec": self._heartbeat_seconds,
+                    "stale_after_sec": self._stale_after,
                     "ts": utc_now_iso(),
                 },
             )
@@ -826,7 +832,7 @@ class RunnerRelayHub:
             await asyncio.sleep(self._heartbeat_seconds)
             for rid, (ep, daemon) in list(self._local_daemons.items()):
                 self._registry.calibrate_heartbeat(rid, ep, daemon.capabilities_sync())
-            for runner_id in self._registry.sweep_stale(stale_after_seconds=self._heartbeat_seconds * 2.0):
+            for runner_id in self._registry.sweep_stale(stale_after_seconds=self._stale_after):
                 # A node that stopped answering but keeps its socket open would otherwise hold its runs' waiters
                 # forever; closing it ends them the same way a disconnect does.
                 stale = self._conns.get(runner_id)
