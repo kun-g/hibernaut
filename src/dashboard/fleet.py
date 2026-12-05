@@ -8,8 +8,12 @@ import sys
 import threading
 import time
 import tomllib
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+
+from dashboard.observations import read_node
 
 
 def _probe(kind: str, target: dict[str, Any], source: str) -> dict[str, Any]:
@@ -54,19 +58,21 @@ class FleetMonitor:
 
     def snapshot(self, force: bool = False) -> dict[str, Any]:
         with self._lock:
-            if self._cache and time.monotonic() - self._collected < (1 if force else 20):
-                return self._cache
             try:
-                inventory = tomllib.loads(self._path.read_text())
-                source = Path(__file__).with_name("fleet_probe.py").read_text()
-                with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-                    control = pool.submit(_probe, "controller", inventory["controller"], source)
-                    futures = [pool.submit(_probe, "node", target, source) for target in inventory.get("nodes", [])]
-                    hub = control.result()
-                    nodes = [future.result() for future in futures]
+                if not self._cache or time.monotonic() - self._collected >= (1 if force else 20):
+                    inventory = tomllib.loads(self._path.read_text())
+                    source = Path(__file__).with_name("fleet_probe.py").read_text()
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                        control = pool.submit(_probe, "controller", inventory["controller"], source)
+                        futures = {i: pool.submit(_probe, "node", target, source)
+                                   for i, target in enumerate(inventory["nodes"]) if "observation_file" not in target}
+                        self._cache = {"hub": control.result(), "targets": inventory["nodes"],
+                                       "local": {i: future.result() for i, future in futures.items()}}
+                    self._collected = time.monotonic()
+                hub = dict(self._cache["hub"])
+                nodes = [read_node(Path(t["observation_file"]), t["id"], t["name"]) if "observation_file" in t
+                         else dict(self._cache["local"][i]) for i, t in enumerate(self._cache["targets"])]
                 correlate(hub, nodes)
-                self._cache = {"hub": hub, "nodes": nodes}
+                return {"hub": hub, "nodes": nodes, "served_at": datetime.now(UTC).isoformat()}
             except (OSError, KeyError, ValueError, TypeError):
-                self._cache = {"error": "观测配置不可读", "nodes": [], "hub": {}}
-            self._collected = time.monotonic()
-            return self._cache
+                return {"error": "观测配置不可读", "nodes": [], "hub": {}}

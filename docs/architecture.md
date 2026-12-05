@@ -449,7 +449,7 @@
 
 ### 分布式部署的本机看板
 
-看板可用 `--fleet-config` 指定本机可信 TOML。一个 `[controller]` 和任意多个 `[[nodes]]` 各给 `name`、实际 `config` 路径，可选 `ssh`（主机别名）、`python`（服务账户的 Python 3.11+）和 `as_user`。主控 config 在部署检出根目录，节点 config 指向常驻自治进程使用的文件。只给远端账户已有的只读访问，清单只由看板启动者维护。节点增加或退役时调整清单，下次采集生效。
+看板可用 `--fleet-config` 指定本机可信 TOML。一个 `[controller]` 和任意多个 `[[nodes]]` 各给 `name`、实际 `config` 路径，可选 `ssh`（主机别名）、`python`（服务账户的 Python 3.11+）和 `as_user`。主控 config 在部署检出根目录，节点 config 指向常驻自治进程使用的文件。只给远端账户已有的只读访问，清单只由看板启动者维护。节点增加或退役时调整清单，下次采集生效。主控连不进去的节点（如家里的 Mac）改由节点把观测推给主控：`[[nodes]]` 写 `id` 和 `observation_file`，看板只读这个文件（`dashboard/observations.py`），校验节点 ID、字段类型，样本时间按主控时钟超过 90 秒或超前 5 秒都显示未知；推送和落盘的脚本在部署机上，不在本仓库。`fleet.served_at` 给前端校准主控时钟。看板响应超过 2 KB 且浏览器接受 gzip 时压缩返回。
 
 `dashboard/fleet.py` 并行执行 `fleet_probe.py` 的一次性只读观测，复用 20 秒，立即刷新可重新采集。Linux 主控读取实际部署的 HealthMonitor、systemd 用户单元、运行进程和只读 SQLite。节点以进程配置、主控登记和 TCP 两端四元组交叉确认自治 Relay。Switchboard 上联独立核对主控到配置端点的 TCP 连接。TCP 可达与全局健康分别呈现。节点分母为配置的 max_concurrent，分子按同一进程生命周期的未完成回执统计。只汇总在线节点，缺数显示未知。观测超过 90 秒标记过期，采集失败不会回退为本机状态。
 

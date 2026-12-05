@@ -142,8 +142,10 @@ function startPolling(onSnapshot) {
     busy = true;
     try {
       const res = await fetch(`/api/snapshot${force ? "?force=1" : ""}`);
+      const headersAt = performance.now(), wallAt = Date.now();
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      syncFleetClock(data.fleet?.served_at, headersAt, wallAt);
       document.getElementById("lastUpdated").textContent = `更新于 ${fmtTime(data.generated_at)}`;
       previous = data;
       freshness = data.fleet ? [data.fleet.hub, ...data.fleet.nodes].map(s => Boolean(observed(s))).join() : "";

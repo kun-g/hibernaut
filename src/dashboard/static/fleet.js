@@ -2,8 +2,18 @@ function pill(text, color) {
   return `<span class="pill ${color}">${esc(text)}</span>`;
 }
 
+let fleetClock;
+
+function syncFleetClock(stamp, monotonic, wall) {
+  const server = Date.parse(stamp);
+  if (Number.isFinite(server)) fleetClock = {server, monotonic, wall};
+}
+
 function observed(source) {
-  return source?.observed_at && Math.abs(Date.now() - Date.parse(source.observed_at)) < 90000;
+  if (!source?.observed_at || !fleetClock) return false;
+  const elapsed = Math.max(performance.now() - fleetClock.monotonic, Date.now() - fleetClock.wall);
+  const age = fleetClock.server + elapsed - Date.parse(source.observed_at);
+  return age >= -5000 && age < 90000;
 }
 
 function linkState(value) {
@@ -23,7 +33,7 @@ function healthBadge(hub) {
 
 function fleetNodeState(node, hub) {
   if (node.error) return node.error;
-  if (!observed(node)) return node.observed_at ? "数据过期" : "数据源不可达";
+  if (!observed(node)) return node.observed_at ? "观测未知（数据过期）" : "观测未知（数据源不可达）";
   if (!observed(hub)) return "连接未知";
   return node.online === true ? "在线" : node.online === false ? "离线" : "连接未知";
 }
@@ -87,5 +97,5 @@ function renderFleet(fleet) {
           <td class="cell-wrap mono">${esc(row.kept_ref || (row.already_pushed ? "提交已在远端" : "—"))}</td><td>${esc(fmtTime(row.updated_at))}</td></tr>`;
       }).join("") : `<tr><td colspan="5" class="empty">${r ? "暂无自治工作区记录" : "回收账本不可用"}</td></tr>`}</tbody></table></div>
       <div class="fleet-note"><small>主控 node_workspaces · ${r ? `已回收 ${r.reclaimed} · 显示 ${r.rows.length} / ${r.total} 条` : "未知"}</small></div></div>
-    <div class="fleet-note"><small>自治 Relay 由主控登记和两端进程的 TCP 连接核对。槽位来自节点配置，占用来自当前进程尚未结算的 Run 回执。</small></div>`;
+    <div class="fleet-note"><small>观测时间以主控时钟为准，样本满 90 秒显示未知。自治 Relay 由主控登记和两端进程的 TCP 连接核对。槽位来自节点配置，占用来自当前进程尚未结算的 Run 回执。</small></div>`;
 }
