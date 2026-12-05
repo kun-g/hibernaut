@@ -264,13 +264,48 @@ def test_shadow_skips_retained_switchboard_urls(env: Env) -> None:
     assert body["checks"]["switchboard"]["status"] == "fail"
 
 
-def test_daemon_unavailable_is_unknown(env: Env) -> None:
+@pytest.mark.parametrize("reply", [(404, None), (200, "bad json"), (200, {})])
+def test_unreachable_daemon_fails_after_grace_but_invalid_reply_only_warns(
+    env: Env, monkeypatch: pytest.MonkeyPatch, reply: tuple[int, Any],
+) -> None:
+    from dashboard import health
+
     env.daemon = _closed_port()
-    code, body, _ = _probe(env)
-    assert code == 200
-    check = body["checks"]["switchboard"]
-    assert check["status"] == "warn"
-    assert check["relay"]["connected"] is None
+    server = env.server()
+
+    def expect(code: int, status: str) -> None:
+        actual, body, _ = _get(server, "/healthz?force=1")
+        check = body["checks"]["switchboard"]
+        assert (actual, check["status"]) == (code, status)
+        assert check["relay"]["connected"] is None
+        assert check["relay"]["down_for_s"] is None
+
+    server.start()
+    try:
+        expect(200, "warn")
+        env.mono[0] += 299
+        expect(200, "warn")
+        env.mono[0] += 1
+        expect(503, "fail")
+
+        get_json = health.http_get_json
+
+        def reachable(url: str, timeout: float) -> dict[str, Any]:
+            if url == f"http://{env.daemon}/relay/status":
+                code, body = reply
+                return {"ok": code == 200, "status_code": code, "body": body}
+            return get_json(url, timeout)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(health, "http_get_json", reachable)
+            expect(200, "warn")
+            env.mono[0] += 600
+            expect(200, "warn")
+        expect(200, "warn")  # Fresh grace period on the same port.
+        env.mono[0] += 300
+        expect(503, "fail")
+    finally:
+        server.stop()
 
 
 def test_disconnect_age_survives_dashboard_restart(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:

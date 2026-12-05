@@ -65,6 +65,7 @@ class HealthMonitor:
         # Concurrent requests share one evaluation.
         self._lock = threading.Lock()
         self._cached: tuple[float, int, dict[str, Any]] | None = None
+        self._unreachable_daemon: tuple[str, float] | None = None
 
     def check(self, *, force: bool = False) -> tuple[int, dict[str, Any]]:
         with self._lock:
@@ -227,6 +228,8 @@ class HealthMonitor:
         enabled = bool(sb.get("enabled", False))
         relay_mode = enabled and sb.get("mode") == "relay"
         hub = self._cfg.hub_base_url
+        if not relay_mode:
+            self._unreachable_daemon = None
         if not enabled and not self._cfg.hub_url_explicit:
             return _check("skipped", "switchboard disabled")
         if not hub:
@@ -251,10 +254,20 @@ class HealthMonitor:
         elif ":" in host and not host.startswith("["):
             host = f"[{host}]"
         port = channels.get("port", 8080)
-        observation = http_get_json(f"http://{host}:{port}/relay/status", 3.0)
-        state = as_dict(observation["body"])
+        url = f"http://{host}:{port}/relay/status"
+        observation = http_get_json(url, 3.0)
         grace = self._cfg.relay_grace_seconds
         relay: dict[str, Any] = {"connected": None, "grace_seconds": grace, "down_for_s": None}
+        if observation["status_code"] is None:
+            now = self._probes.monotonic()
+            if self._unreachable_daemon is None or self._unreachable_daemon[0] != url:
+                self._unreachable_daemon = (url, now)
+            elapsed = now - self._unreachable_daemon[1]
+            return _check("fail" if elapsed >= grace else "warn", f"daemon status unreachable for {elapsed:.0f}s",
+                          hub_healthz=hub_info, relay=relay)
+
+        self._unreachable_daemon = None
+        state = as_dict(observation["body"])
         age = state.get("down_for_s")
         if observation["ok"] and "down_for_s" in state:
             if age is None:
