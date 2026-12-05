@@ -8,7 +8,6 @@ import subprocess
 import tempfile
 import time
 import unittest
-from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 from agent_runtime.adapters.executor_cli.orca import TerminalUnavailable
@@ -139,7 +138,7 @@ class TestTerminalBackendThroughDaemon(unittest.TestCase):
             conn.close()
 
     def outbox(self):
-        with closing(sqlite3.connect(self.db_path)) as conn:
+        with sqlite3.connect(self.db_path) as conn:
             return [row[0] for row in conn.execute("SELECT content FROM outbox ORDER BY seq")]
 
     def calls(self, role=None):

@@ -7,7 +7,6 @@ import sqlite3
 import tempfile
 import time
 import unittest
-from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 from agent_runtime.adapters.executor_cli.claude_code import ClaudeCodeProfile
@@ -152,11 +151,11 @@ class TestIndependentEventsTalk(unittest.TestCase):
                 conn.close()
 
         def outbox():
-            with closing(sqlite3.connect(db_path)) as conn:
+            with sqlite3.connect(db_path) as conn:
                 return [row[0] for row in conn.execute("SELECT content FROM outbox ORDER BY seq")]
 
         def sessions():
-            with closing(sqlite3.connect(db_path)) as conn:
+            with sqlite3.connect(db_path) as conn:
                 return {row[0]: row[1:] for row in conn.execute(
                     "SELECT correlation_key, executor_id, executor_session_id, session_id FROM sessions")}
 

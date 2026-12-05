@@ -9,7 +9,6 @@ import sqlite3
 import tempfile
 import time
 import unittest
-from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -379,7 +378,7 @@ class TestTwoProjectsThroughTheDaemon(unittest.TestCase):
             return read_jsonl(log)
 
         def delivered():
-            with closing(sqlite3.connect(db_path)) as conn:
+            with sqlite3.connect(db_path) as conn:
                 rows = [r[0] for r in conn.execute("SELECT content FROM outbox ORDER BY seq")]
             return [m for m in rows if "[sde] delivered" in m]
 

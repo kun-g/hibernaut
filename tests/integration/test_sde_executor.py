@@ -7,7 +7,6 @@ import sqlite3
 import tempfile
 import time
 import unittest
-from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -252,7 +251,7 @@ class TestSDEDispatchAndHotReload(unittest.TestCase):
             return [r for r in rows if role is None or r["role"] == role]
 
         def outbox():
-            with closing(sqlite3.connect(db_path)) as conn:
+            with sqlite3.connect(db_path) as conn:
                 return [row[0] for row in conn.execute("SELECT content FROM outbox ORDER BY seq")]
 
         def settings(call):
