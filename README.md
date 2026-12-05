@@ -14,7 +14,7 @@ Hibernaut 是常驻型 Agent（Always-on Agent）的运行时：平时休眠、�
 | 多 Agent 选路 | Agent（角色、Skill、模型、权限边界）与底层执行器（claude / cursor-agent / grok / dsh 等 CLI、Claude Code 启动器）分开配置；Inbox 与 Agent 多对多绑定，按事件指定、会话、Inbox 规则、Inbox 默认、项目与全局默认五级选择；事件指定的 Agent 不在 Inbox 白名单里就明确拒绝 |
 | Steward 与转投 | 项目前台 `steward`：在主检出（或 `workdir`）的 Orca 终端里一次性只读运行，跑完即关；每轮开始前主检出快进到 origin 默认分支，这一轮里不再动；有本地改动、在别的分支、有本地提交、另有一轮正在读、或配置的目录不是仓库顶层时不动它，在提示词里说明并让 Steward 改读 origin 上的版本；没有 Orca 终端就挂起等人批准重试，不作 daemon 子进程；自己答复或用 `forward_to_inbox` 转投给别的 Agent（同项目、最多主动转投 3 次、回投不计、逐次过权限门禁）；单步活由接手的 Agent 直接回复来源，多步活的结果回投给 Steward 汇总。开发结果直接回复或经 Steward 汇总时，飞书单聊和群话题都收到中文短答复和已有的 PR 链接，完整报告可在 hb 查看 |
 | 全局 Steward | 同一个 `steward` 角色绑到不属于项目的 Inbox（如 `user:main`）：能答的自己答（hb 运转得怎样用和系统 Steward 同一份只读的 `runtime_status` 直接答），新活按绑定的 `forward_to` 转投到列出的项目主 Inbox，由项目自己的规则选 Agent；同一个聊天派出的每件活各有会话与 worktree，补充用 `continues` 回到原来那件 |
-| 系统 Steward | 绑在 `sys:ops`（写了 `system_tools = true`）的 `steward`：由全局 Steward 转交，或由绑定飞书群里名单上的人直接说（到了就算人提的，不再确认授权；群里的答复回群），接入新项目（克隆、登记 Orca、建标签、写项目段与 Steward 绑定、加进全局 Steward 的 `forward_to`）、检查各项目缺什么、补上缺的，用只读的 `runtime_status` 回答 hb 运转得怎样（失败和挂起的任务及原因、交付结果、发不出去的消息、各定时任务最近的触发和结果）；改动直接写进 `hibernaut.toml` 并热加载，留备份，热加载不成功就恢复。没有 Shell，不改执行器、权限、交付检查、凭据和自己的绑定。需求见 [`docs/requirements/system-steward.md`](docs/requirements/system-steward.md) |
+| 系统 Steward | 绑在 `sys:ops`（写了 `system_tools = true`）的 `steward`：由全局 Steward 转交，或由绑定飞书群里名单上的人直接说（到了就算人提的，不再确认授权；群里的答复回群），接入新项目（克隆、登记 Orca、建标签、写项目段与 Steward 绑定、加进全局 Steward 的 `forward_to`）、检查各项目缺什么、补上缺的，用只读的 `runtime_status` 回答 hb 运转得怎样（失败和挂起的任务及原因、交付结果、发不出去的消息、各定时任务最近的触发和结果、各自治节点跑的版本和是否落后主控）；改动直接写进 `hibernaut.toml` 并热加载，留备份，热加载不成功就恢复。没有 Shell，不改执行器、权限、交付检查、凭据和自己的绑定。需求见 [`docs/requirements/system-steward.md`](docs/requirements/system-steward.md) |
 | 项目群 | 和合作方的飞书群绑到一个项目的专用 Inbox（`[[feishu_groups]]`，默认 `proj:<p>:chat`），由项目 Steward 处理：名单上的人（含合作方）能问项目的事、派这个项目的开发、开 PR，答复回群；名单成员明确交办且目标清楚时，Steward 直接派工，验收后回原话题；缺材料先做可独立推进的部分。群里谁说的都转不出这个项目，改不了 hb 配置；这个项目的审批只认 `approvers`，卡片不发群里；交付默认只开 PR。需求见 [`docs/requirements/project-group.md`](docs/requirements/project-group.md) |
 | 一句话开新项目 | 在单聊对 Ash（全局 Steward，绑定写 `repo_tools = true`）说「新建项目 X，从 Drive 下最新版本作初始提交，再配好预发布和生产」：Ash 用 `create_repo` 在指定的 GitHub 账号或组织下建私有仓库（没说就用默认 owner，名单外会拒绝。首次提交是 Drive 来源文件夹里该项目最新的文件，压缩包解开；仓库已存在就停），转给系统 Steward 接入 hb，再转给运维 agent（`sys:infra`，绑定写 `ops_tools = true`）在 Dokploy 上建环境：预发布直接部署，生产配好后第一次上线发审批卡、批了才上线。每步结果回同一个单聊，哪步失败停在哪步。Ash 仍没有命令行；运维 agent 只有 `dokploy` 一个工具（跑 workspace 的 Dokploy 脚本，令牌在 macOS 上从钥匙串取、在 Linux 上经 Dokploy 凭据代理，输出打码），生产和删除由代码判定后挂起等批准 |
 | SDE 开发角色 | 在任务 worktree 里测试先行开发，送评审，按评审意见返工；Steward 把新任务转投到 `proj:<p>:sde:<slug>` 时指定 `agent_id = "sde"`（外部派单写的 agent 只作提示，由 Steward 定），项目或 Inbox 也可设为默认 Agent；GitHub Issue 以 `# 标题` + 正文为需求、标题为 PR 标题；整个任务期间能只读检索和打开本项目的记忆（`memory_search`、`memory_read`）；派单写 `attempt_notes = "<目标名>"` 时，SDE 在回执里按对象、文件哈希、方法、实测效果写本轮的记录，任务结束后 hb 把它记进项目记忆 `notes/attempts/<目标名>.md`，下一个同目标的任务按对象或方法查它，只作参考 |
@@ -167,6 +167,8 @@ python3 scripts/run_updating.py --config hibernaut.toml
 | 挂起的会话（等 CI、等审批、等节点上线） | 不占 Run，不等 | 定时器或答复照常唤醒 |
 
 节点断线（主控重启或网络中断）期间，声明 `keeps_runs` 的节点上的 Run 继续跑；这期间它要问主控的工具授权最多等 90 秒，主控回来（重发同一请求）后就在新连接上问，等不到才按拒绝处理。只有节点自己停机时它的 Run 才中断，结果记为 `interrupted`，主控取到后告知任务失败。
+
+自治节点在 node.toml 写 `[update] mode = "pull"`（节点自己的检出）或 `"restart"`（节点直接用主控的检出）后，会在空闲时跟到主控正在跑的提交并重启，不打断在跑的 Run，也不会跑到主控前面，见 `deploy/runner/autonomous-node.example.toml`。
 
 节点要更新到带 `keeps_runs` 的版本才不被等。主控和节点版本混跑时：新主控 + 旧节点按上表第二行；旧主控 + 新节点要避免：旧主控照旧等节点的 Run，但它断线后查不到还在跑的 Run 的回执，会把任务报失败，节点却会跑完。所以先更新主控再更新节点，回退时先回退节点。
 

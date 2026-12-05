@@ -375,6 +375,18 @@ class AutonomousNodeDaemon:
         self._active_runs: dict[str, _ActiveAutonomousRun] = {}
         self._completed_runs: dict[str, RunResult] = {}
         self._run_identities: dict[str, RunIdentity] = {}
+        self._draining = False
+
+    def try_drain(self) -> bool:
+        # Idle, the node takes no new Run until resume_accepting(): it is about to restart onto new code. Both run on
+        # the relay's event loop, so no Run can be accepted between the check and the flag.
+        if self._active_runs or self._active_slots:
+            return False
+        self._draining = True
+        return True
+
+    def resume_accepting(self) -> None:
+        self._draining = False
 
     @property
     def worktrees(self) -> AutonomousWorktreeRegistry:
@@ -414,7 +426,7 @@ class AutonomousNodeDaemon:
         )
 
     def capabilities_sync(self) -> RunnerCapabilities:
-        avail = max(0, self._max_concurrent - self._active_slots)
+        avail = 0 if self._draining else max(0, self._max_concurrent - self._active_slots)
         return RunnerCapabilities(
             runner_id=self._runner_id,
             namespaces=self._namespaces,
@@ -536,6 +548,9 @@ class AutonomousNodeDaemon:
             return self._refused(req, started_at, started_mono, f"workspace_busy: {req.work_key}", error_kind="rate_limit")
         if self._active_slots >= self._max_concurrent:
             return self._refused(req, started_at, started_mono, "slots_full", error_kind="rate_limit")
+        if self._draining:
+            return self._refused(req, started_at, started_mono, "slots_full: restarting onto new code",
+                                 error_kind="rate_limit")
 
         env_raw = req.metadata.get(AUTONOMOUS_ENVELOPE_KEY)
         if not isinstance(env_raw, Mapping):
