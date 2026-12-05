@@ -63,7 +63,7 @@ def _run(tmp_path, monkeypatch, *, host_delivery=HOST_DELIVERY, old_host=False):
     (tmp_path / "node").mkdir()
     node_hb = tmp_path / "node" / "hibernaut.toml"
     node_hb.write_text(NODE_TOML.format(checkout=make_base_repo(tmp_path / "node")))
-    node, db = _build_daemon(AutonomousNodeServiceConfig(
+    node, db, _readonly = _build_daemon(AutonomousNodeServiceConfig(
         runner_id="mbp-auto", max_concurrent=1, worktree_backend="git", interactive_surface="none",
         state_dir=tmp_path / "node" / "state", labels={}, relay_url="", token_file=tmp_path / "unused", ca_file=None,
         hibernaut_config_path=node_hb, projects=(), roles=(), executors=("sde",),

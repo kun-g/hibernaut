@@ -213,6 +213,8 @@ ROLES = BUILTIN_ROLES
 ROLE_DEPLOYMENT_KEYS = frozenset({"interactive", "visible"})
 # On [executors.<id>] it caps all agents running on that driver together, on [agents.<id>] just that agent.
 EXECUTOR_LIMIT_KEYS = frozenset({"max_concurrency"})
+# What a read-only agent ([executors.<id>] readonly = true) may set: the CLI it starts and how long and how many.
+READONLY_EXECUTOR_KEYS = frozenset({"readonly", "command", "timeout_seconds", "max_concurrency"})
 READONLY_CHECKOUT = "readonly"
 
 
@@ -1935,6 +1937,16 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
                 base_limits[str(name)] = base_limit
             continue
         cli_keys = frozenset(f.name for f in dataclasses.fields(CLITemplate)) - {"name"}
+        readonly = item.get("readonly", False)
+        if not isinstance(readonly, bool):
+            raise ValueError(f"executors.{name}.readonly must be true or false")
+        if readonly:
+            # Its launch arguments, tools and workspace are fixed by the read-only runner, not by this table.
+            cli_keys = READONLY_EXECUTOR_KEYS
+            command = item.get("command")
+            if not isinstance(command, str) or not Path(command).is_absolute():
+                raise ValueError(f"executors.{name}.command must be an absolute path for a read-only agent")
+            free.add(name)
         table_entry = _Table(item, f"executors.{name}", cli_keys)
         env_raw = table_entry.table("env").raw
         args = item.get("args", [])
@@ -1974,6 +1986,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
             max_concurrency=_max_concurrency(f"executors.{name}", item),
             quota_errors=parse_quota_errors(f"executors.{name}", item.get("quota_errors")),
             prompt_via=prompt_via,
+            readonly=readonly,
         )
 
     agents: dict[str, AgentConfig] = {

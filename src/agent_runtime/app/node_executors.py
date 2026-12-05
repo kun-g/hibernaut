@@ -12,6 +12,7 @@ from agent_runtime.adapters.executor_cli.reviewer import CoderReviewerExecutor
 from agent_runtime.adapters.executor_cli.worktree import OrcaWorktreeManager
 from agent_runtime.app.config import HibernautConfig, ProjectConfig
 from agent_runtime.app.projects import ProjectRouter
+from agent_runtime.app.readonly_agents import ReadonlyAgents
 from agent_runtime.core.ports import ExecutorPort
 
 
@@ -22,6 +23,7 @@ class NodeExecutorFactory(Protocol):
 def node_project_executors(
     config: HibernautConfig, project: ProjectConfig, names: Sequence[str], *, roles: Mapping[str, ExecutorPort],
     worktrees: OrcaWorktreeManager, visible: OrcaVisibleRunner, managed: ManagedNodeWorkspaces,
+    readonly: ReadonlyAgents | None = None,
 ) -> dict[str, ExecutorPort]:
     checkouts = ProjectRouter([project]).inbox_map(lambda p: p.checkout)
     managed.register(project.name, checkout=Path(project.checkout), backend=project.worktree_backend,
@@ -35,6 +37,10 @@ def node_project_executors(
             if executor.executor_id != name or not callable(executor.execute):
                 raise ValueError(f"{target} did not build executor '{name}'")
             built[name] = executor
+        elif (template := config.executors.get(name)) is not None and template.readonly:
+            # Without a read-only runner (the control host's own node) the agent is not offered here at all.
+            if readonly is not None:
+                built[name] = readonly.bridge(template, project)
         elif name in config.executors:
             built[name] = LocalCLIExecutor(
                 templates=config.executors, default_executor=name, worktree_manager=worktrees,
