@@ -26,6 +26,7 @@ class DashboardConfig:
     relay_grace_seconds: float = 300.0
     workspace_pull_status: Path | None = None
     workspace_pull_max_age: float = 1800.0
+    fleet_config: Path | None = None
     hub_url_explicit: bool = False
 
 
@@ -77,6 +78,7 @@ def resolve_config(
     relay_grace_seconds: float = 300.0,
     workspace_pull_status: Path | str | None = None,
     workspace_pull_max_age: float = 1800.0,
+    fleet_config: Path | str | None = None,
 ) -> DashboardConfig:
     if config_path is not None:
         cfg_file = Path(config_path).expanduser().resolve()
@@ -129,6 +131,7 @@ def resolve_config(
 
     return DashboardConfig(
         hb_root=root_dir,
+        fleet_config=Path(fleet_config).expanduser().resolve() if fleet_config else None,
         hb_config_path=cfg_file,
         hb_db_path=hb_db,
         ledger_db_path=ledger_db,
