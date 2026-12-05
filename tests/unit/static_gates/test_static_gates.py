@@ -41,7 +41,7 @@ def test_ci_runs_every_gate() -> None:
 def test_agents_md_and_readme_list_every_gate() -> None:
     agents = (REPO / "AGENTS.md").read_text(encoding="utf-8")
     section = agents.split("## 5.", 1)[1].split("\n## ", 1)[0]
-    assert section.startswith(" 提交前必跑的四道门禁命令")
+    assert section.startswith(" 测试要求与四道门禁")
     block = re.search(r"```bash\n(.*?)```", section, re.S)
     assert block is not None and block.group(1).split("\n")[:-1] == GATES
     readme = (REPO / "README.md").read_text(encoding="utf-8")

@@ -17,6 +17,7 @@ from agent_runtime.core.models import (
     FORWARD_SOURCE,
     INTERNAL_SOURCES,
     PR_WAKE_SOURCE,
+    FILE_APPROVAL_SOURCE,
     MCP_APPROVAL_SOURCE,
     RETURN_CANCELLED_SOURCE,
     AgentNotAllowed,
@@ -331,9 +332,9 @@ def _superseded(
 
 
 def _emit_task_fields(link: TaskLink, emit: Emit) -> dict[str, Any]:
-    if emit.status == "failed":
+    if emit.status in ("failed", "needs_person"):
         # release returns the task to ready without a new dispatch, so a failing task does not loop.
-        return _task_fields(link, "release", "failed")
+        return _task_fields(link, "release", emit.status)
     if emit.delivery is not None and emit.delivery.state == "pr_open":
         # Still in progress until the PR is merged; the issue or PR closing (work.closed) marks it done.
         return _task_fields(link, "update_stage", "waiting_pr_merge")
@@ -2210,7 +2211,9 @@ class AgentWorker:
         return isinstance(request_id, str) and bool(request_id)
 
     def _matches_pending_approval(self, event: Event) -> bool:
-        if (event.payload.get("event_type") != "approval.decided" and event.source not in (MCP_APPROVAL_SOURCE, ADVICE_SOURCE, PR_WAKE_SOURCE)
+        # A decision posted from an Outbox file for a request no longer open must not start a new session (12-01).
+        if (event.payload.get("event_type") != "approval.decided"
+                and event.source not in (MCP_APPROVAL_SOURCE, FILE_APPROVAL_SOURCE, ADVICE_SOURCE, PR_WAKE_SOURCE)
                 and not is_timed_resume(event)):
             return True
         request_id = event.payload.get("approval_request_id")

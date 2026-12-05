@@ -722,8 +722,8 @@ class BoundaryTests(ServedCase):
         self.assertFalse(given & ({"check_projects", "onboard_project", "complete_project"} | control), given)
         [(failed, said), *refused] = self.answers()
         self.assertFalse(failed, said)
-        self.assertEqual(set(json.loads(said)), {"window", "failed", "suspended", "deliveries", "undelivered_messages",
-                                                 "timers", "not_covered"})
+        self.assertEqual(set(json.loads(said)), {"window", "failed", "needs_person", "suspended", "deliveries",
+                                                 "undelivered_messages", "timers", "not_covered"})
         self.assertEqual([s for f, s in refused if f], [f"unknown tool {t['tool']}" for t in wanted[1:]])
         self.assertEqual(self.events(FORWARD_SOURCE), [])
         self.assertEqual(self.path.read_text(), self.before)

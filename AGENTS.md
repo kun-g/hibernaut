@@ -46,9 +46,11 @@
 - **空类写法**：无字段的数据类或标记类使用 `pass`（如 `class Silent: pass`）。
 - **只留高信号注释**：仅在需要解释非显而易见的约束、并发不变量、安全边界或因果顺序时写简短行内注释。
 
-## 5. 提交前必跑的四道门禁命令
+## 5. 测试要求与四道门禁
 
-每次提交代码前，必须在仓库根目录依次运行并全绿通过：
+开发时跑和改动相关的定向测试（如指定文件，或 `pytest -n auto $(python scripts/select_tests.py)`）。提交前最多跑一次全量；全量里失败的集成测试如果和这次改动无关，只单独复跑失败的那几条，不重跑全量。
+
+四道门禁在仓库根目录依次运行，提交前跑 pytest 以外的三道并全绿，pytest 按上一段：
 
 ```bash
 lint-imports
@@ -62,9 +64,11 @@ pyright
 - `pytest -n auto --dist worksteal -v`：并行跑全量，验证 AST 静态边界测试、Port 契约测试、多 `inbox_id` 并发隔离及 `NewEventPolicy`（`defer`/`fold`/`interrupt`）场景。
 - `pyright`：对 `src/` 下全部包执行 strict 静态类型检查（0 errors, 0 warnings）；`pythonPlatform` 固定为 Linux，与 CI 一致。新增包须加入 `pyrightconfig.json` 的 `include`（`tests/unit/static_gates/` 校验）。
 
+交付检查（`[projects.hibernaut.delivery] checks`）和 CI 照旧跑完整的四道门禁。
+
 新增测试按单个用例分目录（含夹具准备与清理）。全程在进程内运行的放 `tests/unit/`，启动外部进程的放 `tests/integration/`；共用假对象、脚本和建仓工具放 `tests/support/`。从用户入口走真实服务的端到端测试预留，定义见 [`docs/glossary.md`](docs/glossary.md#测试分层)。
 
-分别串行计时：
+串行计时不是提交前必跑项，需要看单元或集成测试的串行耗时时这样跑：
 
 ```bash
 pytest -p no:xdist tests/unit

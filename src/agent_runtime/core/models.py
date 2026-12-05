@@ -17,8 +17,10 @@ PermissionAction: TypeAlias = Literal["allow", "block", "defer"]
 PermissionAsk: TypeAlias = Literal["person", "steward"]
 NewEventPolicy: TypeAlias = Literal["defer", "fold", "interrupt"]
 # How an Emit ended, as the executor states it; channels never infer it from the message text.
-EmitStatus: TypeAlias = Literal["done", "failed", "stopped", "refused"]
-EMIT_STATUSES: tuple[EmitStatus, ...] = ("done", "failed", "stopped", "refused")
+# needs_person: stopped until a person does something (installs an app, binds a group, answers); handled as failed,
+# shown and counted apart from failures.
+EmitStatus: TypeAlias = Literal["done", "failed", "stopped", "refused", "needs_person"]
+EMIT_STATUSES: tuple[EmitStatus, ...] = ("done", "failed", "stopped", "refused", "needs_person")
 # abandoned: a person gave the delivery up (duplicate, fixed elsewhere); nothing is pushed, and the worktree may go.
 DeliveryState: TypeAlias = Literal["local", "pr_open", "merged", "abandoned"]
 MergeHold: TypeAlias = Literal["", "review", "ci", "other"]
@@ -49,9 +51,14 @@ CLOSEOUT_SOURCE = "agent:closeout"
 QUESTION_SOURCE = "agent:development_question"
 ADVICE_SOURCE = "agent:development_answer"
 PR_WAKE_SOURCE = "agent:pr_update"
+# The note the autonomous bridge adds for a node when a task this host ran moves there (its "branch" picks the
+# branch the node's worktree goes on from), or when a Run of the task timed out and the next goes on from its work.
+HANDOVER_SOURCE = "hb:handover"
 INTERNAL_SOURCES = frozenset({FORWARD_SOURCE, RETURN_SOURCE, RETURN_CANCELLED_SOURCE, CLOSE_SOURCE, CLOSEOUT_SOURCE,
-                              QUESTION_SOURCE, ADVICE_SOURCE, PR_WAKE_SOURCE})
+                              QUESTION_SOURCE, ADVICE_SOURCE, PR_WAKE_SOURCE, HANDOVER_SOURCE})
 MCP_APPROVAL_SOURCE = "mcp:approval"
+# The decision an Outbox file's curl command posts to /events.
+FILE_APPROVAL_SOURCE = "events:approval"
 NODE_RECEIPT_REQUEST = "node_receipt"
 
 

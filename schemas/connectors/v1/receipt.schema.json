@@ -83,7 +83,26 @@
         "string",
         "null"
       ],
-      "description": "Why a request was refused: profile_grant, whitelist, arguments, call_grant_<grant refusal>, policy, no_operator or busy; empty for an upstream with no payload."
+      "enum": [
+        null,
+        "profile_grant",
+        "whitelist",
+        "arguments",
+        "policy",
+        "no_operator",
+        "busy",
+        "empty",
+        "",
+        "call_grant_malformed",
+        "call_grant_signature",
+        "call_grant_expired",
+        "call_grant_ttl",
+        "call_grant_service",
+        "call_grant_tool",
+        "call_grant_arguments",
+        "call_grant_replayed"
+      ],
+      "description": "Refusal code, or null when there is no further reason. For a missing upstream payload HostBroker emits 'empty'; the empty string is also accepted."
     },
     "result_sha256": {
       "type": [
