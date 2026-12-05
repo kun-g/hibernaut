@@ -1,0 +1,13 @@
+# Republishes the dashboard when the checkout (moved by hibernaut.service's auto-update) is on a new commit:
+# scripts/dashboard_follow.py builds ~/.local/share/hibernaut-dashboard/releases/<sha12>, tries it on a spare port,
+# repoints `current` (old one becomes `previous`) and restarts hibernaut-dashboard.service. Not enabled by install.sh:
+# the dashboard unit is per host. Set up and roll back as in deploy/linux/README.md「看板跟主控自动发布」.
+[Unit]
+Description=Publish the Hibernaut dashboard from the checkout's commit
+
+[Service]
+Type=oneshot
+Environment=PATH=@BIN@:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# HIBERNAUT_DASHBOARD_HEALTH_URL: where the dashboard unit listens, e.g. http://<netbird ip>:8877/healthz
+EnvironmentFile=-%h/.config/hibernaut/dashboard/follow.env
+ExecStart=%h/.local/bin/python3.13 @CHECKOUT@/scripts/dashboard_follow.py --checkout @CHECKOUT@ --config @CHECKOUT@/hibernaut.toml

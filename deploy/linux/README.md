@@ -231,6 +231,24 @@ PYTHONPATH=src python3 -m dashboard --config hibernaut.toml --host 127.0.0.1 --p
 
 Uptime Kuma 接入：新建监控，类型 **HTTP(s)**，URL 填 `http://127.0.0.1:8877/healthz`（Kuma 不在本机时经 SSH 隧道或内网地址，看板默认只听回环），「接受的状态码」保持 `200-299`，心跳间隔 60 秒：只有 503 告警，`degraded` 仍是绿的。想在 `degraded` 时也看到提示，另建一个 **HTTP(s) - Keyword** 监控，关键字 `"status": "ok"`，通知发到不会半夜打扰的渠道。Prometheus 用 blackbox exporter 的 `http_2xx` 模块抓同一地址即可。
 
+## 看板跟主控自动发布
+
+看板不直接跑检出：主控自动更新随时会挪检出，看板跑在 `~/.local/share/hibernaut-dashboard/releases/` 下按提交导出的目录里。`hibernaut-dashboard-follow.timer` 每 5 分钟跑一次 `scripts/dashboard_follow.py`：检出的 `HEAD` 和 `releases/current` 指的不是同一个提交时，导出这个提交的 `src/` 到 `releases/<sha12>`，先在回环空闲端口起一次、`/` 和 `/api/snapshot` 都答 200 才切换；`current` 改指新目录，原来的改由 `previous` 指着，重启 `hibernaut-dashboard.service`，60 秒内 `HIBERNAUT_DASHBOARD_HEALTH_URL` 不答（503 算答了，那是 hb 的问题不是看板的）就把 `current` 指回去再重启。两种失败都把提交写进 `releases/.failed`，检出不再动就不重试，服务以退出码 1 失败，在 `systemctl --user --failed` 里能看到。脚本只删自己建的 `<sha12>` 目录：`current`、`previous` 之外留最近 1 个，手工命名的发布目录不动。跟的是主控检出（主控跑哪个提交，看板就跟哪个），不会跑到主控前面。
+
+看板单元的 drop-in 指向 `current`，观测清单放在配置目录，不随发布目录走：
+
+```ini
+# ~/.config/systemd/user/hibernaut-dashboard.service.d/release.conf
+[Service]
+WorkingDirectory=%h/.local/share/hibernaut-dashboard/releases/current
+Environment=PYTHONPATH=%h/.local/share/hibernaut-dashboard/releases/current/src
+Environment=HIBERNAUT_DASHBOARD_FLEET=%h/.config/hibernaut/dashboard/fleet.toml
+```
+
+`~/.config/hibernaut/dashboard/follow.env` 写 `HIBERNAUT_DASHBOARD_HEALTH_URL=http://<看板监听地址>:8877/healthz`（不写时用 `127.0.0.1:8877`）。启用：`install.sh` 渲染出两个单元后 `systemctl --user enable --now hibernaut-dashboard-follow.timer`。
+
+回到上一版：`systemctl --user stop hibernaut-dashboard-follow.timer`，`cd ~/.local/share/hibernaut-dashboard/releases && ln -sfn "$(readlink previous)" current`，`systemctl --user restart hibernaut-dashboard`。定时器停着，看板就停在这一版。
+
 ## 每个纳管项目都要在 Orca 里登记
 
 Steward 在项目检出里开 Orca 终端，SDE 让 Orca 在它下面建 worktree；Orca 只认 `orca repo list` 里登记过的路径，没登记的目录（哪怕在已登记的目录下面）回 `selector_not_found`，Steward 报「Orca could not open a terminal」后整个 Run 挂起等审批。2026-12-01 切换后就是这样：验收只走了 kun-g/hibernaut，另外两个纳管项目一个检出没登记，一个连克隆都没有。
