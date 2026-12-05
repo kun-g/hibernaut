@@ -351,6 +351,67 @@ class WorkerTaskLifecycleTests(_WorkerCase):
         [reply] = self.queued()
         self.assertEqual(self.task_fields(reply), {})
 
+    def message(self, external_id: str) -> CanonicalEvent:
+        return CanonicalEvent(
+            source="github", event_type="conversation.message", external_id=external_id, scope=SCOPE,
+            correlation_key=KEY, actor="kun", subject="s", body="go on", metadata={"channel": "github"},
+        )
+
+    async def fail_task(self) -> None:
+        self.deliver(work_ready())
+        self.executor.outcomes.append(Emit(messages=("timed out",), status="failed"))
+        await self.worker.process_inbox(SCOPE)
+        for message in self.queued():
+            self.outbox.mark_sent(message.message_id)
+        session = self.sessions.find_by_correlation_key(SCOPE, KEY)
+        assert session is not None
+        self.assertEqual(session.task_link, TaskLink(task_id="tb_tsk_1", trace_id="trace-1", hop_count=1, released=True))
+
+    async def test_a_released_task_delivered_later_in_its_session_is_claimed_and_completed(self) -> None:
+        await self.fail_task()
+        self.deliver(self.message("comment:resume"))
+        self.executor.outcomes.append(Emit(messages=("merged",), delivery=DeliveryOutcome(state="merged")))
+        await self.worker.process_inbox(SCOPE)
+        claim, result = self.queued()
+        self.assertEqual((claim.metadata["kind"], claim.metadata["task_action"]), ("task_sync", "claim"))
+        self.assertEqual((result.metadata["task_action"], result.metadata["task_id"]), ("complete", "tb_tsk_1"))
+        session = self.sessions.find_by_correlation_key(SCOPE, KEY)
+        assert session is not None
+        self.assertIsNone(session.task_link)
+
+    async def test_a_released_task_with_an_open_pr_later_waits_for_the_merge(self) -> None:
+        await self.fail_task()
+        self.deliver(self.message("comment:resume"))
+        self.executor.outcomes.append(Emit(messages=("PR",), delivery=DeliveryOutcome(state="pr_open")))
+        await self.worker.process_inbox(SCOPE)
+        claim, result = self.queued()
+        self.assertEqual(claim.metadata["task_action"], "claim")
+        self.assertEqual(
+            (result.metadata["task_action"], result.metadata["stage"]), ("update_stage", "waiting_pr_merge")
+        )
+        session = self.sessions.find_by_correlation_key(SCOPE, KEY)
+        assert session is not None
+        self.assertEqual(session.task_link, TaskLink(task_id="tb_tsk_1", trace_id="trace-1", hop_count=1))
+
+    async def test_a_released_task_is_not_reported_by_runs_that_do_not_deliver(self) -> None:
+        await self.fail_task()
+        outcomes: list[RunOutcome] = [
+            Emit(messages=("it failed because...",)), Silent(), Emit(messages=("still failing",), status="failed"),
+            Suspend(request_id="apr_1", prompt="Retry?", session_checkpoint="cp"),
+        ]
+        for index, outcome in enumerate(outcomes):
+            with self.subTest(type(outcome).__name__, index=index):
+                self.deliver(self.message(f"comment:{index}"))
+                self.executor.outcomes.append(outcome)
+                await self.worker.process_inbox(SCOPE)
+                queued = self.queued()
+                self.assertEqual([self.task_fields(m) for m in queued], [{}] * len(queued))
+                for message in queued:
+                    self.outbox.mark_sent(message.message_id)
+                session = self.sessions.find_by_correlation_key(SCOPE, KEY)
+                assert session is not None and session.task_link is not None
+                self.assertTrue(session.task_link.released)
+
     async def test_a_new_dispatch_replaces_the_session_task_link(self) -> None:
         self.deliver(work_ready())
         self.executor.outcomes.append(Emit(messages=("PR",), delivery=DeliveryOutcome(state="pr_open")))
@@ -484,7 +545,7 @@ class SupersededTaskTests(_SupersedeMixin):
         self.assertEqual(actions, [("release", "tb_tsk_a"), ("claim", "tb_tsk_b"), ("release", "tb_tsk_b")])
         after = self.sessions.get(session.session_id)
         assert after is not None
-        self.assertIsNone(after.task_link)
+        self.assertEqual(after.task_link, TaskLink(task_id="tb_tsk_b", trace_id="trace-1", hop_count=1, released=True))
 
 
 class InterruptibleSupersedeTests(_SupersedeMixin):
@@ -702,6 +763,30 @@ class TaskboardClosedLoopTests(unittest.IsolatedAsyncioTestCase):
         # The claim set stage "running"; release returns the task to ready and leaves the stage as it was.
         self.assertEqual(self.status(task_id), ("ready", "running"))
         self.assertEqual(self.taskboard_deliveries_failed(), [])
+
+    async def test_a_failed_task_delivered_by_its_resumed_session_is_done_and_not_dispatched_again(self) -> None:
+        task_id = self.create()
+        self.executor.outcomes.append(Emit(messages=("timed out",), status="failed"))
+        await self.worker.process_inbox(SCOPE)
+        await self.flush()
+        self.assertEqual(self.status(task_id)[0], "ready")
+
+        SwitchboardInboundBridge(EventHandler(inbox=self.inbox)).handle_canonical_event(CanonicalEvent(
+            source="github", event_type="conversation.message", external_id="comment:resume", scope=SCOPE,
+            correlation_key=KEY, actor="kun", subject="s", body="go on", metadata={"channel": "github"},
+        ))
+        self.executor.outcomes.append(Emit(messages=("Merged",), delivery=DeliveryOutcome(state="merged")))
+        await self.worker.process_inbox(SCOPE)
+        await self.flush()
+        self.assertEqual(self.status(task_id)[0], "done")
+        self.assertEqual(self.taskboard_deliveries_failed(), [])
+        # An issue update after the merge (12-05: #243 closing) no longer dispatches the task again.
+        before = self.tb_store.get_task(task_id)
+        assert before is not None
+        self.taskboard.handle_work_updated(source_ref=KEY, patch={"title": "Fix it"}, occurred_at_ms=1)
+        after = self.tb_store.get_task(task_id)
+        assert after is not None
+        self.assertEqual((after.status, after.dispatch_seq), ("done", before.dispatch_seq))
 
     async def test_open_pr_leaves_the_task_in_progress(self) -> None:
         task_id = self.create()

@@ -85,7 +85,8 @@ class RunnerRelayAgent:
         # wss only. None trusts the system's CAs; a node pins its hub's private CA instead.
         self._ssl_context = ssl_context
         # A forwarded connection may stay open while nothing answers behind it: without these the node would wait on it
-        # for good. The silence allowed is three of the hub's heartbeats, and never less than min_silence_seconds.
+        # for good. The silence allowed is three of the hub's heartbeats, never less than min_silence_seconds, and a
+        # heartbeat longer than the hub itself waits (its welcome says how long), so the hub is the one that gives up.
         self._handshake_timeout = handshake_timeout_seconds
         self._min_silence = min_silence_seconds
         self._notices = notices
@@ -224,7 +225,8 @@ class RunnerRelayAgent:
             )
             if welcome.get("type") != "welcome":
                 raise WSProtocolError("expected welcome frame")
-            silence = max(self._min_silence, 3 * float(welcome.get("heartbeat_sec", 0)))
+            heartbeat = float(welcome.get("heartbeat_sec", 0))
+            silence = max(self._min_silence, 3 * heartbeat, float(welcome.get("stale_after_sec", 0)) + heartbeat)
             self._conn_epoch = int(welcome["conn_epoch"])
             labels = welcome.get("host_labels")
             self.host_labels = (
