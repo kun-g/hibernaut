@@ -539,6 +539,21 @@ class EndToEndTests(ChatCase):
         self.assertIn("沿用现有目录", self.launches()[-1]["prompt"])
         self.assertEqual(self.messages("approval_request"), [])
 
+    async def test_dispatcher_executes_a_safe_negative_recommendation(self) -> None:
+        task = "保留已有改动，停止额外工作"
+        self.set_plan([{"calls": [forward("proj:a", task)]}, {"output": {
+            "action": "escalate", "category": "改需求", "impact": "仅结束任务并保留改动",
+            "message": "拒绝仅结束任务，已有提交留在分支。", "recommendation": "拒绝"}}],
+            [{"output": {"status": "needs_input", "decision": dict(DECISION, background="现有实现已保存在分支。",
+                             reason="额外的本地测试失败。", approve="重试本地测试", reject="保留提交，结束任务"),
+                         "question": "是否重试？", "summary": "", "test_evidence": "", "change_kind": "fix",
+                         "change_rationale": "x"}}])
+        await self.chat(task)
+        self.assertEqual(self.cards(), [])
+        [rejection] = self.events("agent:development_rejection")
+        self.assertEqual((rejection.status, rejection.payload["approved"]), ("done", False))
+        self.assertIsNone(self.daemon.sessions.find_by_request_id(rejection.payload["approval_request_id"]))
+
     async def test_an_approval_of_the_project_goes_where_approvals_go(self) -> None:
         task = "升级文件读取权限"
         self.set_plan([{"calls": [forward("proj:a", task)]}, {"output": {"action": "escalate", "category": "改需求", "message": "已查到原需求只允许读取指定目录。", "recommendation": "拒绝"}}], [{"output": {

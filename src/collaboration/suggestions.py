@@ -25,6 +25,8 @@ class SuggestionStore:
             if "section" not in {str(row[1]) for row in db.execute("PRAGMA table_info(handled)")}:
                 db.execute("ALTER TABLE handled ADD COLUMN section TEXT NOT NULL DEFAULT 'handled'")
             db.execute("CREATE TABLE IF NOT EXISTS reports (day TEXT PRIMARY KEY, taken_at REAL NOT NULL)")
+            if "rejection_upto" not in {str(row[1]) for row in db.execute("PRAGMA table_info(reports)")}:
+                db.execute("ALTER TABLE reports ADD COLUMN rejection_upto INTEGER NOT NULL DEFAULT 0")
             db.commit()
 
     def log_handled(self, lines: Sequence[str], section: str = "handled") -> None:
@@ -48,12 +50,17 @@ class SuggestionStore:
             sections.setdefault(str(row[2]), []).append(str(row[1]))
         return (int(rows[-1][0]) if rows else 0), sections
 
-    def mark_reported(self, day: str, upto: int) -> None:
+    def reported_rejection(self) -> int:
+        with closing(sqlite3.connect(self._path)) as db:
+            return int(db.execute("SELECT coalesce(max(rejection_upto), 0) FROM reports").fetchone()[0])
+
+    def mark_reported(self, day: str, upto: int, rejection_upto: int = 0) -> None:
         # Only once the report is in the Outbox: until then the day stays open and its lines stay for a resend.
         # Lines logged after the report was read (above upto) wait for the next one.
         with closing(sqlite3.connect(self._path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute("INSERT INTO reports VALUES (?, ?) ON CONFLICT(day) DO NOTHING", (day, self._clock()))
+            db.execute("INSERT INTO reports (day, taken_at, rejection_upto) VALUES (?, ?, ?) ON CONFLICT(day) DO NOTHING",
+                       (day, self._clock(), rejection_upto))
             db.execute("DELETE FROM handled WHERE id <= ?", (upto,))
 
     def publish(self, suggestions: Sequence[tuple[str, str]]) -> None:

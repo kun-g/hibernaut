@@ -51,6 +51,7 @@ class OutboxDispatcher:
         self._network_backoff_seconds = network
         self._clock = clock
         self._utc_clock = utc_clock
+        self.approval_current: Callable[[str, str], bool] | None = None
         self._last_sent_at: dict[str, float] = {}
 
     async def dispatch_once(self, limit: int = 20) -> int:
@@ -74,6 +75,11 @@ class OutboxDispatcher:
                 continue
 
             try:
+                request = msg.metadata.get("approval_request_id") or msg.metadata.get("request_id")
+                if (msg.metadata.get("kind") == "approval_request" and isinstance(request, str)
+                        and self.approval_current is not None
+                        and not await asyncio.to_thread(self.approval_current, msg.inbox_id, request)):
+                    continue
                 await self._channel.send(msg.inbox_id, msg.content, msg.metadata)
             except Exception as exc:  # noqa: BLE001
                 self._record_failure(msg, str(exc), network=_unreached(exc))
