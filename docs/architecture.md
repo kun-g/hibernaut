@@ -455,6 +455,8 @@
 
 首页与 `/details#fleet` 共用观测，回收明细来自主控 `node_workspaces` 中有 `routed_work_key` 的自治记录，优先展示待回收项，最多 50 条。读写租约阻塞取自最近结果的 `run_active`，不区分持有者是读者或写者。保全取主控已结清记录的 `kept_ref`。原事件、交付、执行账本、ccpeer、Outbox 仍按看板本机配置读取；`/healthz` 继续服务原部署的外部探活。
 
+Linux 主控上看板跟主控检出自动发布（`scripts/dashboard_follow.py`，`hibernaut-dashboard-follow.timer` 每 5 分钟）：检出换了提交就导出该提交的 `src/` 成新发布目录，先在空闲端口试起，再把 `current` 指过去、原来的留作 `previous`，重启看板单元；重启后不答就指回去，失败的提交不再重试。和自治节点跟主控（`[update]`）一样跟主控而不跟 `origin/main`。部署与回滚见 [`deploy/linux/README.md`](../deploy/linux/README.md#看板跟主控自动发布)。
+
 ## 14. Memory Hub：分层预算的项目记忆（`src/memory_hub/`）
 
 `src/memory_hub/` 是只依赖标准库的独立包。`.importlinter` 的 `memory-hub-zero-business-deps` 禁止它导入 `agent_runtime`、`switchboard`、`taskboard`、`runner`、`ledger`；`business-packages-no-memory-hub` 禁止 `switchboard`、`runner`、`taskboard` 导入它；`tests/unit/test_memory_hub.py`、`tests/integration/test_memory_hub.py` 另用 AST 检查。数据契约是 `schemas/v1/memory_{baseline,proposal,search,postmortem}.schema.json`（Draft 2020-12）。项目归属、单写者锁和定时整理由 Hibernaut 接线层负责。

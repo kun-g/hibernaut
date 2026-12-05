@@ -1,0 +1,10 @@
+[Unit]
+Description=Check every 5 minutes whether the dashboard is behind the Hibernaut checkout
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+RandomizedDelaySec=20s
+
+[Install]
+WantedBy=timers.target
