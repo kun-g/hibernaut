@@ -91,7 +91,8 @@ class GrantVerifier:
         claims = self._authentic(token)
         now = self.clock()
         if claims.exp <= now:
-            raise GrantRefused("expired")
+            with self.lock:
+                raise GrantRefused("replayed" if self._seen_before_pruning(claims.nonce, now) else "expired")
         if claims.exp - claims.iat > self.max_ttl or claims.iat > now + _SKEW or claims.exp > now + self.max_ttl + _SKEW:
             raise GrantRefused("ttl")
         if claims.service_id != service_id:
@@ -105,17 +106,20 @@ class GrantVerifier:
         if not hmac.compare_digest(claims.args_sha256, digest):
             raise GrantRefused("arguments")
         with self.lock:
-            # Preserve the replay decision even if this cleanup removes the consumed nonce.
-            replayed = claims.nonce in self.seen
             now = self.clock()
-            for nonce in [n for n, exp in self.seen.items() if exp <= now]:
-                del self.seen[nonce]
-            if replayed:
+            if self._seen_before_pruning(claims.nonce, now):
                 raise GrantRefused("replayed")
             if claims.exp <= now:
                 raise GrantRefused("expired")
             self.seen[claims.nonce] = claims.exp
         return claims
+
+    def _seen_before_pruning(self, nonce: str, now: float) -> bool:
+        # Called under self.lock: an expired entry is evidence of replay for this decision only.
+        replayed = nonce in self.seen
+        for expired in [n for n, exp in self.seen.items() if exp <= now]:
+            del self.seen[expired]
+        return replayed
 
     def _authentic(self, token: object) -> GrantClaims:
         if not isinstance(token, str) or token.count(".") != 2:
