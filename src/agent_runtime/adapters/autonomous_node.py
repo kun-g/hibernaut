@@ -310,6 +310,11 @@ class _NodeRunCapabilities:
         raise ForwardRefused("autonomous node does not forward inboxes directly; return to hub", action="block")
 
 
+class _RunTimedOut(Exception):
+    # The Run reached req.timeout_seconds; an executor's own TimeoutError is a failure with its own cause.
+    pass
+
+
 @dataclass(slots=True)
 class _ActiveAutonomousRun:
     future: asyncio.Future[RunResult]
@@ -619,7 +624,7 @@ class AutonomousNodeDaemon:
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await task
-                    raise TimeoutError
+                    raise _RunTimedOut
                 finally:
                     active.cancel_fn = None
 
@@ -662,7 +667,7 @@ class AutonomousNodeDaemon:
                     duration_ms=duration_ms,
                     error_summary="autonomous run interrupted",
                 )
-            except TimeoutError:
+            except _RunTimedOut:
                 duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
                 result = RunResult(
                     run_id=req.run_id,

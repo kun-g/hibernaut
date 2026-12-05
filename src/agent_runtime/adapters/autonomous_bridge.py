@@ -318,10 +318,12 @@ class AutonomousRunnerBridge:
             session = replace(session, checkpoint=inner_checkpoint, executor_session_id=inner_exec_sid,
                               pending_request_id=pending_req_id)
         timeouts = checkpoint.timeouts if checkpoint else 0
-        # The note goes only to the node: a wait keeps the batch as it came, and the next note counts again.
+        # The note goes only to the node: a wait keeps the batch as it came, and the next note counts again. A turn
+        # resuming the node's own stage (a pending request) goes on from that stage without it: the executor would
+        # take the note for a person's follow-up and develop again.
         sent_events = ([*forward_events, _timeout_note(forward_events, session, timeouts, self._timeout_limit,
                                                        self._timeout)]
-                       if timeouts else forward_events)
+                       if timeouts and not pending_req_id else forward_events)
 
         envelope = pack_envelope(
             events=sent_events,
@@ -392,8 +394,9 @@ class AutonomousRunnerBridge:
             return None, None
 
         def wait_for_node(owner: str | None, unconfirmed: str | None = None, *, offline: Sequence[str] = (),
-                          busy: Sequence[str] = (), timed_out: int = timeouts) -> Suspend:
-            deferred_id, key = deferred_call()
+                          busy: Sequence[str] = (), timed_out: int = timeouts, ran: bool = False) -> Suspend:
+            # A Run that went on may have used the approval it carried (N1-A): the next one asks again.
+            deferred_id, key = (None, None) if ran else deferred_call()
             wait_cp = AutonomousCheckpoint(
                 work_key=work_key,
                 runner_id=owner,
@@ -502,7 +505,7 @@ class AutonomousRunnerBridge:
             # The node keeps the task's worktree as the Run left it (commits and changes alike). The batch goes to
             # the same node again and on from there, until too many Runs in a row ran out of time.
             if timeouts + 1 < self._timeout_limit:
-                return replace(wait_for_node(res.runner_id or pinned_runner, timed_out=timeouts + 1),
+                return replace(wait_for_node(res.runner_id or pinned_runner, timed_out=timeouts + 1, ran=True),
                                telemetry=run_telemetry(res))
             owner = res.runner_id or pinned_runner
             native = _tag_runner_suffix(inner_exec_sid, owner) if owner else inner_exec_sid

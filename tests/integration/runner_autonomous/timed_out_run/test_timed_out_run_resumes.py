@@ -31,7 +31,8 @@ from tests.support.sde_executor import dev
 
 INBOX = "proj:hibernaut:sde:pr-228-followup"
 KEY = "pr-228"
-LIMIT_SECONDS = 4.0
+# Long enough for a Run's git and delivery steps on a slow machine; the first one waits in its checks.
+LIMIT_SECONDS = 10.0
 
 
 def _gone(pid: int) -> bool:

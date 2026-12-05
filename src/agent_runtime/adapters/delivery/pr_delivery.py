@@ -966,6 +966,7 @@ class PRDelivery:
             rec.wait_id, rec.base_moves = "", 0
             self._refuse_closed(req, rec)
             self._prepare(req, rec, is_interrupted)
+            self._checkpoint(is_interrupted)
             self._push(req, rec, exact=exact, vet=vet)
             self._open_pr(req, rec)
         self._confirm(req, rec)
@@ -1415,6 +1416,8 @@ class PRDelivery:
             except FileNotFoundError:
                 code, output = 127, f"{argv[0]}: command not found"
             results.append({"command": shlex.join(argv), "exit_code": code, "output": _tail(output)})
+        # A stop that came while the last check ran ends the delivery here, not after a push.
+        self._checkpoint(is_interrupted)
         rec.checks, rec.checked_sha = results, rec.head_sha
         failed = [r for r in results if r["exit_code"] != 0]
         if failed:
@@ -1432,19 +1435,21 @@ class PRDelivery:
         limit = self._config.check_timeout_seconds
         deadline = time.monotonic() + limit
         with subprocess.Popen(argv, cwd=cwd, env=self._env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              text=True, start_new_session=True) as proc:
+                              text=True, errors="replace", start_new_session=True) as proc:
+            finished = False
             try:
                 while True:
                     try:
                         out, err = proc.communicate(timeout=max(0.0, min(_CHECK_POLL_SECONDS,
                                                                         deadline - time.monotonic())))
+                        finished = True
                         return proc.returncode, out + err
                     except subprocess.TimeoutExpired:
                         self._checkpoint(is_interrupted)
                         if time.monotonic() >= deadline:
                             return 124, f"timed out after {limit:g}s"
             finally:
-                if proc.returncode is None:
+                if not finished:
                     _kill_group(proc)
 
     # --- push and PR ---

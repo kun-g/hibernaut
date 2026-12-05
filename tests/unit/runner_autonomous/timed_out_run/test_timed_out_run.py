@@ -147,3 +147,83 @@ def test_a_check_left_running_stops_at_the_time_limit(tmp_path):
     assert result.status == "timed_out"
     assert stopped.is_set()
     assert took < 5
+
+
+def test_an_executors_own_timeout_is_a_failure_not_the_run_limit(tmp_path):
+    class Failing:
+        async def execute(self, events, session, caps):
+            raise TimeoutError("the model API did not answer")
+
+    async def run():
+        from dataclasses import replace
+
+        from tests.support.autonomous_runner import autonomous_request
+        node = AutonomousNodeDaemon(runner_id="mbp-auto", max_concurrent=1,
+                                    executors_by_project={"demo": {"sde": Failing()}})
+        try:
+            return await node.run(replace(autonomous_request(), timeout_seconds=30))
+        finally:
+            node.close()
+
+    result = asyncio.run(run())
+    # Not sent again as if the Run had used its time: the cause is reported.
+    assert (result.status, result.error_kind) == ("failed", "crash")
+    assert result.error_summary == "TimeoutError: the model API did not answer"
+
+
+def test_a_resumed_stage_that_timed_out_goes_on_without_its_used_approval(tmp_path):
+    # The Run resuming an approved stage may have used the one-time grant it carried before it ran out of time (N1-A),
+    # and the next one resumes the same stage, not told to develop again by a note.
+    from tests.support.autonomous_runner import FakePermissions, HubMemoryCaps
+
+    seen = []
+
+    class Resuming:
+        async def execute(self, events, session, caps):
+            seen.append(([e.source for e in events], [str(e.payload.get("text") or "") for e in events],
+                         session.checkpoint, session.pending_request_id))
+            if len(seen) == 1:
+                await asyncio.sleep(30)
+            return Emit(messages=("delivered",), status="done")
+
+    async def run():
+        from agent_runtime.core.models import SessionRef, Suspend
+        affinity = WorkspaceAffinityStore(tmp_path / "aff.db")
+        hub = RunnerRelayHub(shared_token="test", affinity=affinity)
+        node = AutonomousNodeDaemon(runner_id="mbp-auto", max_concurrent=1,
+                                    executors_by_project={"demo": {"sde": Resuming()}})
+        hub.register_local_node(node)
+        bridge = AutonomousRunnerBridge(runner=hub, executor_id="sde", project_key="demo", timeout_seconds=0.2)
+        approved = AutonomousCheckpoint(work_key="w", runner_id="mbp-auto", inner_checkpoint="delivery_pending",
+                                        pending_request_id="req_delivery", deferred_id="call_1",
+                                        deferred_key="pr.merge:{}")
+        session = SessionRef(session_id="s", inbox_id="demo:main", executor_id="sde", status="suspended",
+                             pending_request_id="req_delivery", checkpoint=approved.dump(), work_key="w")
+        answer = Event(inbox_id="demo:main", session_id="s", source="test", external_id="approved",
+                       payload={"event_type": "approval.decided", "approval_request_id": "req_delivery",
+                                "approved": True})
+        caps = HubMemoryCaps(FakePermissions({}))
+        try:
+            wait = await bridge.execute([answer], session, caps)
+            assert isinstance(wait, Suspend)
+            session = SessionRef(session_id="s", inbox_id="demo:main", executor_id="sde", status="suspended",
+                                 pending_request_id=wait.request_id, checkpoint=wait.session_checkpoint, work_key="w",
+                                 executor_session_id=wait.executor_session_id)
+            wake = Event(inbox_id="demo:main", session_id="s", source="timer:follow_up", external_id="wake",
+                         payload={"event_type": "suspend.elapsed", "approval_request_id": wait.request_id})
+            done = await bridge.execute([wake], session, caps)
+            return AutonomousCheckpoint.load(wait.session_checkpoint), done
+        finally:
+            await hub.stop()
+            node.close()
+            affinity.close()
+
+    waiting, done = asyncio.run(run())
+    assert waiting.timeouts == 1 and waiting.waiting_node
+    assert (waiting.deferred_id, waiting.deferred_key) == (None, None)
+    assert [e.event_id for e in waiting.pending_events] and waiting.pending_request_id == "req_delivery"
+    [_, second] = seen
+    assert second[0] == ["test"]
+    assert not any("previous run" in text for text in second[1])
+    assert second[2:] == ("delivery_pending", "req_delivery")
+    assert done.messages == ("delivered",)

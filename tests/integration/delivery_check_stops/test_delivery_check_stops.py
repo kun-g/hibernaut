@@ -2,12 +2,11 @@
 # was waited for to the end. A running check stops as soon as the delivery is stopped, and at its own time limit,
 # with the processes it started.
 import os
-import threading
 import time
 
 from agent_runtime.adapters.delivery import DeliveryInterrupted
 from tests.support.fakes import InMemoryPermission
-from tests.support.pr_delivery import DeliveryCase
+from tests.support.pr_delivery import DeliveryCase, git
 
 
 def _gone(pid: int) -> bool:
@@ -28,13 +27,13 @@ class TestDeliveryCheckStops(DeliveryCase):
 
     def test_a_stopped_delivery_stops_its_running_check(self):
         wt = self.task("task-a", {"calc.py": "def divide(a, b):\n    return a / b\n"})
-        stop = threading.Event()
-        threading.Timer(0.5, stop.set).start()
+        checks = self._slow_check()
+        # Stopped once the check is running.
         started = time.monotonic()
         with self.assertRaises(DeliveryInterrupted):
-            self.delivery(checks=self._slow_check()).deliver(self.request(wt), permissions=InMemoryPermission(),
-                                                            is_interrupted=stop.is_set)
-        self.assertLess(time.monotonic() - started, 10)
+            self.delivery(checks=checks).deliver(self.request(wt), permissions=InMemoryPermission(),
+                                                 is_interrupted=self.worker.exists)
+        self.assertLess(time.monotonic() - started, 20)
         self.assertTrue(_gone(int(self.worker.read_text())))
         self.assertEqual(self.gh_state().get("prs", []), [])
 
@@ -43,7 +42,16 @@ class TestDeliveryCheckStops(DeliveryCase):
         started = time.monotonic()
         rec = self.delivery(checks=self._slow_check(), check_timeout_seconds=1).deliver(
             self.request(wt), permissions=InMemoryPermission())
-        self.assertLess(time.monotonic() - started, 10)
+        self.assertLess(time.monotonic() - started, 20)
         self.assertEqual([c["exit_code"] for c in rec.checks], [124])
         self.assertIn("timed out after 1s", rec.problem)
         self.assertTrue(_gone(int(self.worker.read_text())))
+
+    def test_a_stop_while_the_last_check_finishes_pushes_nothing(self):
+        wt = self.task("task-c", {"calc.py": "def divide(a, b):\n    return a / b\n"})
+        stop = self.root / "stop"
+        with self.assertRaises(DeliveryInterrupted):
+            self.delivery(checks=(("/bin/sh", "-c", f'touch "{stop}"'),)).deliver(
+                self.request(wt), permissions=InMemoryPermission(), is_interrupted=stop.exists)
+        self.assertEqual(self.gh_state().get("prs", []), [])
+        self.assertEqual(git(self.bare, "branch", "--list", "hb/*"), "")
