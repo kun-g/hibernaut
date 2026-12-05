@@ -26,10 +26,12 @@ hb 用自己的系统用户 `hibernaut`：无 sudo，不在 docker 组，家目�
 | `hibernaut-orca` | `orca serve --bind 127.0.0.1 --no-pairing --supervise`。终端继承这个服务的环境，所以 `PATH` 写在这里（方案 B L8）；`orca.env` 给每个终端设内存上限 |
 | `hibernaut-ccpeer` | ccpeer 接收端 `hibernaut`，`handoff = "peer"` 的项目靠它收结果 |
 | `hibernaut-magpie` | `magpie serve`（127.0.0.1:3425），GPT 模型的网关；它对 ChatGPT 的请求经 Lisa（`magpie-proxy.env`） |
-| `hibernaut-memory-model-proxy` | 记忆整理的模型出口（127.0.0.1:8797），`forward.py` 从 Mac 的 `~/.config/hibernaut/memory-model-proxy/` 拷来，里面没有密钥 |
+| `hibernaut-memory-model-proxy` | 记忆整理的模型出口（127.0.0.1:8797），`forward.py` 从 Mac 的 `~/.config/hibernaut/memory-model-proxy/` 拷来，里面没有密钥。它每次请求读 magpie 的调用方密钥文件 `~/.config/magpie/caller-keys.json`，取名为 `Magpie` 的那把去调 magpie；主机的 magpie 里没建这把密钥时文件不存在，代理对每个请求都回 502（codex-lab 上云后就是这样，记忆整理一次没成功）。所以先在主机的 magpie 建好这把密钥，再在 `hibernaut.toml` 设 `[memory_hub] tidy_model`；codex-lab 从 2026-12-06 起 `tidy_model = ""`，记忆整理是关着的 |
 | `hibernaut` | `bin/run-hibernaut` → `scripts/run_updating.py`，和 Mac 一样自动快进 main |
 | `hibernaut-workspace-pull.timer` | 快进 `~/workspace`；快进不了就失败并写明原因 |
 | `hibernaut-gemini-gateway`、`hibernaut-gemini-tunnel` | Gemini 的 MCP 入口和它的 Cloudflare 隧道。同一条隧道只能一端在跑，切换（第 4 阶段）时才用 `--with-gemini` 打开 |
+
+`hibernaut-ai-quota.service` 和 `.timer`（每 15 分钟跑 `~/workspace/runtime/tools/ai_quota` 的 `collect`，给 model_policy 和 idle_work 读额度）不在 `systemd/` 里，是第 4 阶段切换时手工装的，在主机的 `~/.config/systemd/user/`。主机不采的家用 `Environment=AI_QUOTA_SKIP_PROVIDERS=<逗号分隔的提供方>` 跳过：这几家不记读数也不记错误，不让单元因它们失败。codex-lab 设的是 `claude`：按「Claude 订阅只在 MBP 用」不在这台登 Claude，magpie 的 Claude 卡片一直报未登录，不跳过的话单元每次都以退出码 1 失败。改完 `systemctl --user daemon-reload`，下一次定时运行生效。
 
 GitHub App 的令牌签发方是系统服务，用 [`install-github-app-broker.sh`](install-github-app-broker.sh) 安装（要 sudo，见下节）。Drive 队列的凭据代理也是系统服务，用 [`deploy/gdrive-proxy/install.sh`](../gdrive-proxy/README.md) 安装（要 sudo，`--hb-user hibernaut`）。
 
