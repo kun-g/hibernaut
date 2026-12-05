@@ -11,12 +11,16 @@ from typing import Any, cast
 from agent_runtime.adapters.session_json import forward_from_json, forward_to_json, task_link_from_json, task_link_to_json
 from agent_runtime.adapters.storage_sqlite.db import SQLiteDatabase
 from agent_runtime.core.models import (
+    ADVICE_SOURCE,
     CONFIG_TIMER_PREFIX,
+    FORWARD_SOURCE,
     ConfiguredTimer,
     Event,
     EventStatus,
     OutboxMessage,
     OutboxStatus,
+    QUESTION_SOURCE,
+    REJECTION_SOURCE,
     SessionRef,
     SessionStatus,
     TimerKind,
@@ -35,6 +39,8 @@ class EventDiagnostics:
     last_error: str | None
 
 
+# Matches the expression index idx_inbox_origin.
+_ORIGIN_KEY = "json_extract(payload_json, '$.origin_key')"
 _EVENT_COLUMNS = """event_id, inbox_id, source, external_id, occurred_at,
                    payload_json, session_id, correlation_key, status, seq"""
 
@@ -93,6 +99,40 @@ class SQLiteInboxAdapter:
             )
         return replace(stored, seq=cursor.lastrowid), is_duplicate
 
+    def has_approval_reply(self, inbox_id: str, request: str) -> bool:
+        return self._db.fetchone("SELECT 1 FROM event_inbox WHERE inbox_id = ? AND status IN ('pending', 'processing') "
+                                 "AND json_extract(payload_json, '$.approval_request_id') = ? "
+                                 "AND json_type(payload_json, '$.approved') IN ('true', 'false') LIMIT 1",
+                                 (inbox_id, request)) is not None
+
+    def approval_rejections(self, after: int) -> list[tuple[int, str]]:
+        # The accepted decision itself is the report record, including when the process restarts before the next patrol.
+        rows = self._db.fetchall("SELECT seq, inbox_id, external_id, payload_json FROM event_inbox "
+                                 "WHERE source = ? AND seq > ? AND status NOT IN ('dropped', 'failed') ORDER BY seq",
+                                 (REJECTION_SOURCE, after))
+        lines: list[tuple[int, str]] = []
+        for row in rows:
+            data = json.loads(row["payload_json"])
+            task = data.get("task") or row["inbox_id"]
+            reason = " ".join(str(data["comment"]).split())
+            lines.append((int(row["seq"]), f"{task}（审批 {row['external_id']}）：已拒绝，保留改动。{reason}"))
+        return lines
+
+    def consultation(self, request_id: str) -> tuple[str, str] | None:
+        # Where a dispatcher consultation on this approval stands: ("open", inbox) while a question to any dispatcher
+        # up the chain, or the advice it sent back, is queued or running there; ("asked", last dispatcher) once all of
+        # it is settled; None if none was ever asked.
+        rows = self._db.fetchall(
+            "SELECT inbox_id, source, status FROM event_inbox WHERE status != 'dropped' "
+            "AND ((source = ? AND substr(external_id, 1, ?) = ?) OR (source = ? AND external_id = ?)) ORDER BY seq DESC",
+            (QUESTION_SOURCE, len(request_id) + 1, f"{request_id}:", ADVICE_SOURCE, request_id),
+        )
+        open_row = next((row for row in rows if row["status"] in ("pending", "processing")), None)
+        if open_row is not None:
+            return "open", str(open_row["inbox_id"])
+        asked = next((row for row in rows if row["source"] == QUESTION_SOURCE), None)
+        return None if asked is None else ("asked", str(asked["inbox_id"]))
+
     def has_open_event(self, inbox_id: str, source: str, external_id: str) -> bool:
         row = self._db.fetchone(
             """
@@ -133,6 +173,73 @@ class SQLiteInboxAdapter:
             (inbox_id,),
         )
         return [self._row_to_event(row) for row in rows]
+
+    def list_queued(self, correlation_key: str | None = None) -> list[Event]:
+        rows = self._db.fetchall(
+            f"""
+            SELECT {_EVENT_COLUMNS}
+            FROM event_inbox
+            WHERE status IN ('pending', 'processing') AND (? IS NULL OR correlation_key = ?)
+            ORDER BY seq ASC
+            """,
+            (correlation_key, correlation_key),
+        )
+        return [self._row_to_event(row) for row in rows]
+
+    def inboxes_of(self, source: str, external_id: str) -> list[str]:
+        rows = self._db.fetchall(
+            "SELECT inbox_id FROM event_inbox WHERE source = ? AND external_id = ? ORDER BY seq ASC",
+            (source, external_id),
+        )
+        return list(dict.fromkeys(str(row["inbox_id"]) for row in rows))
+
+    def continued_from(self, origin_key: str) -> list[tuple[str, str]]:
+        rows = self._db.fetchall(
+            f"""
+            SELECT DISTINCT inbox_id, correlation_key FROM event_inbox
+            WHERE {_ORIGIN_KEY} = ? AND source = ? AND json_extract(payload_json, '$.supplement') = 1
+              AND correlation_key IS NOT NULL
+            """,
+            (origin_key, FORWARD_SOURCE),
+        )
+        return [(str(row["inbox_id"]), str(row["correlation_key"])) for row in rows]
+
+    def first_events(self, session_ids: Collection[str]) -> dict[str, Event]:
+        found: dict[str, Event] = {}
+        ids = list(dict.fromkeys(session_ids))
+        # 500 stays under SQLite's smallest default bound-parameter limit (999).
+        for start in range(0, len(ids), 500):
+            part = ids[start : start + 500]
+            placeholders = ",".join("?" for _ in part)
+            rows = self._db.fetchall(
+                f"""
+                SELECT {_EVENT_COLUMNS}
+                FROM event_inbox
+                WHERE seq IN (
+                    SELECT MIN(seq) FROM event_inbox WHERE session_id IN ({placeholders}) GROUP BY session_id
+                )
+                """,
+                tuple(part),
+            )
+            for row in rows:
+                event = self._row_to_event(row)
+                if event.session_id is not None:
+                    found[event.session_id] = event
+        return found
+
+    def events_by_id(self, event_ids: Collection[str]) -> dict[str, Event]:
+        found: dict[str, Event] = {}
+        ids = list(dict.fromkeys(event_ids))
+        for start in range(0, len(ids), 500):
+            part = ids[start : start + 500]
+            placeholders = ",".join("?" for _ in part)
+            rows = self._db.fetchall(
+                f"SELECT {_EVENT_COLUMNS} FROM event_inbox WHERE event_id IN ({placeholders})", tuple(part)
+            )
+            for row in rows:
+                event = self._row_to_event(row)
+                found[event.event_id] = event
+        return found
 
     def claim_pending(self, inbox_id: str, event_ids: Collection[str] | None = None) -> list[Event]:
         wanted = set(event_ids) if event_ids is not None else None
@@ -539,6 +646,24 @@ class SQLiteOutboxAdapter:
             )
             for row in rows
         ]
+
+    def approval_card(self, request_id: str) -> tuple[str, bool] | None:
+        # The latest approval card for this request, and whether it is done travelling: sent, or given up on. A card
+        # held for the digest or still retrying is pending.
+        row = self._db.fetchone(
+            "SELECT content, status FROM outbox WHERE json_extract(metadata_json, '$.kind') = 'approval_request' "
+            "AND coalesce(json_extract(metadata_json, '$.approval_request_id'), json_extract(metadata_json, '$.request_id')) "
+            "= ? ORDER BY seq DESC LIMIT 1",
+            (request_id,),
+        )
+        return None if row is None else (str(row["content"]), row["status"] != "pending")
+
+    def withdraw_approval(self, request_id: str) -> None:
+        # Only unsent cards for the exact request. Sent cards and the resolution event retain the audit trail.
+        with self._db.transaction() as conn:
+            conn.execute("DELETE FROM outbox WHERE status = 'pending' AND json_extract(metadata_json, '$.kind') = "
+                         "'approval_request' AND coalesce(json_extract(metadata_json, '$.approval_request_id'), "
+                         "json_extract(metadata_json, '$.request_id')) = ?", (request_id,))
 
     def mark_sent(self, message_id: str) -> None:
         with self._db.transaction() as conn:

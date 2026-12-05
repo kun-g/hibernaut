@@ -6,9 +6,10 @@ import ipaddress
 import logging
 import ssl
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import Any, cast
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Collection, Mapping, Sequence
 
 from runner.bundle_retention import RecentBundles
 from runner.protocol import (
@@ -29,6 +30,7 @@ from runner.protocol import (
 )
 from runner.registry import (
     NoEligibleRunnerError,
+    NodeAffinityOfflineError,
     NodeRegistry,
     RunnerRouter,
     WorkspaceAffinityStore,
@@ -101,6 +103,7 @@ class RunnerRelayHub:
         path: str = "/ws/runner",
         auth_timeout_seconds: float = 5.0,
         heartbeat_seconds: float = 20.0,
+        stale_after_seconds: float = 180.0,
         ack_timeout_seconds: float = 10.0,
         admit: Callable[[RunnerCapabilities], str | None] | None = None,
         ssl_context: ssl.SSLContext | None = None,
@@ -129,20 +132,32 @@ class RunnerRelayHub:
         self.on_workspace_write: Callable[[RunRequest, str], None] | None = None
         self.on_run_finished: Callable[[], None] | None = None
         self.on_node_online: Callable[[str], None] | None = None
+        # About the host, sent to each node in its welcome (e.g. the code the host runs, for nodes that follow it).
+        self.host_labels: dict[str, str] = {}
         self._admit = admit
         self._token = shared_token
         self._affinity = affinity
         self._registry = registry or NodeRegistry()
+        for caps in affinity.known_nodes():
+            # A node taken off [runner.nodes] could not connect again: it is no one to wait for.
+            if not self._nodes or caps.runner_id in self._nodes:
+                self._registry.remember(caps)
         self._router = RunnerRouter(self._registry, self._affinity)
         self._path = path
         self._auth_timeout = auth_timeout_seconds
         self._heartbeat_seconds = heartbeat_seconds
+        # How long a node may go without answering before its connection and Runs are dropped. A node behind a NetBird
+        # relay loses its tunnel for 40-90 s while the tunnel is rebuilt (MBP, 12-05: 56 rebuilds in two days); TCP
+        # carries on once it is back, so a shorter wait turns each rebuild into lost Runs. Never under two heartbeats.
+        self._stale_after = max(stale_after_seconds, 2 * heartbeat_seconds)
         self._ack_timeout = ack_timeout_seconds
 
         self._server: asyncio.AbstractServer | None = None
         self._conns: dict[str, _RunnerConn] = {}
         self._local_daemons: dict[str, tuple[int, RelayDaemonPort]] = {}
         self._run_to_runner: dict[str, str] = {}
+        # Runs a node has accepted, by run_id: runner_of() names a node only once it took the Run, not one tried first.
+        self._accepted: dict[str, str] = {}
         # Connection epoch each in-flight run was submitted on; a run belongs to that connection only.
         self._run_epoch: dict[str, int] = {}
         self._pending_ack: dict[str, asyncio.Future[dict[str, Any]]] = {}
@@ -178,6 +193,7 @@ class RunnerRelayHub:
         epoch = self._registry.next_epoch(caps.runner_id)
         self._local_daemons[caps.runner_id] = (epoch, daemon)
         self._registry.register(caps.runner_id, epoch, caps)
+        self._affinity.remember_node(caps)
         self._reconcile(caps, daemon.worktrees.list_ready_work_keys())
         if self.on_node_online is not None:
             self.on_node_online(caps.runner_id)
@@ -230,13 +246,36 @@ class RunnerRelayHub:
             raise NoEligibleRunnerError("no online runners connected")
         return online[0].capabilities
 
+    def runner_of(self, run_id: str) -> str | None:
+        # The node that accepted a Run in flight; None before it did (another node may still take it after a refusal).
+        return self._accepted.get(run_id)
+
+    async def wait_online(self, runner_id: str, timeout: float) -> bool:
+        # True once the node is connected; False after timeout.
+        deadline = asyncio.get_running_loop().time() + timeout
+        while runner_id not in self._conns and runner_id not in self._local_daemons:
+            if asyncio.get_running_loop().time() >= deadline:
+                return False
+            await asyncio.sleep(0.05)
+        return True
+
+    def keeps_runs(self, runner_id: str) -> bool:
+        # A node in this process stops with it; a remote one says whether its Runs outlive the connection.
+        if runner_id in self._local_daemons:
+            return False
+        rec = self._registry.get(runner_id)
+        return rec is not None and rec.capabilities.keeps_runs
+
     async def run(
-        self, req: RunRequest, *, caller_id: str = "hibernaut", authorizer: ToolAuthorizer | None = None
+        self, req: RunRequest, *, caller_id: str = "hibernaut", authorizer: ToolAuthorizer | None = None,
+        rejoin: str | None = None,
     ) -> RunResult:
         # run_id is the idempotency key across waiters and retries of one request: every caller of the same run_id
         # shares one submission and one reserved slot, a caller that times out or is cancelled leaves the submission
         # running for the rest, and a finished run is answered from its recorded result. A run_id reused for another
         # request (caller, workspace or executor) is refused, the same rule the daemon applies.
+        # rejoin names the node a Run was sent to before this process started (keeps_runs): the request goes there
+        # alone, without a slot, and the node joins the Run or answers with its result.
         if authorizer is not None:
             req = replace(req, authorize_tools=True)
         elif req.authorize_tools:
@@ -252,7 +291,7 @@ class RunnerRelayHub:
             if self._inflight_identity.get(req.run_id) != identity:
                 raise RunIdConflictError(f"run_id {req.run_id!r} belongs to another request")
         else:
-            task = asyncio.ensure_future(self._submit_and_wait(req, caller_id))
+            task = asyncio.ensure_future(self._submit_and_wait(req, caller_id, rejoin))
             self._inflight[req.run_id] = task
             self._inflight_identity[req.run_id] = identity
             if authorizer is not None:
@@ -280,59 +319,63 @@ class RunnerRelayHub:
                 if (cached := self._finished.get(old)) is not None:
                     self._finished[old] = (cached[0], replace(cached[1], bundle=None))
 
-    async def _submit_and_wait(self, req: RunRequest, caller_id: str) -> RunResult:
-        gate = await self._enter_dispatch_gate(req)
-        try:
-            runner_id, res_fut = await self._dispatch(req, caller_id)
-        finally:
-            self._leave_dispatch_gate(req, gate)
+    async def _submit_and_wait(self, req: RunRequest, caller_id: str, rejoin: str | None = None) -> RunResult:
+        async with self.dispatch_gate(req):
+            runner_id, res_fut = await self._dispatch(req, caller_id, rejoin)
+        self._accepted[req.run_id] = runner_id
         try:
             return await res_fut
         finally:
             self._forget_run(req.run_id)
-            self._registry.release_slot(runner_id)
+            self._accepted.pop(req.run_id, None)
+            if rejoin is None:
+                # A rejoined Run took no slot here: the node counted it in its hello, and the next heartbeat corrects it.
+                self._registry.release_slot(runner_id)
             if runner_id in self._local_daemons:
                 self.refresh_local_node(runner_id)
             if self.on_run_finished is not None and not req.remote_readonly_ok:
                 self.on_run_finished()
 
-    async def _enter_dispatch_gate(self, req: RunRequest | ReclaimRequest) -> _DispatchGate | None:
+    @asynccontextmanager
+    async def dispatch_gate(self, req: RunRequest | ReclaimRequest) -> AsyncGenerator[None, None]:
         # Writes to one workspace are dispatched one at a time, up to the node's acknowledgement: while a claim is
         # unconfirmed nobody else may lean on it, so a rejection proves that no request on that node uses the
         # workspace and the claim can be released.
         if isinstance(req, RunRequest) and req.readonly:
-            return None
+            yield
+            return
         key = (req.namespace, req.project_key, req.owner_scope, req.work_key)
         gate = self._dispatch_gates.get(key)
         if gate is None:
             gate = self._dispatch_gates[key] = _DispatchGate(lock=asyncio.Lock())
         gate.users += 1
         try:
-            await gate.lock.acquire()
-        except BaseException:
+            async with gate.lock:
+                yield
+        finally:
             self._drop_gate_user(key, gate)
-            raise
-        return gate
-
-    def _leave_dispatch_gate(self, req: RunRequest | ReclaimRequest, gate: _DispatchGate | None) -> None:
-        if gate is None:
-            return
-        gate.lock.release()
-        self._drop_gate_user((req.namespace, req.project_key, req.owner_scope, req.work_key), gate)
 
     def _drop_gate_user(self, key: tuple[str, str, str, str], gate: _DispatchGate) -> None:
         gate.users -= 1
         if gate.users == 0 and self._dispatch_gates.get(key) is gate:
             del self._dispatch_gates[key]
 
-    async def _dispatch(self, req: RunRequest, caller_id: str) -> tuple[str, asyncio.Future[RunResult]]:
+    async def _dispatch(
+        self, req: RunRequest, caller_id: str, rejoin: str | None = None
+    ) -> tuple[str, asyncio.Future[RunResult]]:
         excluded: set[str] = set()
         loop = asyncio.get_running_loop()
         while True:
-            runner_id = self._router.select_node(req, exclude=excluded)
-            if not self._registry.reserve_slot(runner_id):
-                excluded.add(runner_id)
-                continue
+            if rejoin is not None:
+                # The node already counts the Run in its slots (the hello reserved them), so none is taken here.
+                runner_id = rejoin
+                if runner_id not in self._conns:
+                    raise NodeAffinityOfflineError(runner_id, req.work_key)
+            else:
+                runner_id = self._router.select_node(req, exclude=excluded)
+                if not self._registry.reserve_slot(runner_id):
+                    excluded.add(runner_id)
+                    continue
             local_entry = self._local_daemons.get(runner_id)
             if local_entry is not None:
                 epoch, daemon = local_entry
@@ -358,7 +401,7 @@ class RunnerRelayHub:
 
             # Claimed in the same loop step that selected the node, before the first await: a concurrent submit for
             # this workspace sees the binding and goes to the same node instead of building a second copy.
-            claimed = not req.readonly and self._claim_workspace(req, runner_id)
+            claimed = not req.readonly and rejoin is None and self._claim_workspace(req, runner_id)
 
             ack_fut: asyncio.Future[dict[str, Any]] = loop.create_future()
             res_fut: asyncio.Future[RunResult] = loop.create_future()
@@ -405,6 +448,9 @@ class RunnerRelayHub:
                         work_key=req.work_key,
                     )
                 if ack.get("reason") == "slots_full":
+                    if rejoin is not None:
+                        # It does not know the Run (it never started it) and has no slot for it now.
+                        raise NodeAffinityOfflineError(runner_id, req.work_key, online=True, busy=True)
                     excluded.add(runner_id)
                     continue
                 raise RuntimeError(f"runner {runner_id!r} rejected run: {ack.get('reason')}")
@@ -524,13 +570,13 @@ class RunnerRelayHub:
 
     async def reclaim_pending(self, req: ReclaimRequest, runner_id: str, *, still_pending: Callable[[], bool]) -> ReclaimResult:
         # A new dispatch can reopen a row while a sweep is working through its list. Recheck under its dispatch lock.
-        gate = await self._enter_dispatch_gate(req)
-        try:
+        async with self.dispatch_gate(req):
             if not still_pending():
                 return ReclaimResult(reclaimed=False, status="blocked", reason="task reopened or reclaim superseded")
+            if not runner_id:
+                # Older ledger rows may predate the acknowledgement identifying their node.
+                return await self.reclaim_workspace(req)
             return await self._reclaim_on_node(req, runner_id, caller_id="hibernaut")
-        finally:
-            self._leave_dispatch_gate(req, gate)
 
     async def _reclaim_on_node(self, req: ReclaimRequest, runner_id: str, *, caller_id: str) -> ReclaimResult:
         # A retry after a lost result can still ask the original owner after its hello dropped the binding.
@@ -642,6 +688,7 @@ class RunnerRelayHub:
             )
             self._conns[runner_id] = conn
             self._registry.register(runner_id, epoch, caps)
+            self._affinity.remember_node(caps)
             ready_keys = hello.get("ready_work_keys")
             if isinstance(ready_keys, list):
                 self._reconcile(caps, cast(list[Mapping[str, str]], ready_keys))
@@ -653,6 +700,8 @@ class RunnerRelayHub:
                     "runner_id": runner_id,
                     "conn_epoch": epoch,
                     "heartbeat_sec": self._heartbeat_seconds,
+                    "stale_after_sec": self._stale_after,
+                    "host_labels": dict(self.host_labels),
                     "ts": utc_now_iso(),
                 },
             )
@@ -786,7 +835,7 @@ class RunnerRelayHub:
             await asyncio.sleep(self._heartbeat_seconds)
             for rid, (ep, daemon) in list(self._local_daemons.items()):
                 self._registry.calibrate_heartbeat(rid, ep, daemon.capabilities_sync())
-            for runner_id in self._registry.sweep_stale(stale_after_seconds=self._heartbeat_seconds * 2.0):
+            for runner_id in self._registry.sweep_stale(stale_after_seconds=self._stale_after):
                 # A node that stopped answering but keeps its socket open would otherwise hold its runs' waiters
                 # forever; closing it ends them the same way a disconnect does.
                 stale = self._conns.get(runner_id)

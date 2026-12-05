@@ -17,6 +17,7 @@ from agent_runtime.core.models import (
     FORWARD_SOURCE,
     INTERNAL_SOURCES,
     PR_WAKE_SOURCE,
+    FILE_APPROVAL_SOURCE,
     MCP_APPROVAL_SOURCE,
     RETURN_CANCELLED_SOURCE,
     AgentNotAllowed,
@@ -73,6 +74,8 @@ from agent_runtime.core.ports import (
     TimerPort,
 )
 from agent_runtime.engine.closing import close_session
+from agent_runtime.engine.handler import REMOTE_KEY, IngestResult
+from agent_runtime.engine.intake import FOR_TASK_KEY, adds_to_task, task_inbox, task_of, to_entrance
 from agent_runtime.engine.forwarding import (
     EventOrigin,
     ForwardStage,
@@ -104,6 +107,53 @@ from agent_runtime.engine.forwarding import (
     withdrawn_forward,
     with_lineage,
 )
+
+
+def dispatcher_question(
+    sender: str,
+    agent: str,
+    payload: Mapping[str, Any],
+    *,
+    sessions: SessionStorePort,
+    permissions: PermissionPort,
+    routes: Callable[[str], InboxRoute | None] | None,
+    named: str | None = None,
+    fallback: bool = False,
+) -> Event | None:
+    # Where a developer's stuck approval goes before a person: the nearest dispatcher on its chain, else the Steward
+    # inbox an operator named, else (fallback, first hop only) the project's main inbox when a Steward answers there
+    # and the task is not in it.
+    # None when there is no such dispatcher, or routing refuses it: the approval then waits for a person.
+    parents: list[str] = list(payload["parents"])
+    receiver: str | None = None
+    dispatch_session = ""
+    route_of: Callable[[str], InboxRoute | None] = routes if routes is not None else (lambda _inbox: None)
+    if parents:
+        parent = sessions.get(parents.pop(0))
+        if parent is None:
+            return None
+        dispatch_session = parent.session_id
+        target, receiver = parent.inbox_id, parent.executor_id
+        refused = return_refusal(ForwardSpec(target_inbox=sender, return_to=target), inbox_id=sender,
+                                 agent_id=agent, payload={"text": payload["question"], "status": "question"},
+                                 permissions=permissions, routes=routes)
+        if refused is not None:
+            return None
+    else:
+        own = route_of(sender) if fallback and not named else None
+        target = named or (own.steward_inbox if own is not None and own.steward_inbox != sender else "")
+        if not target:
+            return None
+        if permissions.check("inbox.forward", {"inbox_id": sender, "agent_id": agent, "target_inbox": target,
+                                               "text": payload["question"], "status": "question"}).action != "allow":
+            return None
+    route = route_of(target)
+    if route is None or route.system or (route.has_bindings and route.binding is None):
+        return None
+    if receiver and route.binding and not route.binding.allows(receiver):
+        return None
+    return Event(inbox_id=target, source=QUESTION_SOURCE, external_id=f"{payload['request']}:{len(parents)}",
+                 payload={**payload, "parents": parents, "agent_id": receiver, "dispatch_session": dispatch_session})
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,7 +324,7 @@ def _superseded(
     dropped: list[TaskLink] = []
     seen = set(released)
     for link in candidates:
-        if link is None or (kept is not None and link.task_id == kept.task_id) or link.task_id in seen:
+        if link is None or link.released or (kept is not None and link.task_id == kept.task_id) or link.task_id in seen:
             continue
         seen.add(link.task_id)
         dropped.append(link)
@@ -282,13 +332,20 @@ def _superseded(
 
 
 def _emit_task_fields(link: TaskLink, emit: Emit) -> dict[str, Any]:
-    if emit.status == "failed":
+    if emit.status in ("failed", "needs_person"):
         # release returns the task to ready without a new dispatch, so a failing task does not loop.
-        return _task_fields(link, "release", "failed")
+        return _task_fields(link, "release", emit.status)
     if emit.delivery is not None and emit.delivery.state == "pr_open":
         # Still in progress until the PR is merged; the issue or PR closing (work.closed) marks it done.
         return _task_fields(link, "update_stage", "waiting_pr_merge")
     return _task_fields(link, "complete")
+
+
+def _delivers(outcome: RunOutcome) -> bool:
+    return (
+        isinstance(outcome, Emit) and outcome.status == "done" and outcome.delivery is not None
+        and outcome.delivery.state in ("local", "pr_open", "merged")
+    )
 
 
 def _routed_agent(
@@ -350,6 +407,8 @@ class AgentWorker:
         permissions: PermissionPort,
         outbox: OutboxPort,
         lock: LockPort,
+        # agent_id -> the gate of its Runs here (its role's table); None: `permissions` for every agent.
+        agent_permissions: Callable[[str], PermissionPort] | None = None,
         sessions: SessionStorePort,
         receipt_transaction: Callable[[], contextlib.AbstractContextManager[object]] = contextlib.nullcontext,
         executor: ExecutorPort | None = None,
@@ -375,8 +434,11 @@ class AgentWorker:
         new_event_policy: NewEventPolicy = "defer",
         interrupt_poll_interval_seconds: float = 0.02,
         max_interrupt_restarts: int = 10,
+        reject_approval: Callable[[SessionRef, str], None] | None = None,
         # When the next morning digest goes out (a to_utc_iso() time); None asks for every approval at once.
         next_digest: Callable[[], str] | None = None,
+        # Places work again as if it came in now (EventHandler.readmit); None: it goes to the main inbox as it is.
+        readmit: Callable[[Event], IngestResult | None] | None = None,
     ) -> None:
         registry: dict[str, ExecutorPort] = dict(executors) if executors is not None else {}
         if executor is not None:
@@ -394,6 +456,7 @@ class AgentWorker:
         self._timers = timers
         self._memory = memory
         self._permissions = permissions
+        self._agent_permissions = agent_permissions
         self._outbox = outbox
         self._executors = registry
         self._project_default_executor = project_default_executor
@@ -418,7 +481,9 @@ class AgentWorker:
         self._new_event_policy: NewEventPolicy = new_event_policy
         self._interrupt_poll_interval_seconds = interrupt_poll_interval_seconds
         self._max_interrupt_restarts = max_interrupt_restarts
+        self._reject_approval = reject_approval
         self._next_digest = next_digest
+        self._readmit = readmit
         self._wake_signals: dict[str, asyncio.Event] = {}
         self._retired = False
         self._interruptible = True
@@ -586,6 +651,11 @@ class AgentWorker:
                                     trace_id=_run_trace_id(batch, session_ref),
                                 )
                             )
+                            continue
+
+                        if (session_ref is None or not is_open(session_ref)) and self._outlived(
+                                inbox_id, batch, session_ref):
+                            completed_or_failed_ids.update(batch_ids)
                             continue
 
                         try:
@@ -834,41 +904,20 @@ class AgentWorker:
         self._reclaim(target)
         return target.session_id
 
+    def _gate(self, agent_id: str | None) -> PermissionPort:
+        if agent_id and self._agent_permissions is not None:
+            return self._agent_permissions(agent_id)
+        return self._permissions
+
     def _queue_event(self, event: Event) -> None:
         _, duplicate = self._inbox.append(event)
         if not duplicate and self._on_forward is not None:
             self._on_forward(event.inbox_id)
 
-    def _dispatcher_question(self, sender: str, agent: str, payload: dict[str, Any], named: str | None = None) -> Event | None:
-        parents: list[str] = list(payload["parents"])
-        receiver: str | None = None
-        dispatch_session = ""
-        if parents:
-            parent = self._sessions.get(parents.pop(0))
-            if parent is None:
-                return None
-            dispatch_session = parent.session_id
-            target, receiver = parent.inbox_id, parent.executor_id
-            refused = return_refusal(ForwardSpec(target_inbox=sender, return_to=target), inbox_id=sender,
-                                     agent_id=agent, payload={"text": payload["question"], "status": "question"},
-                                     permissions=self._permissions, routes=self._routes)
-            if refused is not None:
-                return None
-        elif named:
-            target = named
-            if self._permissions.check("inbox.forward", {"inbox_id": sender, "agent_id": agent,
-                    "target_inbox": target, "text": payload["question"], "status": "question"}).action != "allow":
-                return None
-        else:
-            return None
-        route = self._route(target)
-        if route is None or route.system or (route.has_bindings and route.binding is None):
-            return None
-        if receiver and route.binding and not route.binding.allows(receiver):
-            return None
-        return Event(inbox_id=target, source=QUESTION_SOURCE,
-                                external_id=f"{payload['request']}:{len(parents)}",
-                                payload={**payload, "parents": parents, "agent_id": receiver, "dispatch_session": dispatch_session})
+    def _dispatcher_question(self, sender: str, agent: str, payload: dict[str, Any], named: str | None = None,
+                             *, fallback: bool = False) -> Event | None:
+        return dispatcher_question(sender, agent, payload, sessions=self._sessions, permissions=self._gate(agent),
+                                   routes=self._routes, named=named, fallback=fallback)
 
     async def _consult(self, event: Event) -> None:
         data = event.payload
@@ -881,12 +930,15 @@ class AgentWorker:
             agent = self._agent_for(event.inbox_id, event, agent, None)
             executor = self._executors.get(agent)
             if isinstance(executor, QuestionAdvisorPort):
-                caps = _ScopedCapabilities(self._memory, self._timers, self._permissions, lambda: [],
+                caps = _ScopedCapabilities(self._memory, self._timers, self._gate(agent), lambda: [],
                                            lambda: self._retired, None)
                 advice = await executor.advise(event, caps)
         except Exception:
             logging.getLogger(__name__).exception("Consultation failed for %s", data["request"])
         findings = "\n".join(filter(None, (data["findings"], advice.message)))
+        if advice.action == "reject" and self._reject_approval is not None:
+            self._reject_approval(asker, findings)
+            return
         if advice.action == "upstream":
             question = self._dispatcher_question(event.inbox_id, agent or "", {**data, "findings": findings})
             if question is not None:
@@ -915,6 +967,38 @@ class AgentWorker:
     def _named_session(self, event: Event) -> SessionRef | None:
         sid = event.payload.get("session_id") or event.session_id
         return self._sessions.get(sid) if isinstance(sid, str) and sid else None
+
+    def _outlived(self, inbox_id: str, batch: Sequence[Event], session: SessionRef | None) -> bool:
+        # More of a task that ended before it ran: it is new work, placed again as if it came in now, for the Steward.
+        route = self._route(inbox_id)
+        if not task_inbox(route) or not all(adds_to_task(evt) for evt in batch):
+            return False
+        if session is None:
+            open_keys = {key for status in ("active", "suspended")
+                         for s in self._sessions.list_sessions(inbox_id=inbox_id, status=status)
+                         for key in (s.correlation_key, s.work_key) if key}
+            if any(task_of(evt) in open_keys for evt in batch):
+                # A reviewer's first event of a task still open, under a key of its own.
+                return False
+        assert route is not None
+        # Settled first: still queued, it would name the task's inbox to intake again.
+        self._inbox.mark_done([evt.event_id for evt in batch])
+        refused: list[str] = []
+        for evt in batch:
+            again = replace(evt, payload={k: v for k, v in evt.payload.items() if k != FOR_TASK_KEY},
+                            event_id=new_id("evt"), external_id=f"outlived:{evt.event_id}", session_id=None,
+                            status="pending", seq=None)
+            if self._readmit is None:
+                if evt.payload.get(REMOTE_KEY):
+                    refused.append(evt.event_id)
+                else:
+                    self._queue_event(to_entrance(again, route.main_inbox))
+            elif self._readmit(again) is None:
+                refused.append(evt.event_id)
+        if refused:
+            self._inbox.mark_failed(refused, "The task it was sent for ended before it started, and no entrance of "
+                                             "its project takes it from where it came; send it again as new work")
+        return True
 
     def _belongs_elsewhere(self, inbox_id: str, event: Event) -> bool:
         # An event naming a session of another inbox, whose lease this worker does not hold. Settled here: only
@@ -1219,7 +1303,7 @@ class AgentWorker:
         if chat_reply:
             payload["chat_reply"] = chat_reply
         refusal = return_refusal(spec, inbox_id=inbox_id, agent_id=agent_id, payload=payload,
-                                 permissions=self._permissions, routes=self._routes)
+                                 permissions=self._gate(agent_id), routes=self._routes)
         if refusal is None:
             self._queue_event(return_event(spec, external_id=external_id, payload=payload, sessions=self._sessions))
             return None
@@ -1303,7 +1387,7 @@ class AgentWorker:
                 "it back."
             )}
         refusal = return_refusal(spec, inbox_id=inbox_id, agent_id=held.agent_id, payload=payload,
-                                 permissions=self._permissions, routes=self._routes)
+                                 permissions=self._gate(held.agent_id), routes=self._routes)
         blocked = refusal is not None and refusal.action == "block"
         ended = withdrawn(spec, inbox_id, self._sessions)
         outcome: RunOutcome = Silent()
@@ -1483,7 +1567,7 @@ class AgentWorker:
             session=active_session,
             correlation_key=batch_correlation_key,
             work_key=active_session.work_key,
-            permissions=self._permissions,
+            permissions=self._gate(executor.executor_id),
             sessions=self._sessions,
             registered=self._executors.keys(),
             default_agent=self._default_agent,
@@ -1496,7 +1580,7 @@ class AgentWorker:
         caps: RunCapabilities = _ScopedCapabilities(
             memory=self._memory,
             timers=self._timers,
-            permissions=self._permissions,
+            permissions=self._gate(executor.executor_id),
             _poll_folded=_poll_folded,
             _is_interrupted=interrupted_flag.is_set,
             _forwards=None if inspection else forwards,
@@ -1509,7 +1593,7 @@ class AgentWorker:
         start_link = _task_link(batch, active_session)
         # An interruptible Run may be thrown away, and an interrupted Run writes nothing to the Outbox, so it releases
         # and claims together with its result. A resumed Run was claimed by the process that started it.
-        claimed_link = start_link if not allow_interrupt else None
+        claimed_link = start_link if not allow_interrupt and start_link is not None and not start_link.released else None
         released: set[str] = set()
         if claimed_link is not None:
             superseded = _superseded([previous_link], claimed_link, released)
@@ -1722,7 +1806,7 @@ class AgentWorker:
                 "request": outcome.request_id, "asker": outcome.session_id or active_session.session_id,
                 "brief": outcome.question_brief, "question": outcome.prompt, "findings": "",
                 "parents": list(final_spec.question_parents),
-            }, final_spec.question_inbox)
+            }, final_spec.question_inbox, fallback=True)
         receipt_suspend = isinstance(outcome, Suspend) and all(is_receipt_resume(evt) for evt in batch)
         # Serialize close acceptance with the checkpoint and its approval card, after all asynchronous cleanup.
         with self._receipt_transaction() if receipt_suspend else contextlib.nullcontext():
@@ -2139,7 +2223,9 @@ class AgentWorker:
         return isinstance(request_id, str) and bool(request_id)
 
     def _matches_pending_approval(self, event: Event) -> bool:
-        if (event.payload.get("event_type") != "approval.decided" and event.source not in (MCP_APPROVAL_SOURCE, ADVICE_SOURCE, PR_WAKE_SOURCE)
+        # A decision posted from an Outbox file for a request no longer open must not start a new session (12-01).
+        if (event.payload.get("event_type") != "approval.decided"
+                and event.source not in (MCP_APPROVAL_SOURCE, FILE_APPROVAL_SOURCE, ADVICE_SOURCE, PR_WAKE_SOURCE)
                 and not is_timed_resume(event)):
             return True
         request_id = event.payload.get("approval_request_id")
@@ -2390,8 +2476,8 @@ class AgentWorker:
     ) -> None:
         self._enqueue_task_sync(inbox_id, extra, session_id, _task_fields(link, "release", "failed"), "error")
         current = self._sessions.get(session_id)
-        if current is not None and current.task_link is not None:
-            self._sessions.save(replace(current, task_link=None, updated_at=utc_now_iso()))
+        if current is not None:
+            self._sessions.save(replace(current, task_link=replace(link, released=True), updated_at=utc_now_iso()))
 
     def _archive_into(self, session: SessionRef, following: str) -> None:
         self._sessions.archive_session(session.session_id)
@@ -2424,6 +2510,14 @@ class AgentWorker:
         extra: dict[str, Any] = dict(report_metadata or {})
         # Set while the task goes on with other agents: it moves to that stage instead of being completed.
         elsewhere = "forwarded" if handed_over else "awaiting_return" if awaiting_returns else None
+        # A task an earlier Run released is taken back only by a Run that delivers it (12-05: #243 was merged from
+        # its resumed session, Taskboard never heard, and dispatched it again); otherwise it stays released.
+        held_release: TaskLink | None = None
+        if task_link is not None and task_link.released:
+            if _delivers(outcome):
+                task_link, claim_with_result = replace(task_link, released=False), True
+            else:
+                held_release, task_link = task_link, None
         self._sync_task_switch(
             inbox_id, extra, session_ref.session_id, superseded, task_link if claim_with_result else None
         )
@@ -2447,7 +2541,7 @@ class AgentWorker:
                         pending_request_id=None,
                         updated_at=utc_now_iso(),
                         parent_session_id=session_ref.parent_session_id,
-                        task_link=task_link if elsewhere == "awaiting_return" else None,
+                        task_link=task_link if elsewhere == "awaiting_return" else held_release,
                         forward=forward,
                     )
                 )
@@ -2498,7 +2592,9 @@ class AgentWorker:
                     failed = task_fields["task_action"] == "release"
                     self._enqueue_task_sync(inbox_id, extra, target_sid, task_fields, "error" if failed else "done")
                 keeps_link = task_fields.get("task_action") == "update_stage" and not handed_over
-                emit_link = task_link if keeps_link else None
+                emit_link = task_link if keeps_link else held_release
+                if task_link is not None and task_fields.get("task_action") == "release":
+                    emit_link = replace(task_link, released=True)
                 if target_sid != session_ref.session_id:
                     # Session rotation: archive old session while new session inherits correlation_key & work_key.
                     self._archive_into(session_ref, target_sid)
@@ -2557,7 +2653,7 @@ class AgentWorker:
                         pending_request_id=request_id,
                         updated_at=utc_now_iso(),
                         parent_session_id=session_ref.parent_session_id,
-                        task_link=task_link,
+                        task_link=task_link or held_release,
                         forward=forward,
                     )
                 )

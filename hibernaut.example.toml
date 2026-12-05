@@ -11,7 +11,7 @@ default_agent = "claude"         # [agents.<id>]，或旧写法里作为 agent �
 # 运行日志写在它旁边的 logs/runs/YYYY-MM-DD/<run_id>.log（14 天或 500 MB 滚动清理）。改动需要重启。
 # ledger_db_path = ""
 # 后台回收清扫：启动时一轮，之后每隔这么多秒一轮，回收交付时因排队事件、在线会话等被跳过、PR 已合并且已无人使用的 hb-* worktree；
-# 门禁与回收方式同交付时的回收，跳过只记日志，回收成功才发一条通知；0 = 关闭
+# 门禁与回收方式同交付时的回收，跳过只记日志，回收成功才发一条通知；默认 300，0 = 关闭
 worktree_sweep_interval_seconds = 300.0
 # 派活方（巡视或 Steward）处理不了、交给人的审批，除阻断上线或涉及数据安全的立即发，其余推迟到每天这个时刻随巡视报告发；
 # 须带 UTC 偏移，设成与 [collaboration] look_around_report_at 相同；报告的「要你定」会列出这些审批。不写 = 全部立即发。
@@ -39,13 +39,13 @@ mcp_token_env = "HIBERNAUT_MCP_TOKEN"
 
 # 三层：Executor（[executors.*]，怎么调用一个 CLI / 启动器，没有业务含义）→ Agent（[agents.*]，角色、Skill、模型、权限边界）
 # → Inbox 绑定（[[projects.<name>.inbox_bindings]]，哪个 inbox 用哪些 agent）。
-# 旧写法仍可用：[executors.<id>] 写 role 或 command 即同时是同名 agent。
+# 旧写法仍可用：[executors.<id>] 写 role 或 command 即同时是同名 agent，max_concurrency 和该 role 的选项（如 sde 的 review、reviewer）写在同一节；description 只能写在 [agents.<id>]。
 
 [executors.claude]
 orca_agent = "claude"
 command = "claude"
 args = ["-p", "{prompt}", "--output-format", "json"]
-# 可选：当 session.executor_id == "claude" 且存在 executor_session_id 时，自动使用原生会话续接参数
+# 可选：当 session.executor_id == "claude" 且存在 executor_session_id 时，自动使用原生会话续接参数；不写则每次新开会话
 resume_args = ["-p", "{prompt}", "--resume", "{executor_session_id}", "--output-format", "json"]
 timeout_seconds = 300.0
 # 可选：提示词怎么交给 CLI。stdin（默认）：单独一项 "{prompt}" 从参数里去掉，提示词写进 stdin；没写 "{prompt}" 时同样走 stdin。
@@ -85,7 +85,6 @@ timeout_seconds = 1800.0        # 交互模式下含等人回答的时间
 # model / effort 也可写在这里作默认值，agent 里写的优先
 
 # 独立评审 agent：派单时设 payload.agent_id = "code-reviewer"（旧键 executor_id 仍可用）。只读评审，返回 pass / changes_requested。
-# 旧名 role = "coder-reviewer"、"builtin:coder-reviewer" 仍可用，视为同一角色。
 [agents.code-reviewer]
 role = "code-reviewer"
 executor = "claude-code"
@@ -118,18 +117,17 @@ model = "codex/gpt-6.2-astra"
 role = "sde"
 executor = "claude-code"
 description = "在任务 worktree 里测试先行开发，送评审后交付"
-max_concurrency = 2             # 可选：同时跑这个 agent 的 Inbox 上限；满额时共用 claude-code 的 steward 仍可立即运行
+max_concurrency = 2             # 可选，不写不限：同时跑这个 agent 的 Inbox 上限；满额时共用 claude-code 的 steward 仍可立即运行
 model = "claude-opus-5-5"
 effort = "high"
 review = true                   # true：送 reviewer 评审，changes_requested 时修复后复审，pass 才交付；false：测试与检查完成后直接交付
 reviewer = "code-reviewer"      # review = true 时必填有效值：role = "code-reviewer" 的执行器，或任一普通 CLI 执行器（含内置 claude / cursor-agent / grok / dsh）
 # reviewer = "grok-reviewer"    # 用 [executors.grok-reviewer] 模板非交互评审：prompt 末尾要求只输出一个 JSON 结论，格式错重试一次；模板写 terminal = "orca" 时在 Orca 终端里可旁观。
 #                               # 只读保证较弱：CLI 的工具不受限制，只靠评审前后比对 worktree 指纹，改动了就作废结论并挂起为 review pending。
-#                               # 省略 reviewer 且没有名为 code-reviewer 的执行器时，回退用旧名 coder-reviewer 的评审角色执行器。
 # reviewer = ["grok-reviewer", "gpt-reviewer"]   # 或写评审候选的有序列表：每个任务第一次评审前按 [availability] 的可用表取第一个可用的，
 #                               # 之后各轮、重启、挂起恢复都用它；它报额度用完（quota_errors）才换下一个并重跑这一轮，全不可用则挂起等人。
 #                               # 每项规则同单个名字，不能重复；写代码的和评审的别用同一家模型，由这里的列表自己避开。
-max_review_rounds = 3           # 第 2 轮起只做增量复核（上一轮没修好的项、之后改动引入的新问题），其余降为跟进；超过轮数仍未通过则保持待处理（Suspend），批准再修一轮，拒绝则标注未评审交付
+max_review_rounds = 3           # 默认 3。第 2 轮起只做增量复核（上一轮没修好的项、之后改动引入的新问题），其余降为跟进；超过轮数仍未通过则保持待处理（Suspend），批准再修一轮，拒绝则标注未评审交付
 interactive = true              # 开发对话在交互终端里续接（存活终端或 --resume）；缺后端则挂起并说明原因，批准重试；false 走非交互
 # 可选：同上，省略时用内置 "builtin:sde"（测试先行）。各角色只读自己这一节的 skills，SDE 内置评审用评审者那一节的。
 # 项目自己的流程不写在这里：放在项目仓库根目录，AGENTS.md 写简短通用约束，guidance.toml 登记各规范文档的路径、适用活动、标签和匹配的文件路径。
@@ -150,6 +148,24 @@ checkout_access = "readonly"    # 只能是 readonly（默认值）；steward �
 skills = ["builtin:steward"]    # 可省略，默认即此项
 # workdir = "~/stewards/hibernaut"   # 可选：工作目录（~ 可用，相对路径以本文件所在目录为准），须是 Orca 认得的检出；未写用项目 checkout。多个项目要不同目录就各写一个 steward agent
 # branch = "main"               # 可选：每次运行前核对工作目录的当前分支，不一致则挂起说明原因；只核对，不切换
+
+# 用数据加一个角色，不改代码（可选）：说明、工具、权限、交付格式写在这里，通用执行器在项目主检出里只读跑一轮，
+# 跑完核对检出没被改、交付合 report 的 schema。不能写可写工具（Edit / Write / MultiEdit / NotebookEdit）或 Bash，不能与内置角色同名。
+# 内置的 sde、code-reviewer、steward 也是这样描述的：包内 adapters/executor_cli/skills/<role>/role.toml。
+# [roles.doc-checker]
+# description = "读项目文档，报告与代码对不上的地方"
+# instructions = ["roles/doc-checker/SKILL.md"]       # 相对本文件所在目录
+# tools = ["Read", "Grep", "Glob"]                     # 只能是这三个；每个工具的档位也算进启动
+# report = "roles/doc-checker/report.schema.json"      # JSON Schema（type = object），也可写内联表
+# launch_tool = "doc_checker.launch"                    # 默认 <角色名>.launch；没在权限表里写档位时，每次启动找人批
+# interactive = false
+#
+# [agents.doc-checker]
+# role = "doc-checker"
+# executor = "claude-code"
+#
+# [projects.hibernaut.permissions.roles.doc-checker]
+# allow = ["doc_checker.launch", "Read", "Grep", "Glob"]
 
 [executors.cursor-agent]
 command = "cursor-agent"
@@ -232,7 +248,7 @@ name = "disk-check"
 inbox_id = "sys:disk-check"
 interval_seconds = 900
 enabled = false                 # 默认 true
-payload = { volume = "local" }  # 可选，传给脚本的事件数据在 payload.data
+payload = { volume = "local" }  # 可选，不写为空；传给脚本的事件数据在 payload.data
 # start_at = 2026-12-07T09:40:00+08:00   # 可选，须带时区：到点钉在 start_at + k × interval_seconds（如每周一 09:40）
 
 # 系统 Steward：接入项目、检查和补齐项目配置（工具 check_projects、onboard_project、complete_project）。改动写进本文件并热加载，
@@ -352,7 +368,7 @@ worktree_backend = "orca"    # orca | git
 terminal_backend = "orca"    # orca | none；交互角色会话的后端，与 worktree_backend 独立。默认：orca 项目为 orca，git 项目为 none
 orca_create_terminal = false    # agent launch opens its own terminal
 handoff = "mcp"              # mcp | peer；Claude Code 角色会话取任务、交结果的方式。peer 需要下面 [peer] 的接收端常驻（hb 启动时检查，不在则启动失败）
-# 可选：项目级默认 agent（未设置时回退到 runtime.default_agent）。旧键 executor 仍可读
+# 可选：项目级默认 agent（未设置时回退到 runtime.default_agent）。旧键 executor 已不再接受
 default_agent = "steward"
 # 可选：本项目同时在跑的 Inbox 上限，跨所有 Runner 合计（见 [runner.local]）
 # max_concurrency = 2
@@ -383,27 +399,41 @@ agents = ["sde", "code-reviewer"]
 [projects.hibernaut.delivery]
 open_pr = true                  # 合并最新 origin/main、按 change_kind 定版本、跑 checks、推任务分支（不强推）、创建或复用 PR
 auto_merge = false              # true：仅在独立评审 pass 且 CI 全部通过后合并，回执记录版本与实际合并 SHA；需 open_pr = true
-base_branch = "main"
-remote = "origin"
-version_file = "src/agent_runtime/__init__.py"   # 版本唯一来源；breaking→major，feature→minor，fix→patch，test_docs→不变
-version_pattern = '__version__\s*=\s*"(?P<version>[0-9]+\.[0-9]+\.[0-9]+)"'
-title_template = "Hibernaut {version}: {title}"  # 版本未变时只用 title
+base_branch = "main"            # 默认 "main"
+remote = "origin"               # 默认 "origin"
+version_file = "src/agent_runtime/__init__.py"   # 版本唯一来源；breaking→major，feature→minor，fix→patch，test_docs→不变。`.py` / `.pyw` 读模块级 `__version__ = "X.Y.Z"`，`.go` 读包级 `const Version = "X.Y.Z"`；不写则不改版本号
 checks = [["lint-imports"], ["ruff", "check"], ["pytest", "-n", "auto", "--dist", "worksteal", "-v"], ["pyright"]]   # 仓库门禁，按序在任务 worktree 运行，任一失败则不推送
-check_timeout_seconds = 1800.0
-require_review = true           # 合并前要求独立评审 pass
-require_ci = true               # 合并前要求 PR 的 CI 全部通过（gh pr checks）
-ci_timeout_seconds = 1800.0     # 等 CI 的上限；超时则挂起，批准后再查
-ci_poll_seconds = 30.0          # 兼容同步交付调用；SDE 用 webhook 唤醒，截止时重查
+check_timeout_seconds = 1800.0  # 默认 1800
+require_review = true           # 默认 true：合并前要求独立评审 pass
+require_ci = true               # 默认 true：合并前要求 PR 的 CI 全部通过（gh pr checks）
+ci_timeout_seconds = 1800.0     # 默认 1800：等 CI 的上限；超时则挂起，批准后再查
+ci_poll_seconds = 30.0          # 默认 30：兼容同步交付调用；SDE 用 webhook 唤醒，截止时重查
 merge_method = "squash"         # squash | merge | rebase
-max_handbacks = 2               # 合入主干出现版本号以外的冲突、或合入后检查失败时，交回同一 SDE 会话解决（手工解冲突后一律复审两次快照间的变更，检查失败后的修复按增量复审，之后自动续交付）的次数；超过后挂起等人，人批准后重新计数；0 = 直接挂起
+max_handbacks = 2               # 默认 2：合入主干出现版本号以外的冲突、或合入后检查失败时，交回同一 SDE 会话解决（手工解冲突后一律复审两次快照间的变更，检查失败后的修复按增量复审，之后自动续交付）的次数；超过后挂起等人，人批准后重新计数；0 = 直接挂起
 close_terminal = true           # 默认 true：PR 交付已核实，或确认无需改动、无新提交且工作树干净时，退出可续接的 SDE 终端；有待处理工作或在线评审交流时保留。显式 false 可保留终端
-delete_branch = true            # PR 合并后删除远端源分支（不强推；已不存在算成功），worktree 回收时一并删除本地分支；false 则都保留
+delete_branch = true            # 默认 true：PR 合并后删除远端源分支（不强推；已不存在算成功），worktree 回收时一并删除本地分支；false 则都保留
 issue_link = "refs"             # 任务来自 GitHub Issue 时 PR 正文开头的一行：closes = `Closes #<n>`（合并进默认分支后关闭 Issue）；refs = `Refs #<n>`（只关联，Issue 保持打开）；none = 不写。跨仓库写 <owner>/<repo>#<n>
+# driver = "agent"              # 不写 = sde 角色数据的默认（skills/sde/role.toml delivery = "code"）：评审通过后由代码按固定顺序调 open_pr → wait_ci → merge。
+#                                # "agent"：评审通过后给 SDE 会话一轮交付，由它自己调这三个工具（hibernaut_delivery MCP），CI 失败、冲突由它判断修复，修完照样过增量评审；
+#                                # 关卡不变（评审通过、当前 head 的 CI 绿、权限表档位都在工具里）。没开 open_pr、或开发轮在可写节点（[runner.sde]）上时仍按代码顺序
 # PR 合并后任务自动结案：会话关闭并按回收门禁回收 worktree，被门禁拒绝时只发一条说明原因的通知
 # git / gh 由宿主机自己的凭据（gh auth login、git credential helper、SSH agent）或下面的可信包装命令认证；
 # Hibernaut 调用前剥离 GH_TOKEN / GITHUB_TOKEN 等变量，进程里不持有 token。
 git_command = "git"
 gh_command = "gh"
+# 自治节点（[runner.autonomous]）上的 SDE 按主控这一段交付：主控随每个 Run 发出本段，节点只用自己配置里的 remote、
+# git_command、gh_command（本机的检出和程序）。所以 checks 写成节点上也找得到的命令（如上面的裸命令名，按节点进程的 PATH 找）。
+
+# 可选：权限表。哪些工具直接做（allow）、先问派活的 Steward（steward，它处理不了再找人）、找人（person）、不做（block）。
+# 不写 = 代码默认值：花钱、对外、删除、不可撤回、业务判断类的工具和不认识的工具找人，其余直接做。
+# 项目表盖在默认值上，roles.<角色> 再盖在项目表上；代码或 [runner] block_tools 拒绝的工具不能在这里放开。
+# [projects.hibernaut.permissions]
+# person = ["delivery.merge"]          # 本项目合并 PR 一律问人
+# [projects.hibernaut.permissions.roles.sde]
+# steward = ["sde.launch"]             # SDE 每次启动先给派活方看
+# 巡视找到的 Hibernaut 自己工作的跟进（评审跟进、main 上挂掉的 CI、合并冲突、能重试的失败），allow 的投到本项目主 Inbox：
+# [projects.hibernaut.permissions]
+# allow = ["look_around.review", "look_around.ci", "look_around.conflict", "look_around.retry"]
 
 # 可选：项目 Steward 的 release_tag（打 c* / v* tag 部署，见 README 配置表）。写了 pretest_inbox 时，预发布健康后向它投一张测试单，
 # payload.test 写明这次测哪个环境、哪个 tag，报告投回哪里（<项目主 Inbox>:pretest-<tag>，由项目 Steward 分拣）；不写 = 不测。
@@ -411,6 +441,7 @@ gh_command = "gh"
 # staging_health_url = "https://pre.example.com/health"
 # production_health_url = "https://example.com/health"
 # production_approvers = ["ou_xxx"]
+# version_file = "backend/internal/version/version.go"   # 可选：写了则 tag 为 c0.9.54，推之前核对该提交上这个文件的版本（Python 或 Go 写法），不一致不推；不写用 c0.9.47-1，不核对
 # pretest_inbox = "sys:exploratory-testing"   # 须有下面这样的绑定；旧键 pretest_bot（Orca bot）只在没写本项时照旧交 bot
 #
 # 测试角色：一个命令执行器，在自己的目录里收测试单（最后一个参数是含 ## events 的提示），用无头浏览器测、出报告、投回 report_inbox。
@@ -501,7 +532,7 @@ gh_command = "gh"
 # allowed_peers = ["100.64.0.2"]         # 只接这些来源 IP；其他地址不做 TLS 握手即断开
 # listen_port = 8790
 # token_env = "HIBERNAUT_RUNNER_TOKEN"   # 节点共享 token 所在的环境变量，启动时取出并从环境里删除
-# token_file = "~/.config/hibernaut/runner-agent.token"   # 与 token_env 二选一：本用户所有、0600、至少 32 个字符；不能与试点共用
+# token_file = "~/.config/hibernaut/runner-agent.token"   # 与 token_env 二选一：本用户所有、0600、至少 32 个字符
 # affinity_db_path = "runner/affinity.db"   # 不填 = runtime.db_path 所在目录下的 runner/affinity.db
 # [runner.nodes.mm5]                     # 多个节点时每个一枚令牌（代替 token_env / token_file）：只能以这个 runner_id、
 # token_file = "~/.config/hibernaut/runner-mm5.token"   # 从 address 连入；allowed_peers 不写时取各节点的 address
@@ -513,7 +544,9 @@ gh_command = "gh"
 # [runner.autonomous]
 # executors = ["sde", "code-reviewer", "query"]   # 本机与远端节点可独立运行的已声明执行器
 # include_host_node = true
-# 配置示例见 docs/requirements/autonomous-runner-v2.md
+# timeout_seconds = 3600.0                       # 一个自治 Run（开发、评审、交付检查整条）的上限。跑满时节点保留工作树，
+#                                                # 主控把同一批事件派回原节点接着做；连续超时 3 次停下，以失败报告
+# 节点上的交付按主控的 [projects.<p>.delivery]（随每个 Run 发出），节点配置只留接线。配置示例见 docs/requirements/autonomous-runner-v2.md
 
 # [runner.sde]                           # 可选，要求 relay：这些 SDE 角色的开发轮派到可写节点（runner.worker_service），
 # roles = ["sde"]                        # 评审与交付仍在本机。角色须 interactive = false（节点只跑 headless）。
@@ -539,7 +572,6 @@ gh_command = "gh"
 # index_dir = "./memory_index"           # 检索索引目录；不填 = memory_root 下的 .index
 # [memory_hub.budget]                    # 每轮必载基线的预算，单位为估算 token
 # global_instructions = 1500
-# project_instructions = 2500
 # project_index = 1500
 # project_reported = 1000
 # total_max_tokens = 6500
@@ -567,14 +599,15 @@ gh_command = "gh"
 # chief_inbox = "user:main"              # 幕僚长的 Inbox，须有一条精确的 [[runtime.inbox_bindings]]；
 #                                        # 其 steward 写 skills = ["builtin:steward", "builtin:chief-of-staff"]
 # expert_budget_chars = 6500             # 每个专家启动时的记忆预算（字符）
-# look_around_report_at = "08:30+08:00"  # 每天这之后的第一次巡视发报告到审批卡所在的地方；"" 不发
+# look_around_report_at = "08:30+08:00"  # 按此 UTC 偏移确定报告日期，报告发到审批渠道；"" 关闭
 # 定时检查（可选）：先启用 collaboration 和下面的 hub，并将 user:main 绑定到全局 Steward。
-# 巡视会放弃并回收明确重复或已停下、且没有 main 上缺的改动的 hb-* 工作区（HEAD 存进 refs/hb-abandoned/）。
+# 巡视会放弃并回收明确重复或已停下、且没有 main 上缺的改动的 hb-* 工作区（HEAD 存进 refs/hb-abandoned/），
+# 并按各项目权限表的 look_around.* 派出或建议它自己工作的跟进（见上面 [projects.hibernaut.permissions]）。
 # [[timers]]
 # name = "look-around"
 # inbox_id = "user:main"
 # interval_seconds = 86400
-# start_at = 2026-12-03T08:30:00+08:00   # 落在报告时刻，每天早上一份
+# start_at = 2026-12-03T08:30:00+08:00   # 当天第一轮在报告时刻或之后结束的巡视发晨报
 # [collaboration.taskboard]              # 不写则收口卡不能带后续任务，简报里也没有任务
 # mcp_url = "https://taskboard.example.com/taskboard/mcp"
 # token_env = "HIBERNAUT_TASKBOARD_MCP_TOKEN"   # 启动时取出并从环境里删除
@@ -588,16 +621,3 @@ gh_command = "gh"
 # [experts.architect]                    # 共享专家；项目里写 experts = ["architect"] 抽调，
 # agent = "pool:architect"               # 须有 [agents."pool:architect"]；项目可再写 expert_readonly_projects = ["workshop"] 只读挂载别的项目记忆
 # max_concurrency = 2
-
-# Runner 只读试点（默认关闭，docs/runner.md §9；启用、验证与回退步骤见 deploy/runner/README.md）。打开后只有 inbox_id 这一个
-# 任务级 Inbox 改由独立 Runner 上的固定校验程序执行，任务须带 payload.candidate_commit；其他 Inbox 不受影响。
-# Relay 只监听 127.0.0.1。令牌文件须为本用户所有、权限 0600。运行中只能改 enabled，改其他项先关闭。
-# 与上面的 [runner] 互不依赖，可只开其一；[runner] 为 relay 时两者的端口不能相同。
-# [runner_pilot]
-# enabled = false
-# inbox_id = "hibernaut:runner-pilot"
-# runner_id = "mac-pilot"
-# project_key = "hibernaut"
-# port = 8791
-# token_file = "~/.config/hibernaut/runner-relay.token"
-# timeout_seconds = 120              # 单次校验上限，最多 600

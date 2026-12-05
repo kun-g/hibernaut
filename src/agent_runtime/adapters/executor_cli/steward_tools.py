@@ -292,7 +292,7 @@ def _release_definition() -> dict[str, Any]:
                        "of the matching staging tag and is held "
                        "for a person's approval. The deployment's outcome (workflow run, health check, the pre-release "
                        "test asked for) arrives later as a new event in the project's main inbox.",
-        "inputSchema": _schema(("tag",), tag={**_TEXT, "description": "AuraDesk c0.9.54 / v0.9.54; legacy format c0.9.47-1 / v0.9.47-1"}),
+        "inputSchema": _schema(("tag",), tag={**_TEXT, "description": "c0.9.54 / v0.9.54 when the project names a version file (must match it); otherwise c0.9.47-1 / v0.9.47-1"}),
     }
 
 
@@ -360,7 +360,9 @@ class StewardTools:
              "description": "Hand work to another agent through its inbox. Nothing waits for it: end your turn after "
                             "forwarding. Without return_to that agent answers the person directly; with return_to "
                             "(normally your own inbox) its result comes back to you as an agent:return event. Work "
-                            "another agent waits for goes on whole: name its return_to, then end your turn with silent.",
+                            "another agent waits for goes on whole: name its return_to, then end your turn with silent."
+                            + ("" if projectless else " One task per inbox: a new task goes to an inbox of its own, "
+                               "proj:<p>:<role>:<slug>; what adds to an open task goes to its inbox with continues."),
              "inputSchema": _schema(
                  ("target_inbox", "text"),
                  target_inbox={**_TEXT, "description": "An inbox id from the routing manifest."},
@@ -369,9 +371,10 @@ class StewardTools:
                  target_agent={**_TEXT, "description": "Only for your own inbox: a project's rules pick its agent."
                                if projectless else "Leave out to let the inbox's rules pick the agent."},
                  return_to=_TEXT,
-                 **({"continues": {**_TEXT, "description": "The key of a task you sent there before, from this "
-                                   "conversation: text adds to that task, in its session and worktree. Leave "
-                                   "return_to out."}} if projectless else {}),
+                 continues={**_TEXT, "description": "The key of a task you sent there before, from this "
+                            "conversation: text adds to that task, in its session and worktree. Leave return_to out."
+                            if projectless else "The key of an open task in target_inbox, from the open tasks in your "
+                            "prompt: text adds to that task, in its session and worktree. Leave return_to out."},
              )},
             {"name": "read_file",
              "description": f"Read a file of the checkout, with line numbers, at most {_MAX_LINES} lines at a time. "
@@ -388,13 +391,13 @@ class StewardTools:
             {"name": "read_memory", "description": f"Read a file of {memory}, e.g. notes/release.md.",
              "inputSchema": _schema(("path",), path=_TEXT)},
             {"name": "write_memory",
-             "description": f"Replace a file of {memory}. reported.md is appended to instead; instructions.md "
-                            "waits for a person's approval.",
+             "description": f"Replace a file of {memory}. reported.md is appended to instead. A project's "
+                            "rules are not kept here: they go into its repository's AGENTS.md.",
              "inputSchema": _schema(("path", "content"), path=_TEXT, content=_TEXT)},
             *memory_mcp.tool_definitions(memory=memory, whose=whose, uris="proj://, shared://, global:// or kb://"),
             {"name": "memory_propose_write",
              "description": f"Governed write to {memory if projectless else 'project memory'}: notes/ and progress/ apply at once (near-duplicates are "
-                            "refused unless supersedes or force_new is given), instructions.md and shared:// wait for "
+                            "refused unless supersedes or force_new is given), shared:// waits for "
                             "a person's approval. base_sha256 from memory_read makes it a compare-and-set.",
              "inputSchema": _schema(
                  ("target_uri", "op", "content", "rationale"), target_uri=_TEXT,
@@ -641,7 +644,9 @@ class StewardTools:
             did = "Added to task" if added is not None else "Forwarded as task"
             return (f"{did} {event.correlation_key} in {event.inbox_id}; it is queued when this turn ends. To add to it "
                     "later, forward there again with continues set to that key.")
-        return f"Forwarded to {event.inbox_id}; it is queued when this turn ends."
+        task = f" as task {event.correlation_key}" if event.correlation_key and event.inbox_id != self.inbox_id else ""
+        did = "Added to" if added is not None else f"Forwarded{task} to"
+        return f"{did} {event.inbox_id}; it is queued when this turn ends."
 
     def forward(self, wanted: dict[str, Any], approved_request_id: str | None = None) -> Event:
         options = {k: v for k, v in wanted.items() if k not in ("target_inbox", "text")}

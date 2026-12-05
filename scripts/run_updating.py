@@ -117,9 +117,14 @@ def main() -> int:
     parser.add_argument("--interval", type=float, default=300, help="seconds between checks (default: 300)")
     parser.add_argument("--wait-log-interval", type=float, default=60,
                         help="seconds between log lines while waiting for the daemon to exit (default: 60)")
+    parser.add_argument("--drain-timeout", type=float, default=600,
+                        help="seconds an update waits for the runs in progress before the daemon cancels them; they "
+                             "run again in the next daemon (default: 600, 0: wait for them)")
     args, daemon_args = parser.parse_known_args()
     if args.interval <= 0:
         parser.error("--interval must be positive")
+    if args.drain_timeout < 0:
+        parser.error("--drain-timeout must not be negative")
     if args.wait_log_interval <= 0:
         parser.error("--wait-log-interval must be positive")
 
@@ -137,21 +142,30 @@ def main() -> int:
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, on_signal)
 
-    def stop(child: subprocess.Popen[bytes], handback: Handback) -> None:
+    def stop(child: subprocess.Popen[bytes], handback: Handback, *, update: bool) -> None:
         # The first stop signal (or an update) lets the daemon drain its Runs in progress while it keeps serving
-        # ingress; a second signal is passed on so the daemon exits without waiting for them. No upper bound: a
-        # stalled daemon is reported, not killed.
+        # ingress; a second signal is passed on so the daemon exits without waiting for them. An update sends that
+        # second signal itself after --drain-timeout: the cancelled Runs write nothing and their events run again in
+        # the next daemon, so one long Run cannot hold every inbox back. Runs on nodes that keep them are not waited
+        # for at all. No upper bound on the exit itself: a stalled daemon is reported, not killed.
         if child.poll() is None:
             child.terminate()
         started = time.monotonic()
         next_report = started + args.wait_log_interval
+        deadline = started + args.drain_timeout if update and args.drain_timeout > 0 else None
         forwarded = False
         while True:
             if handback.wait(child, TICK):
                 return
-            if signals > 1 and not forwarded:
+            reason = None
+            if signals > 1:
+                reason = "Second stop signal"
+            elif deadline is not None and time.monotonic() >= deadline:
+                reason = f"Runs still in progress after {args.drain_timeout:g}s"
+            if reason is not None and not forwarded:
                 forwarded = True
-                log("Second stop signal: asking the daemon to exit without waiting for runs in progress.")
+                log(f"{reason}: asking the daemon to exit without waiting for runs in progress; they run again in "
+                    "the next daemon.")
                 try:
                     child.send_signal(signal.SIGTERM)
                 except OSError:
@@ -205,7 +219,7 @@ def main() -> int:
         finally:
             handback = Handback(channel)
             try:
-                stop(child, handback)
+                stop(child, handback, update=update is not None and not signals)
             finally:
                 channel.close()
             listener = handback.listener

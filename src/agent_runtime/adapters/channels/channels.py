@@ -6,14 +6,14 @@ import socket
 import sys
 import threading
 import urllib.request
-from collections.abc import MutableMapping
+from collections.abc import Callable, MutableMapping
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from agent_runtime.adapters.channels.mcp_server import MCPServerAdapter
 from agent_runtime.engine.attempts import check_payload
-from agent_runtime.engine.handler import ApprovalRefused, EventHandler, RemoteRefused, ReservedSource
+from agent_runtime.engine.handler import ApprovalRefused, EventHandler, IntakeRefused, RemoteRefused, ReservedSource
 
 
 class WebhookHTTPServer(ThreadingHTTPServer):
@@ -198,6 +198,7 @@ def webhook_request_handler(
     handler: EventHandler,
     *,
     mcp_adapter: MCPServerAdapter | None = None,
+    relay_disconnected_for: Callable[[], float | None] | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     class _IngestRequestHandler(BaseHTTPRequestHandler):
         def _write_json(self, status_code: int, payload: dict[str, Any]) -> None:
@@ -213,6 +214,12 @@ def webhook_request_handler(
             if self.headers.get("Forwarded") or self.headers.get("X-Forwarded-For"):
                 return True
             return not ipaddress.ip_address(str(self.client_address[0]).partition("%")[0]).is_loopback
+
+        def do_GET(self) -> None:
+            if self.path == "/relay/status" and relay_disconnected_for is not None:
+                self._write_json(HTTPStatus.OK, {"down_for_s": relay_disconnected_for()})
+                return
+            self._write_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
         def do_POST(self) -> None:  # noqa: N802
             length = int(self.headers.get("Content-Length", "0"))
@@ -237,7 +244,7 @@ def webhook_request_handler(
                         correlation_key=body.get("correlation_key"),
                         remote=self._remote(),
                     )
-                except (RemoteRefused, ApprovalRefused) as exc:
+                except (RemoteRefused, ApprovalRefused, IntakeRefused) as exc:
                     self._write_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
                     return
                 except ReservedSource as exc:
@@ -249,6 +256,7 @@ def webhook_request_handler(
                         "event_id": result.event_id,
                         "status": result.status,
                         "duplicate": result.duplicate,
+                        "inbox_id": result.inbox_id,
                     },
                 )
                 return

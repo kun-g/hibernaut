@@ -134,9 +134,10 @@ def test_stage2_multinode_affinity_offline_drift_interrupt_reclaim_and_epoch(tmp
             )
         )
         # The supervisor flushes child output to this run's log only after it starts watching the process.
-        logs = tmp_path / "logs_vps-01"
+        # No affinity: while vps-01's heartbeat still counts run_s2_1, both nodes have one free slot and the tie goes
+        # to mac-m4 by name, so the log can be under either node.
         async with asyncio.timeout(10):
-            while not any(p.read_bytes() == b"ready\n" for p in logs.glob("*/run_s2_slow.log")):
+            while not any(p.read_bytes() == b"ready\n" for p in tmp_path.glob("logs_*/*/run_s2_slow.log")):
                 if slow_task.done():
                     pytest.fail(f"CLI exited before interrupt: {slow_task.result()}")
                 await asyncio.sleep(0.01)

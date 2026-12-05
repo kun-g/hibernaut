@@ -21,10 +21,23 @@ token_file = "./secrets/mm5-auto.token"
 ca_file = "./secrets/relay-ca.pem"
 
 [hibernaut]
-# Local hibernaut.toml defining [projects.*], [executors.*], reviewers, and [projects.*.delivery].
+# Local hibernaut.toml: this machine's wiring only. [projects.<p>] gives the checkout here (checkout, inbox_id,
+# worktree_backend, terminal_backend); [executors.*] / [agents.*] the programs and models this machine runs.
+# A project's delivery comes from the control host with each Run; [projects.<p>.delivery] here keeps only remote,
+# git_command and gh_command (its other keys apply only to Runs from an older control host, which sends none).
 config_path = "./hibernaut.toml"
 # Optional subsets; leave executors empty to expose all configured autonomous executors.
 # Only narrow executors when this machine has a real security, credential, environment, or quota isolation reason
 # — avoid statically pinning machines to fixed "job roles" when they share the same capabilities.
 projects = []
 executors = []
+
+[update]
+# How the node follows the control host's code (default "off"). "pull": this node's own checkout (a clean main or
+# detached HEAD) moves to the commit the host announces in the relay welcome, along origin/main, never past it.
+# "restart": another process moves the checkout (a node running from the host's own checkout, which the host's
+# auto-update moves); the node only restarts onto it. Either way it restarts only while it runs nothing, and takes no
+# new Run between that check and the restart; its service manager (launchd KeepAlive, systemd Restart=always) starts it
+# again.
+mode = "pull"
+interval_seconds = 300

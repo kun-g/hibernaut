@@ -86,6 +86,21 @@ def as_dict(value: Any) -> dict[str, Any]:
     return cast(dict[str, Any], value) if isinstance(value, dict) else {}
 
 
+def node_wait_label(checkpoint: dict[str, Any], executor_id: str | None) -> str:
+    # The suspended session of an autonomous executor that waits for a node, said plainly; "" for any other wait.
+    if checkpoint.get("kind") != "autonomous_checkpoint" or not checkpoint.get("waiting_node"):
+        return ""
+    offline = [str(n) for n in cast(list[Any], checkpoint.get("offline_nodes") or []) if n]
+    busy = [str(n) for n in cast(list[Any], checkpoint.get("busy_nodes") or []) if n]
+    parts = ([f"等 {'、'.join(offline)} 上线"] if offline else []) + ([f"等 {'、'.join(busy)} 忙完"] if busy else [])
+    if parts:
+        return "或".join(parts)
+    timeouts = checkpoint.get("timeouts")
+    if isinstance(timeouts, int) and not isinstance(timeouts, bool) and timeouts > 0:
+        return f"上一轮超时，等原节点接着做（已连续超时 {timeouts} 次）"
+    return f"等能跑 {executor_id} 的节点上线" if executor_id else "等节点上线"
+
+
 def _extract_heading(text: str) -> str:
     for line in text.splitlines():
         s = line.strip()
@@ -737,6 +752,7 @@ def _read_hb_data(cfg: DashboardConfig, proc_info: dict[str, Any]) -> dict[str, 
                             "executor_id": r["executor_id"],
                             "title": title,
                             "stage": str(sde_cp.get("stage") or "suspended"),
+                            "wait_label": node_wait_label(cp_dict, r["executor_id"]),
                             "question": question[:320],
                             "work_key": r["work_key"],
                             "correlation_key": r["correlation_key"],

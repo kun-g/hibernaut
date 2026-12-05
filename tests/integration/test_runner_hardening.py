@@ -136,7 +136,7 @@ def test_silent_node_is_dropped_after_heartbeat_timeout_and_its_runs_fail(tmp_pa
     repo = tmp_path / "repo"
     _init_repo(repo)
     affinity = WorkspaceAffinityStore(tmp_path / "affinity.db")
-    hub = RunnerRelayHub(shared_token="tok", affinity=affinity, heartbeat_seconds=0.1)
+    hub = RunnerRelayHub(shared_token="tok", affinity=affinity, heartbeat_seconds=0.1, stale_after_seconds=0.2)
     caps_daemon = RunnerDaemon(_config(tmp_path, repo, runner_id="mute-1"), drivers=_count_drivers())
 
     async def scenario() -> None:

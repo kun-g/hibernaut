@@ -49,32 +49,18 @@ class TestReviewerConfig(unittest.TestCase):
         cfg = parse_config({"executors": {"sde": {"role": "sde", "review": False, "reviewer": "ghost"}}})
         self.assertFalse(cfg.roles["sde"].sde.review)  # type: ignore[union-attr]
 
-    def test_the_old_role_and_builtin_skill_names_still_work(self):
-        cfg = parse_config({"executors": {"cr": {"role": "coder-reviewer", "skills": ["builtin:coder-reviewer"]},
-                                          "new": {"role": "code-reviewer", "skills": ["builtin:coder-reviewer"]},
+    def test_the_builtin_skill_resolves_and_the_old_skill_name_is_refused(self):
+        cfg = parse_config({"executors": {"cr": {"role": "code-reviewer", "skills": ["builtin:code-reviewer"]},
                                           "sde": {"role": "sde", "reviewer": "cr"}}})
         skill = builtin_skill("code-reviewer")
         self.assertEqual(skill.parent.name, "code-reviewer")
         self.assertTrue(skill.is_file())
-        self.assertEqual(builtin_skill("coder-reviewer"), skill)
-        for name in ("cr", "new"):
-            self.assertEqual((cfg.roles[name].role, cfg.roles[name].profile.skills), ("code-reviewer", (skill,)))
+        self.assertEqual((cfg.roles["cr"].role, cfg.roles["cr"].profile.skills), ("code-reviewer", (skill,)))
         self.assertEqual(cfg.roles["sde"].sde.reviewer, "cr")  # type: ignore[union-attr]
-        with self.assertRaisesRegex(ValueError, "'builtin:coder-reviewer' is not available for role 'sde'"):
-            parse_config({"executors": {"sde": {"role": "sde", "review": False, "skills": ["builtin:coder-reviewer"]}}})
-
-    def test_the_default_reviewer_falls_back_to_an_old_coder_reviewer_executor(self):
-        legacy = {"coder-reviewer": {"role": "coder-reviewer"}}
-        cfg = parse_config({"executors": {"sde": {"role": "sde"}, **legacy}})
-        self.assertEqual(cfg.roles["sde"].sde.reviewer, "coder-reviewer")  # type: ignore[union-attr]
-        both = {**legacy, "code-reviewer": {"role": "code-reviewer"}}
-        cfg = parse_config({"executors": {"sde": {"role": "sde"}, **both}})
-        self.assertEqual(cfg.roles["sde"].sde.reviewer, "code-reviewer")  # type: ignore[union-attr]
-        # An explicit name never falls back, and a CLI executor named coder-reviewer is not the old reviewer role.
-        with self.assertRaisesRegex(ValueError, "reviewer 'code-reviewer' is not a declared executor"):
-            parse_config({"executors": {"sde": {"role": "sde", "reviewer": "code-reviewer"}, **legacy}})
-        with self.assertRaisesRegex(ValueError, "reviewer 'code-reviewer' is not a declared executor"):
-            parse_config({"executors": {"sde": {"role": "sde"}, "coder-reviewer": {"command": "x"}}})
+        with self.assertRaisesRegex(ValueError, "'builtin:coder-reviewer' is not available"):
+            parse_config({"executors": {"cr": {"role": "code-reviewer", "skills": ["builtin:coder-reviewer"]}}})
+        with self.assertRaisesRegex(ValueError, "'builtin:code-reviewer' is not available for role 'sde'"):
+            parse_config({"executors": {"sde": {"role": "sde", "review": False, "skills": ["builtin:code-reviewer"]}}})
 
     def test_the_assembled_sde_reviews_through_the_configured_kind_of_reviewer(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -90,21 +76,15 @@ class TestReviewerConfig(unittest.TestCase):
         cli = sde_reviewer({"sde": {"role": "sde", "reviewer": "grok"}})
         self.assertIsInstance(cli, CLIReviewer)
         self.assertEqual(cli.executor_id, "grok")
-        role = sde_reviewer({"sde": {"role": "sde"}, "coder-reviewer": {"role": "coder-reviewer"}})
+        role = sde_reviewer({"sde": {"role": "sde"}, "code-reviewer": {"role": "code-reviewer"}})
         self.assertIsInstance(role, CoderReviewerExecutor)
-        self.assertEqual(role.executor_id, "coder-reviewer")
+        self.assertEqual(role.executor_id, "code-reviewer")
 
 
 class TestReviewPermissionName(unittest.TestCase):
-    def test_the_new_tool_name_is_allowed_and_old_rules_apply_to_it(self):
+    def test_the_launch_tool_is_allowed_and_its_old_name_is_not(self):
         self.assertEqual(AutoModePermissionAdapter().check("code_reviewer.launch", {}).action, "allow")
-        self.assertEqual(AutoModePermissionAdapter().check("coder_reviewer.launch", {}).action, "allow")
-        old_defer = AutoModePermissionAdapter(defer_tools=frozenset({"coder_reviewer.launch"}))
-        self.assertEqual(old_defer.check("code_reviewer.launch", {}).action, "defer")
-        old_block = AutoModePermissionAdapter(block_tools=frozenset({"coder_reviewer.launch"}))
-        self.assertEqual(old_block.check("code_reviewer.launch", {}).action, "block")
-        old_allow = AutoModePermissionAdapter(allow_tools=frozenset({"coder_reviewer.launch"}), defer_tools=frozenset())
-        self.assertEqual(old_allow.check("code_reviewer.launch", {}).action, "allow")
+        self.assertEqual(AutoModePermissionAdapter().check("coder_reviewer.launch", {}).action, "defer")
 
 
 class TestCLIReviewOutput(unittest.IsolatedAsyncioTestCase):

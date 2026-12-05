@@ -56,10 +56,15 @@ def test_a_refused_file_that_cannot_move_is_left_untouched() -> None:
     assert drive.contents["bad"] == original
 
 
-def test_the_joined_task_of_193_queues_with_origin_main(caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize(("line", "body"), [
+    ("scope: proj:x base_ref: origin/main created_at: 2026-12-01T15:38:00+08:00", "2026-12-01T15:38:00+08:00\nbody"),
+    ("created_at: 2026-12-01T15:38:00+08:00 scope: proj:x base_ref: origin/main", "body"),
+])
+def test_the_joined_task_of_193_queues_with_origin_main(line: str, body: str, caplog: pytest.LogCaptureFixture) -> None:
     drive = _FakeDriveClient()
-    drive.add_file("t", "t.md", "___\nscope: proj:x base_ref: origin/main created_at: 2026-12-01T15:38:00+08:00\nbody")
+    drive.add_file("t", "t.md", f"___\n{line}\nbody")
     with caplog.at_level(logging.WARNING, logger="agent_runtime.adapters.channels.gdrive_tasks"):
         queued = _poll(drive)
+    assert queued["gdrive:t"]["body"] == body
     assert queued["gdrive:t"]["base_ref"] == "origin/main"
     assert any("created_at" in r.getMessage() and "t.md" in r.getMessage() for r in caplog.records)

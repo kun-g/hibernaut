@@ -122,7 +122,7 @@ class World:
         path = channel_path(self.root / "hb.db")
         assert path is not None
         access = MemoryAccess(grants=SQLiteMemoryGrantStore(db), sessions=SQLiteSessionStoreAdapter(db), path=path)
-        access.activate(self.registry.memory_for, self.permissions)
+        access.activate(self.registry.memory_for, lambda _inbox, _agent: self.permissions)
         return access
 
     @contextlib.asynccontextmanager
@@ -183,7 +183,7 @@ class MemoryCase(VisibleCase):
     def sde(self, review: bool = True, terminal: Any = None, **options: Any) -> SDEExecutor:
         profile = ClaudeCodeProfile(name="sde", timeout_seconds=30, launcher=self.launcher())
         return SDEExecutor(
-            profile=profile, options=SDEOptions(review=review, reviewer="coder-reviewer"),
+            profile=profile, options=SDEOptions(review=review, reviewer="code-reviewer"),
             reviewer=self.reviewer(terminal) if review else None,
             worktree_manager=OrcaWorktreeManager(workspace_store=self.workspaces,
                                                  session_store=SQLiteSessionStoreAdapter(self.db), backend="git"),

@@ -379,7 +379,7 @@ function renderAttention(snap) {
     cards.push(`
       <div class="attn-card">
         <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;">
-          <b style="color:#fde68a;">⏸ 挂起等待审批 / 回复</b>
+          <b style="color:#fde68a;">⏸ ${esc(s.wait_label || "挂起等待审批 / 回复")}</b>
           <span class="mono" style="font-size:11px;color:var(--text-dim);">${fmtAgo(s.updated_at)}</span>
         </div>
         <div style="font-weight:500;">${esc(s.title)}</div>

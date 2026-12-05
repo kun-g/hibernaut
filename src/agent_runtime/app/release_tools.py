@@ -14,7 +14,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
-from agent_runtime.adapters.delivery.pr_delivery import remote_env
+from agent_runtime.adapters.delivery.pr_delivery import check_version_file, remote_env, version_declarations
 from agent_runtime.adapters.executor_cli.steward_git import ToolError
 from agent_runtime.adapters.executor_cli.steward_tools import PlannedCall, ReleaseApproval
 from agent_runtime.core.models import Event
@@ -35,7 +35,7 @@ _OPEN_ID = re.compile(r"ou_[0-9a-z]{1,64}")
 _TAGS_REF = "refs/tags/"
 _KEYS = frozenset({
     "staging_prefix", "production_prefix", "workflow", "staging_health_url", "production_health_url",
-    "deploy_timeout_seconds", "poll_seconds", "pretest_inbox", "production_approvers",
+    "deploy_timeout_seconds", "poll_seconds", "pretest_inbox", "production_approvers", "version_file",
     # The Orca bot older configs hand the test to; still honoured when pretest_inbox is not set.
     "pretest_bot",
 })
@@ -77,6 +77,9 @@ class ReleaseConfig:
     pretest_bot: str = ""
     # Feishu open ids whose own card click lets a production tag out; empty: no production tag goes out at all.
     production_approvers: tuple[str, ...] = ()
+    # The repository file holding the product version (`__version__ = "X.Y.Z"`, Go `Version = "X.Y.Z"`). Set: a tag is
+    # <prefix>X.Y.Z and goes out only on a commit whose file says X.Y.Z. Empty: a tag is <prefix>X.Y.Z-n, unchecked.
+    version_file: str = ""
 
     def __post_init__(self) -> None:
         problem = prefix_problem(self.staging_prefix, self.production_prefix)
@@ -137,8 +140,11 @@ def parse_release(where: str, raw: object) -> ReleaseConfig:
         isinstance(a, str) and _OPEN_ID.fullmatch(a) for a in cast(list[object], approvers)
     ):
         raise ValueError(f"{where}: production_approvers must be a list of Feishu open ids (ou_...)")
+    version_file = text("version_file", "")
+    if version_file:
+        version_file = check_version_file(where, version_file)
     return ReleaseConfig(
-        production_approvers=tuple(cast(list[str], approvers)),
+        production_approvers=tuple(cast(list[str], approvers)), version_file=version_file,
         staging_prefix=staging, production_prefix=production, workflow=workflow,
         staging_health_url=urls["staging_health_url"], production_health_url=urls["production_health_url"],
         deploy_timeout_seconds=seconds("deploy_timeout_seconds", d.deploy_timeout_seconds),
@@ -229,10 +235,11 @@ class ReleaseTagTools:
         environment = self._environment_of(tag)
         prefix = c.production_prefix if environment == "production" else c.staging_prefix
         body = tag[len(prefix):] if environment is not None and tag.startswith(prefix) else ""
-        if self._repo.lower() == "lambdatheory/auradesk":
-            if not (_PRODUCT_VERSION.fullmatch(body) or _BODY.fullmatch(body)):
-                raise ToolError(f"release_tag: expected {c.staging_prefix}X.Y.Z or {c.production_prefix}X.Y.Z "
-                                "(old releases use X.Y.Z-n)")
+        if c.version_file:
+            if not _PRODUCT_VERSION.fullmatch(body):
+                raise ToolError(f"release_tag: {tag!r} is neither {c.staging_prefix}X.Y.Z nor {c.production_prefix}X.Y.Z "
+                                f"(the version in {c.version_file}), e.g. {c.staging_prefix}0.9.54 (lower case, no "
+                                "refs/tags/)")
         elif not _BODY.fullmatch(body):
             raise ToolError(f"release_tag: {tag!r} is neither {c.staging_prefix}<version>-<n> nor "
                             f"{c.production_prefix}<version>-<n>, e.g. {c.staging_prefix}0.9.47-1 (lower case, no "
@@ -274,12 +281,18 @@ class ReleaseTagTools:
             self._approved(tag, commit, approval)
         if self._run([self._git, "cat-file", "-e", f"{commit}^{{commit}}"], self._checkout).returncode != 0:
             self._git_out("fetch", "-q", self._remote, commit)
-        if self._repo.lower() == "lambdatheory/auradesk":
-            version, suffix, _ = tag_body.partition("-")
-            expected = f'var Version = "v{version}"' if suffix else f'const Version = "{version}"'
-            source = self._git_out("show", f"{commit}:backend/internal/version/version.go")
-            if expected not in source.splitlines():
-                raise ToolError(f"release_tag: {tag} does not match the product version at {commit[:12]}")
+        if self._config.version_file:
+            # Before the push: a tag on the remote cannot be taken back, and its number cannot be used again.
+            vf = self._config.version_file
+            shown = self._run([self._git, "show", f"{commit}:{vf}"], self._checkout)
+            found = [m.group("quoted") for m in version_declarations(shown.stdout, vf)] if shown.returncode == 0 else []
+            if len(found) != 1:
+                what = "more than one version declaration: " + ", ".join(found) if found else "no single version declaration"
+                raise ToolError(f"release_tag: {vf} at {commit[:12]} has {what}, so {tag} cannot be checked")
+            [version] = found
+            if version != tag_body:
+                raise ToolError(f"release_tag: {tag} does not match the product version {version!r} in {vf} at "
+                                f"{commit[:12]}")
         tagger = self._git_out("var", "GIT_COMMITTER_IDENT")
         body = f"object {commit}\ntype commit\ntag {tag}\ntagger {tagger}\n\n{environment} {tag} (Hibernaut)\n"
         tag_object = self._write_tag(body)

@@ -160,7 +160,6 @@ Linux 上没有钥匙串，令牌文件放在 `hibernaut` 用户下，影子任�
 - 家目录换成 `--home`。
 - Homebrew 的 uv 换成 `~/.local/bin/uv`，其他 Homebrew 命令换成 `/usr/bin/` 下的。
 - 本机槽位（`[runner.local] max_concurrent`，旧写法 `[runtime] max_concurrency`）改成 `--max-concurrency`（默认 2，按 16 GB 内存定，以后改这一行即可）。已部署的配置从旧写法换到新写法用 `deploy/linux/migrate_local_slots.py check|apply|rollback`：`apply` 留一份 `hibernaut.toml.bak-local-slots`（已被 `.gitignore` 的 `hibernaut.toml.bak-*` 覆盖，不挡自动更新）、原子替换，数字不变，运行中的 hb 自行热加载，不用重启；回退代码到没有 `[runner.local]` 的版本之前先 `rollback`。
-- `[runner_pilot]` 关掉（试点 Runner 只支持 macOS）。
 - `[ops_tools]` 加上 Dokploy 凭据代理的地址和客户端令牌文件（见上节）；Mac 配置里没有 `[ops_tools]` 就不加。
 
 如果还有 macOS 路径留下，它报错、不写文件。
@@ -185,6 +184,23 @@ python3 deploy/linux/make_config.py ~/workspace/runtime/repos/hibernaut/hibernau
 
 空闲派活（`runtime/tools/idle_work`）在 Linux 上不判断人在不在电脑前，只看额度和负载（Kun 2026-12-01）。
 
+### 改生产配置
+
+上线以后 `hibernaut.toml` 在主机上手工维护，`make_config.py` 只用于第一次生成。它有 IP、飞书 open_id 和本机路径，不进这个公开仓库；历史记在 `hibernaut` 用户的本地裸仓库 `~/.hb-config.git` 里，工作树就是 hb 检出（检出的 `.gitignore` 忽略 `hibernaut.toml`，两个仓库互不干扰）：
+
+```bash
+hbcfg() { git --git-dir="$HOME/.hb-config.git" --work-tree="$HOME/workspace/runtime/repos/hibernaut" "$@"; }
+cd ~/workspace/runtime/repos/hibernaut
+hbcfg diff                                    # 先看有没有没记下的改动，有就先提交
+cp -p hibernaut.toml .hibernaut.toml.candidate   # 编辑这份；以点开头的名字被检出忽略，不挡自动更新
+PYTHONPATH=src ~/.local/bin/python3.13 -m agent_runtime.app.main --config .hibernaut.toml.candidate --check \
+  && mv .hibernaut.toml.candidate hibernaut.toml && hbcfg commit -am "<改了什么、为什么>"
+```
+
+回到上一版：`(umask 077; hbcfg show HEAD~1:hibernaut.toml > .hibernaut.toml.candidate)`，同样 `--check` 后替换并提交。
+
+改 `[runner]`（`executors` 名单与 `[runner.local] max_concurrent` 除外）、派给节点的 agent 的 `max_concurrency`、`[switchboard]`、`[memory_hub]`、`[collaboration]`、`[experts]` 或存储路径时热加载会拒绝，整份新配置都不生效，要 `systemctl --user restart hibernaut`。代码删掉某个配置键之前，先从生产配置里拿掉它再合并：自动更新换上新代码后直接重启，配置读不进就起不来。
+
 `hibernaut-workspace-pull.timer` 快进 `~/workspace`。快进不了时（不在 main、有本地改动、和 origin/main 分叉、fetch 失败），服务以退出码 1 失败，原因写在 journal 里，在 `systemctl --user --failed` 里能看到；不会悄悄停在旧版本。
 
 ## 外部监控：看板的 `/healthz`
@@ -207,7 +223,7 @@ PYTHONPATH=src python3 -m dashboard --config hibernaut.toml --host 127.0.0.1 --p
 硬检查（`checks` 里逐项给 `status`：`ok` / `warn` / `fail` / `skipped`，和 `detail`）：
 
 - `hb_db`：`hibernaut.db` 能只读打开，且有 `event_inbox`、`sessions`、`worker_leases`。
-- `switchboard`：Hub 的 `/switchboard/healthz` 返回 200；`[switchboard] mode = "relay"` 时还看 hb daemon 有没有连到 relay 端口的 TCP 连接（`ps` + `lsof`），断开超过 `--relay-grace`（默认 300 秒）才算 `fail`，没装 `lsof` 时记 `warn`。没启用 Switchboard 也没有 Hub 地址时 `skipped`。
+- `switchboard`：启用时探测 Hub 的 `/switchboard/healthz`。影子配置禁用时跳过预留的 URL；命令行显式指定 `--hub-url` 时仍探测该 Hub。relay 模式从 hb daemon 的 `/relay/status` 读取当前 WebSocket 会话状态。客户端从启动或最近一次断线起计时，握手成功后清零。断线达到 `--relay-grace`（默认 300 秒）记 `fail`，看板重启不影响计时。若看板拿不到有效状态（如连不上、读正文超时、旧 daemon 返回 404、JSON 无效或缺少 `down_for_s`），从首次失败起连续计时：宽限期内记 `warn`，期满记 `fail`（503），不要求 Inbox 有待办。收到有效状态即结束本次计时；看板重启后此计时从头开始。
 - `worker_leases`：租约过期超过 `--lease-grace`（默认 300 秒）而它的 Inbox 还有 `pending` / `processing` 事件，即没人接手的卡死队列。hb 崩溃后留下的过期租约行在下一次取租约前一直在，Inbox 没有待办时不算故障，只计入 `stale_idle`。
 - `workspace_pull`：配了 `--workspace-pull-status`（或 `$HIBERNAUT_WORKSPACE_PULL_STATUS`）才检查：文件缺失、最后一次是 `fail`、或超过 `--workspace-pull-max-age`（默认 1800 秒，即错过约 3 次定时）都是 `fail`；没配是 `skipped`。
 

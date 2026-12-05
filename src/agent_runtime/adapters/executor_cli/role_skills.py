@@ -8,25 +8,19 @@ SKILL_FILE = "SKILL.md"
 BUILTIN_PREFIX = "builtin:"
 # Shipped inside the package (see [tool.setuptools.package-data]); one directory per role.
 BUILTIN_SKILLS_DIR = Path(__file__).resolve().with_name("skills")
-# Old role names still accepted in deployment files and builtin: entries.
-ROLE_ALIASES = {"coder-reviewer": "code-reviewer"}
 # Built-in skills a role may list besides its own; none of them replaces it.
 ROLE_EXTRA_SKILLS: dict[str, tuple[str, ...]] = {"steward": ("chief-of-staff",)}
 
 
-def canonical_role(role: str) -> str:
-    return ROLE_ALIASES.get(role, role)
-
-
 def builtin_skill(role: str) -> Path:
-    return BUILTIN_SKILLS_DIR / canonical_role(role) / SKILL_FILE
+    return BUILTIN_SKILLS_DIR / role / SKILL_FILE
 
 
 def resolve_skill(where: str, role: str, entry: str, base_dir: Path) -> Path:
     raw = entry.strip()
     if raw.startswith(BUILTIN_PREFIX):
         # A role may only name its own built-in skills, so one role's rules never leak into another.
-        own, name = canonical_role(role), canonical_role(raw.removeprefix(BUILTIN_PREFIX))
+        own, name = role, raw.removeprefix(BUILTIN_PREFIX)
         if name != own and name not in ROLE_EXTRA_SKILLS.get(own, ()):
             raise ValueError(f"{where}: '{raw}' is not available for role '{role}' (use '{BUILTIN_PREFIX}{role}')")
         path = builtin_skill(name)
@@ -42,10 +36,13 @@ def resolve_skill(where: str, role: str, entry: str, base_dir: Path) -> Path:
     return path
 
 
-def parse_skills(where: str, role: str, raw: object, base_dir: Path) -> tuple[Path, ...]:
-    # Relative entries resolve against the directory of the deployment file that declares them.
+def parse_skills(
+    where: str, role: str, raw: object, base_dir: Path, *, default: tuple[Path, ...] | None = None
+) -> tuple[Path, ...]:
+    # Relative entries resolve against the directory of the deployment file that declares them. default: the
+    # instructions of a role declared in [roles], used when the agent lists no skills.
     if raw is None:
-        return (builtin_skill(role),)
+        return default if default is not None else (builtin_skill(role),)
     items = cast(list[object], raw) if isinstance(raw, list) else None
     if items is None or not all(isinstance(s, str) and s.strip() for s in items):
         raise ValueError(f"{where}: skills must be a list of SKILL.md files or directories that contain one")

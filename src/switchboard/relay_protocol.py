@@ -1,3 +1,5 @@
+# One of three RFC 6455 codecs in this repository, kept apart on purpose: switchboard, runner and connectors may not
+# import each other (.importlinter), and this one is blocking and thread-based while the other two run on asyncio.
 from __future__ import annotations
 
 import base64

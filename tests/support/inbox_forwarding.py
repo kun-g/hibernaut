@@ -106,14 +106,16 @@ class ForwardCase(unittest.IsolatedAsyncioTestCase):
         self.woken: list[str] = []
         self.policy: Any = "defer"
         self.ledger: Ledger | None = None
+        self.route_of: Callable[[str], InboxRoute | None] = routes
+        self.readmit: Callable[[Event], Any] | None = None
 
     def worker(self, name: str = "w1", hold: Any = None) -> AgentWorker:
         return AgentWorker(
             worker_id=name, inbox=self.inbox, timers=InMemoryTimerStore(), memory=InMemoryMemoryStore(),
             permissions=self.permissions, outbox=self.outbox, lock=self.lock, sessions=self.sessions,
             executors=self.agents, project_default_executor="steward", global_default_executor="steward",
-            routes=routes, on_forward=self.woken.append, new_event_policy=self.policy, max_retries=1,
-            run_ledger=self.ledger, hold=hold,
+            routes=self.route_of, on_forward=self.woken.append, new_event_policy=self.policy, max_retries=1,
+            run_ledger=self.ledger, hold=hold, readmit=self.readmit,
         )
 
     def ingest(self, inbox_id: str = MAIN, *, source: str = "switchboard:feishu", key: str | None = "feishu:1",

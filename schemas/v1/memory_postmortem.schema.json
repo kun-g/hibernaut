@@ -23,6 +23,6 @@
     "recurrence_count": { "type": "integer", "minimum": 1 },
     "correlation_key": { "type": ["string", "null"] },
     "slug": { "type": ["string", "null"] },
-    "force_propose": { "type": "boolean" }
+    "force_propose": { "type": "boolean", "description": "Ignored since 6.0.0: a project rule goes into the repository AGENTS.md, not a memory proposal" }
   }
 }

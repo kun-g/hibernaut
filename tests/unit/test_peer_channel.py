@@ -59,7 +59,7 @@ class TestDeveloperPeerResolver(unittest.TestCase):
         other.mkdir()
         cases = {
             "another inbox": dict(task={"inbox": "proj:other"}),
-            "not a developer": dict(task={"executor": "coder-reviewer"}),
+            "not a developer": dict(task={"executor": "code-reviewer"}),
             "another worktree": dict(task={"workdir": other}),
             "not running": dict(live={"native": "99999999-2222-3333-4444-555555555555"}),
             "dead process": dict(live={"pid": 2 ** 22 + 12345}),

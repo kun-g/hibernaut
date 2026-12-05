@@ -72,7 +72,7 @@ class DeliveryCase(unittest.TestCase):
         gh.chmod(0o700)
         self.check_log = self.root / "checks.log"
         self.config = DeliveryConfig(
-            repo="o/r", open_pr=True, version_file=VERSION_FILE, title_template="Pkg {version}: {title}",
+            repo="o/r", open_pr=True, version_file=VERSION_FILE,
             checks=(("/bin/sh", "-c", f'printf "ran\\n" >> "{self.check_log}"'),),
             gh_command=str(gh), ci_poll_seconds=1, ci_timeout_seconds=5,
         )

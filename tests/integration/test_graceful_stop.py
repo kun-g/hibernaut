@@ -166,8 +166,7 @@ class TestUpdateWaitsForDrain(GatedDaemonCase):
             ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false", "-c", "maintenance.auto=false",
              *args], cwd=cwd, text=True, stderr=subprocess.PIPE).strip()
 
-    def test_supervisor_restarts_only_after_the_old_daemon_drains(self):
-        # (e)
+    def updating_checkout(self) -> tuple[Path, Path]:
         origin = self.root / "origin"
         checkout = self.root / "checkout"
         self.git(self.root, "init", "-b", "main", str(origin))
@@ -177,17 +176,25 @@ class TestUpdateWaitsForDrain(GatedDaemonCase):
         self.git(origin, "add", ".")
         self.git(origin, "commit", "-qm", "fixture")
         self.git(self.root, "clone", "-q", str(origin), str(checkout))
+        return origin, checkout
 
-        proc = self.spawn([sys.executable, "scripts/run_updating.py", "--interval", "0.1",
-                           "--config", str(self.config), "--outbox-interval", "0.02"], cwd=checkout)
-        blocked_id = self.start_blocked_run(proc)
-        old_head = self.git(checkout, "rev-parse", "HEAD")
-
+    def release(self, origin: Path) -> str:
         major, minor, patch_number = __version__.split(".")
         next_version = f"{major}.{minor}.{int(patch_number) + 1}"
         version_file = origin / "src/agent_runtime/__init__.py"
         version_file.write_text(version_file.read_text().replace(__version__, next_version))
         self.git(origin, "commit", "-qam", "release")
+        return next_version
+
+    def test_supervisor_restarts_only_after_the_old_daemon_drains(self):
+        # (e)
+        origin, checkout = self.updating_checkout()
+        proc = self.spawn([sys.executable, "scripts/run_updating.py", "--interval", "0.1", "--drain-timeout", "0",
+                           "--config", str(self.config), "--outbox-interval", "0.02"], cwd=checkout)
+        blocked_id = self.start_blocked_run(proc)
+        old_head = self.git(checkout, "rev-parse", "HEAD")
+
+        next_version = self.release(origin)
         self.wait_for(lambda: "Draining daemon" in self.log_path.read_text(), proc)
 
         self.wait_for_drain(proc)
@@ -204,6 +211,25 @@ class TestUpdateWaitsForDrain(GatedDaemonCase):
         self.assertEqual(self.event_status(blocked_id), "done")
         self.wait_for(lambda: self.event_status(during["event_id"]) == "done", proc)
         self.wait_for(lambda: self.outbox(OTHER) == [("during-drain by gen 1", "sent")], proc)
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=20)
+
+    def test_an_update_cancels_runs_still_going_after_the_drain_timeout_and_the_next_daemon_runs_them_again(self):
+        origin, checkout = self.updating_checkout()
+        proc = self.spawn([sys.executable, "scripts/run_updating.py", "--interval", "0.1", "--drain-timeout", "1",
+                           "--config", str(self.config), "--outbox-interval", "0.02"], cwd=checkout)
+        blocked_id = self.start_blocked_run(proc)
+        next_version = self.release(origin)
+        self.wait_for(lambda: "Runs still in progress after 1s" in self.log_path.read_text(), proc)
+        self.wait_for(lambda: f"Hibernaut {next_version}" in self.log_path.read_text(), proc)
+        self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), self.git(origin, "rev-parse", "HEAD"))
+        # The cancelled Run wrote nothing; the new daemon runs its event again from the start.
+        self.wait_for(lambda: self.runs().count("block-1") == 2, proc)
+        self.assertEqual(self.outbox(BLOCKED), [("warmup by gen 1", "sent")])
+        self.gate.touch()
+        self.wait_for(lambda: self.event_status(blocked_id) == "done", proc)
+        self.wait_for(lambda: len(self.outbox(BLOCKED)) == 2, proc)
+        self.assertEqual([content for content, _ in self.outbox(BLOCKED)], ["warmup by gen 1", "block-1 by gen 1"])
         proc.send_signal(signal.SIGTERM)
         proc.wait(timeout=20)
 

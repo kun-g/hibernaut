@@ -12,7 +12,7 @@
 - `schemas/v1/run_record.schema.json`：HB + Runner 单次执行的区间档案（`runs` + `run_events` M:N 桥接表）。
 - **1.1 Switchboard 兼容**：保留 `switchboard/ports.py` 现有关键字签名，增补可选 `correlation_key` / `scope` / `trace_id` / `severity`，经 `SwitchboardLedgerAuditAdapter` 脱敏转写。
 - **1.2 `trace_id` 传播**：Schema 预留可选 `trace_id`，初期靠 `correlation_key` + `event_id` 串联，后续沿 `CanonicalEvent.metadata._trace_id` 透传。
-- **1.3 `Emit` 终态**：保留 `outcome_kind="emit"` 并单列 `emit_status`（`done | failed | stopped | refused`）；成功定义 = `silent` 或 (`emit` 且 `emit_status == "done"`)。
+- **1.3 `Emit` 终态**：保留 `outcome_kind="emit"` 并单列 `emit_status`（`done | failed | stopped | refused | needs_person`）；成功定义 = `silent` 或 (`emit` 且 `emit_status == "done"`)。
 
 ## 3. `ErrorKind` 三级纯函数分类器与分流（Q2）
 - **2.1 分类优先级**：① HB 内部异常 → ② `yetone/magpie` / CLI JSON 结构化错误码 → ③ 按 `executor_id` 专属正则扫 `stderr` 尾 4KB → 兜底信号/退出码/`unknown`。
@@ -24,7 +24,7 @@
 
 ## 5. 复盘 → 幂等重放 → Memory 防污染闭环（Q4）
 - **4.1 重放防并发冲突**：HB 侧 `InboxPort.replay()` 仅允许重置 `failed` 事件，写入 `_replay_of_run_id` 后正常排队，绝不抢占在途租约，旧 `RunRecord` 完整保留。
-- **4.2 Memory 提纯闸门**：瞬时故障禁入 Memory；复盘结论先入 `notes/postmortem/<id>.md` 候选池（必带 `source_run_id` 与失效条件），仅当复现 ≥ 2 次或人工审批后才幂等晋升进 `instructions.md`。
+- **4.2 Memory 提纯闸门**：瞬时故障禁入 Memory；复盘结论先入 `notes/postmortem/<id>.md` 候选池（必带 `source_run_id` 与失效条件）。（2026-12 起不再晋升进 `instructions.md`：项目的规矩写在项目仓库的 AGENTS.md。）
 
 ## 6. 工程交付形态（Q5）
 - 独立顶级包 `src/ledger/` + `schemas/v1/` + `tests/test_ledger_all.py`，通过 `.importlinter` 锁死零业务反向依赖；由云端一次性实现测试打包，本机 Agent 仅需完成 4 处薄接线即可合入 `main`。

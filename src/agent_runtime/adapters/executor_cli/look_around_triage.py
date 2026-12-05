@@ -5,12 +5,15 @@ import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
 from agent_runtime.adapters.delivery import DeliveryRecord
+from agent_runtime.adapters.executor_cli.approval_pr import ApprovalPR
+from agent_runtime.adapters.executor_cli.look_around_followups import Dispatched, FollowupRound
 from agent_runtime.adapters.executor_cli.reclaim_sweep import SweepTarget
-from agent_runtime.adapters.executor_cli.sde import escalation
+from agent_runtime.adapters.executor_cli.sde import escalation, stoppable_approval, unattended
 from agent_runtime.adapters.executor_cli.worktree import CommandRunner, _default_runner  # pyright: ignore[reportPrivateUsage]
 from agent_runtime.adapters.storage_sqlite.deliveries import SQLiteDeliveryStore
 from agent_runtime.adapters.storage_sqlite.workspaces import SQLiteWorkspaceStore, WorkspaceRecord
@@ -21,6 +24,9 @@ LOOK_AROUND_ACTOR = "look-around"
 _DRIVE = re.compile(r"gdrive:([A-Za-z0-9_-]+)")
 _ISSUE = re.compile(r"(?<![\w-])github:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)")
 _PR_URL = re.compile(r"^https?://[^/\s]+/([^/\s]+/[^/\s]+)/pull/\d+")
+# An approval younger than this is left to its card, as is one whose card has not reached the person yet (held for
+# the digest or paced by Switchboard): handing it over then would put it before both.
+_HANDOVER_AFTER_SECONDS = 3600
 # Shown per worktree when it is left to a person: enough to recognise the work, not a full log.
 _SHOWN_COMMITS = 5
 
@@ -75,6 +81,9 @@ class TriageResult:
     decisions: tuple[ForDecision, ...] = ()
     # What could not be checked or done; the report lists it with the other suggestions.
     notes: tuple[str, ...] = ()
+    # Follow-ups of Hibernaut's own work it sent out, and those the permission table left to a person.
+    dispatched: tuple[Dispatched, ...] = ()
+    suggestions: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(slots=True)
@@ -82,7 +91,7 @@ class _Round:
     handled: list[Handled] = field(default_factory=list[Handled])
     decisions: list[ForDecision] = field(default_factory=list[ForDecision])
     notes: list[str] = field(default_factory=list[str])
-    fetched: set[tuple[str, str, str]] = field(default_factory=set[tuple[str, str, str]])
+    fetch_ok: dict[tuple[str, str, str], bool] = field(default_factory=dict[tuple[str, str, str], bool])
 
 
 class LookAroundTriage:
@@ -106,6 +115,17 @@ class LookAroundTriage:
         # (MCP tool name, arguments) -> its structured result.
         call: Callable[[str, dict[str, Any]], dict[str, Any]],
         runner: CommandRunner = _default_runner,
+        # (suspended session, brief, question) -> the dispatcher inbox the approval went to, and "sent" now, "queued"
+        # there already, or "answered" before; None when the task has no dispatcher. Without it approvals are only
+        # reported once escalated.
+        consult: Callable[[SessionRef, str, str], tuple[str, str] | None] | None = None,
+        # request id -> the latest approval card for it, and whether it is done travelling (not pending).
+        card: Callable[[str], tuple[str, bool] | None] = lambda _request: None,
+        approval_pr: Callable[[SessionRef], ApprovalPR | None] = lambda _session: None,
+        reject_approval: Callable[[SessionRef, str], None] | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        # The follow-ups of Hibernaut's own work (LookAroundFollowups.run); None looks for none.
+        followups: Callable[[], FollowupRound] | None = None,
     ) -> None:
         self._workspaces = workspaces
         self._deliveries = deliveries
@@ -114,6 +134,12 @@ class LookAroundTriage:
         self._activity = activity
         self._call = call
         self._runner = runner
+        self._consult = consult
+        self._approval_pr = approval_pr
+        self._reject_approval = reject_approval
+        self._card = card
+        self._clock = clock
+        self._followups = followups
 
     def run(self) -> TriageResult:
         found = _Round()
@@ -124,9 +150,22 @@ class LookAroundTriage:
                 # One worktree that cannot be judged must not keep the others from it.
                 _log.exception("Look-around triage failed for %s", record.work_key)
                 found.notes.append(f"{Path(record.workdir).name}：检查出错（{exc}），没有处理")
-        found.decisions += self._escalated()
+        for session in self._sessions.list_sessions(status="suspended"):
+            try:
+                self._approval(session, found)
+            except Exception as exc:  # noqa: BLE001
+                _log.exception("Look-around could not check approval %s", session.pending_request_id)
+                found.notes.append(f"审批 {session.pending_request_id}：检查出错（{exc}），下轮再查")
         found.notes += self._waiting_on_nodes()
-        return TriageResult(tuple(found.handled), tuple(found.decisions), tuple(found.notes))
+        sent = FollowupRound()
+        if self._followups is not None:
+            try:
+                sent = self._followups()
+            except Exception as exc:  # noqa: BLE001
+                _log.exception("Look-around follow-ups failed")
+                found.notes.append(f"跟进：检查出错（{exc}），没有派")
+        return TriageResult(tuple(found.handled), tuple(found.decisions), (*found.notes, *sent.notes),
+                            tuple(sent.dispatched), tuple(sent.suggestions))
 
     def _waiting_on_nodes(self) -> list[str]:
         # Worktrees of ended tasks a writable node has not reclaimed yet (node_reclaim.py keeps sending it); the
@@ -142,17 +181,53 @@ class LookAroundTriage:
                 f" 还没回收：{r.get('cause')}；最近一次 {r.get('result') or '还没发出'}（节点在线后自动再发）"
                 for r in rows if r.get("status") == "pending"]
 
-    def _escalated(self) -> list[ForDecision]:
-        # Development approvals a dispatcher handed to a person (issue #210): the person decides them on the card.
-        asked: list[ForDecision] = []
-        for session in self._sessions.list_sessions(status="suspended"):
-            found = escalation(session.checkpoint)
-            if found is None:
-                continue
-            tried = "；".join(found["tried"]) or found["why"]
-            asked.append(ForDecision(f"{found['title'] or session.work_key}（审批 {session.pending_request_id}）",
-                                     f"{tried[:300]}（在审批卡上批准或拒绝）", found["recommendation"] or "见审批卡"))
-        return asked
+    def _approval(self, session: SessionRef, found: _Round) -> None:
+        request = session.pending_request_id
+        if not request:
+            return
+        if self._reject_approval is not None and stoppable_approval(session.checkpoint) == "delivery_pending":
+            pr = self._approval_pr(session)
+            if pr is not None and pr.state in ("MERGED", "CLOSED"):
+                self._reject_approval(session, pr.evidence)
+                return
+        escalated = escalation(session.checkpoint)
+        if escalated is not None:
+            tried = "；".join(escalated["tried"]) or escalated["why"]
+            found.decisions.append(ForDecision(f"{escalated['title'] or session.work_key}（审批 {request}）",
+                                               f"{tried[:300]}（在审批卡上批准或拒绝）", escalated["recommendation"] or "见审批卡"))
+            return
+        waiting = unattended(session.checkpoint)
+        if self._consult is None or waiting is None:
+            return
+        waited = self._waited(session.updated_at)
+        if waited is not None and waited < _HANDOVER_AFTER_SECONDS:
+            return
+        card = self._card(request)
+        if card is not None and not card[1]:
+            return
+        task = f"{waiting['title'] or session.work_key}（审批 {request}，等了 {_age(waited)}）"
+        try:
+            sent = self._consult(session, waiting["brief"], card[0] if card is not None else waiting["why"])
+        except Exception as exc:  # noqa: BLE001
+            _log.exception("Look-around could not hand %s to a dispatcher", request)
+            sent, failed = None, f"交给派活方时出错（{exc}）"
+        else:
+            failed = "没有派活方接得住"
+        if sent is None or sent[1] == "answered":
+            # One consulted when it suspended had no card; the host sends one along with this answer.
+            why = f"{sent[0]} 已经处理过，审批仍挂着" if sent is not None else failed
+            found.decisions.append(ForDecision(task, f"{why}：{waiting['why'][:300]}（在审批卡上批准或拒绝）",
+                                               waiting["recommendation"] or "见审批卡"))
+        elif sent[1] == "queued":
+            found.notes.append(f"{task}：咨询还在 {sent[0]} 处理中")
+        else:
+            found.notes.append(f"{task}：没经过派活方，已交给 {sent[0]} 处理")
+
+    def _waited(self, updated_at: str) -> float | None:
+        try:
+            return (self._clock() - datetime.fromisoformat(updated_at)).total_seconds()
+        except (TypeError, ValueError):
+            return None
 
     def _triage(self, record: WorkspaceRecord, found: _Round) -> None:
         target = self._target_for(record)
@@ -180,10 +255,14 @@ class LookAroundTriage:
         delivery = target.delivery
         remote, branch = (delivery.remote, delivery.base_branch) if delivery is not None else ("origin", "main")
         base = f"{remote}/{branch}"
-        if (record.repo_checkout, remote, branch) not in found.fetched:
-            found.fetched.add((record.repo_checkout, remote, branch))
-            # A stale main makes merged work look new: that only sends it to a person, so a failed fetch is no stop.
-            self._runner(["git", "fetch", "--quiet", remote, branch], Path(record.repo_checkout))
+        fetch_key = (record.repo_checkout, remote, branch)
+        if fetch_key not in found.fetch_ok:
+            refspec = f"+refs/heads/{branch}:refs/remotes/{base}"
+            fetch = self._runner(["git", "fetch", "--quiet", remote, refspec], Path(record.repo_checkout))
+            found.fetch_ok[fetch_key] = fetch.returncode == 0
+        if not found.fetch_ok[fetch_key]:
+            found.notes.append(f"{label}：更新 {base} 失败，保留工作区，下次巡视再检查")
+            return
         changes = self._changes(workdir, base)
         if changes is None:
             found.notes.append(f"{label}：没法和 {base} 比较，没有处理")
@@ -291,3 +370,9 @@ def _ask(label: str, changes: list[str], evidence: tuple[str, ...]) -> ForDecisi
     else:
         advice = "保留并继续交付：这些改动还没进 main，也没有找到同一任务已合并的 PR。"
     return ForDecision(label, question, advice)
+
+
+def _age(seconds: float | None) -> str:
+    if seconds is None:
+        return "不知多久"
+    return f"{seconds / 86400:.0f} 天" if seconds >= 86400 else f"{seconds / 3600:.0f} 小时"

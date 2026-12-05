@@ -55,7 +55,7 @@ class SDEDeliveryCase(DeliveryCase, unittest.IsolatedAsyncioTestCase):
     def executor(self, review=True, delivery=None):
         launcher = ClaudeCodeLauncher(name="fake", command=fake_command(self.root))
         reviewer = CoderReviewerExecutor(
-            profile=ClaudeCodeProfile(name="coder-reviewer", launcher=launcher, model="claude-sonnet-5-5"),
+            profile=ClaudeCodeProfile(name="code-reviewer", launcher=launcher, model="claude-sonnet-5-5"),
             workspaces=self.workspaces, tasks=SQLiteTaskMetadataStore(self.db),
         )
         return SDEExecutor(
