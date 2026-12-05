@@ -13,7 +13,7 @@ _RUN_ID_RE = re.compile(r"^run_[A-Za-z0-9_-]+$")
 _SERVICES = frozenset({"switchboard", "taskboard", "hibernaut", "runner", "broker", "ledger"})
 _SEVERITIES = frozenset({"info", "warn", "error"})
 _OUTCOME_KINDS = frozenset({"silent", "emit", "suspend", "interrupted", "error"})
-_EMIT_STATUSES = frozenset({"done", "failed", "stopped", "refused"})
+_EMIT_STATUSES = frozenset({"done", "failed", "stopped", "refused", "needs_person"})
 _ERROR_KINDS = frozenset(
     {
         "rate_limit",

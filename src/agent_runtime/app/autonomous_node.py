@@ -18,7 +18,8 @@ from urllib.parse import urlsplit
 
 from agent_runtime.adapters.autonomous_node import AutonomousNodeDaemon, notice_run_id
 from agent_runtime.adapters.autonomous_reclaim import ManagedNodeWorkspaces
-from agent_runtime.adapters.delivery.pr_delivery import PRDelivery
+from agent_runtime.adapters.autonomous_node import DeliveryAdopter
+from agent_runtime.adapters.delivery import NODE_DELIVERY_KEYS, PRDelivery, node_delivery, policy_keys_set
 from agent_runtime.adapters.executor_cli.cli_reviewer import CLIReviewer
 from agent_runtime.adapters.executor_cli.executor import DEFAULT_CLI_TEMPLATES
 from agent_runtime.adapters.executor_cli.orca import OrcaCommandTerminal, OrcaVisibleRunner, TerminalUnavailable
@@ -241,6 +242,9 @@ def _build_node_executors(
     executors_by_project: dict[str, dict[str, ExecutorPort]] = {}
 
     for proj in selected_projects:
+        if proj.delivery is not None and (ignored := policy_keys_set(proj.delivery)):
+            _log.info("projects.%s.delivery: %s follow the control host, which sends the project's delivery with each "
+                      "Run; this node uses only its own %s", proj.name, ", ".join(ignored), ", ".join(NODE_DELIVERY_KEYS))
         wt_mgr = OrcaWorktreeManager(
             workspace_store=workspaces,
             session_store=sessions,
@@ -324,6 +328,23 @@ def _build_node_executors(
     return executors_by_project, db, managed
 
 
+def host_delivery(projects: Mapping[str, ProjectConfig], db: SQLiteDatabase) -> DeliveryAdopter:
+    # An SDE on this node delivers by the project's delivery on the control host; this node adds only the remote of its
+    # checkout and its git and gh programs (NODE_DELIVERY_KEYS) from its own [projects.<p>.delivery].
+    store = SQLiteDeliveryStore(db)
+
+    def adopt(project: str, executor: ExecutorPort, settings: Mapping[str, Any] | None) -> ExecutorPort:
+        if not isinstance(executor, SDEExecutor):
+            return executor
+        if settings is None:
+            return executor.with_delivery(None)
+        local = projects[project].delivery
+        config = node_delivery(f"the control host's projects.{project}.delivery", settings, local)
+        return executor.with_delivery(PRDelivery(config, store))
+
+    return adopt
+
+
 def _lock_state_dir(state_dir: Path) -> int:
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(state_dir / "runner.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
@@ -351,6 +372,7 @@ def _build_daemon(config: AutonomousNodeServiceConfig) -> tuple[AutonomousNodeDa
         interactive_surface=config.interactive_surface,
         labels=config.labels, reclaim_handler=managed.reclaim,
         state_dir=config.state_dir,
+        adopt_delivery=host_delivery(hb_config.projects, db),
     )
     return daemon, db
 
@@ -374,6 +396,7 @@ async def serve(config: AutonomousNodeServiceConfig, token: str, stop: asyncio.E
     finally:
         stopping.cancel()
         await agent.stop()
+        await daemon.stop_runs()
         daemon.close()
         db.close()
         _log.info("autonomous node %s stopped", config.runner_id)

@@ -415,12 +415,14 @@ delete_branch = true            # 默认 true：PR 合并后删除远端源分�
 issue_link = "refs"             # 任务来自 GitHub Issue 时 PR 正文开头的一行：closes = `Closes #<n>`（合并进默认分支后关闭 Issue）；refs = `Refs #<n>`（只关联，Issue 保持打开）；none = 不写。跨仓库写 <owner>/<repo>#<n>
 # driver = "agent"              # 不写 = sde 角色数据的默认（skills/sde/role.toml delivery = "code"）：评审通过后由代码按固定顺序调 open_pr → wait_ci → merge。
 #                                # "agent"：评审通过后给 SDE 会话一轮交付，由它自己调这三个工具（hibernaut_delivery MCP），CI 失败、冲突由它判断修复，修完照样过增量评审；
-#                                # 关卡不变（评审通过、当前 head 的 CI 绿、权限表档位都在工具里）。没开 open_pr、或开发轮在 runner 节点上时仍按代码顺序
+#                                # 关卡不变（评审通过、当前 head 的 CI 绿、权限表档位都在工具里）。没开 open_pr、或开发轮在可写节点（[runner.sde]）上时仍按代码顺序
 # PR 合并后任务自动结案：会话关闭并按回收门禁回收 worktree，被门禁拒绝时只发一条说明原因的通知
 # git / gh 由宿主机自己的凭据（gh auth login、git credential helper、SSH agent）或下面的可信包装命令认证；
 # Hibernaut 调用前剥离 GH_TOKEN / GITHUB_TOKEN 等变量，进程里不持有 token。
 git_command = "git"
 gh_command = "gh"
+# 自治节点（[runner.autonomous]）上的 SDE 按主控这一段交付：主控随每个 Run 发出本段，节点只用自己配置里的 remote、
+# git_command、gh_command（本机的检出和程序）。所以 checks 写成节点上也找得到的命令（如上面的裸命令名，按节点进程的 PATH 找）。
 
 # 可选：权限表。哪些工具直接做（allow）、先问派活的 Steward（steward，它处理不了再找人）、找人（person）、不做（block）。
 # 不写 = 代码默认值：花钱、对外、删除、不可撤回、业务判断类的工具和不认识的工具找人，其余直接做。
@@ -542,7 +544,9 @@ gh_command = "gh"
 # [runner.autonomous]
 # executors = ["sde", "code-reviewer", "query"]   # 本机与远端节点可独立运行的已声明执行器
 # include_host_node = true
-# 配置示例见 docs/requirements/autonomous-runner-v2.md
+# timeout_seconds = 3600.0                       # 一个自治 Run（开发、评审、交付检查整条）的上限。跑满时节点保留工作树，
+#                                                # 主控把同一批事件派回原节点接着做；连续超时 3 次停下，以失败报告
+# 节点上的交付按主控的 [projects.<p>.delivery]（随每个 Run 发出），节点配置只留接线。配置示例见 docs/requirements/autonomous-runner-v2.md
 
 # [runner.sde]                           # 可选，要求 relay：这些 SDE 角色的开发轮派到可写节点（runner.worker_service），
 # roles = ["sde"]                        # 评审与交付仍在本机。角色须 interactive = false（节点只跑 headless）。
