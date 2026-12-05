@@ -309,6 +309,62 @@ def test_missing_and_invalid_relay_status_share_grace(
         server.stop()
 
 
+def test_cache_hits_do_not_advance_relay_grace(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    probed_at = []
+    start = env.mono[0]
+
+    def invalid_status(_handler):
+        probed_at.append(env.mono[0] - start)
+        return "invalid"
+
+    monkeypatch.setattr(_HubHandler, "relay_down_for", property(invalid_status))
+    server = env.server()
+    server.start()
+    try:
+        for second in (*range(17), 296, 299, 300):
+            env.mono[0] = start + second
+            code, body, _ = _get(server)
+            check = body["checks"]["switchboard"]
+            assert (code, check["status"]) == ((503, "fail") if second == 300 else (200, "warn"))
+            assert body["cached"] is (second % 4 != 0)
+        assert probed_at == [0, 4, 8, 12, 16, 296, 300]
+    finally:
+        server.stop()
+
+
+@pytest.mark.parametrize(("age", "force"), [(None, False), (0, True), (1.5, False)])
+def test_refreshed_relay_status_ends_cached_outage(env: Env, monkeypatch: pytest.MonkeyPatch, age, force) -> None:
+    monkeypatch.setattr(_HubHandler, "relay_down_for", "invalid")
+    server = env.server()
+    server.start()
+    try:
+        assert _get(server)[0] == 200
+        env.mono[0] += 300
+        assert _get(server)[0] == 503
+        monkeypatch.setattr(_HubHandler, "relay_down_for", age)
+        env.mono[0] += 1
+        code, stale, _ = _get(server)
+        assert code == 503 and stale["cached"]
+
+        if not force:
+            env.mono[0] += 3
+        code, fresh, _ = _get(server, "/healthz?force=1" if force else "/healthz")
+        assert code == 200 and not fresh["cached"]
+        check = fresh["checks"]["switchboard"]
+        assert check["status"] == ("ok" if age is None else "warn")
+        assert check["relay"]["down_for_s"] == (None if age is None else round(age))
+
+        monkeypatch.setattr(_HubHandler, "relay_down_for", "invalid")
+        env.mono[0] += 4
+        code, new_outage, _ = _get(server)
+        assert code == 200 and not new_outage["cached"]
+        assert new_outage["checks"]["switchboard"]["relay"]["connected"] is None
+        env.mono[0] += 300
+        assert _get(server)[0] == 503
+    finally:
+        server.stop()
+
+
 def test_disconnect_age_survives_dashboard_restart(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
     # Each request starts a new dashboard. The hub still accepts HTTP on the relay port.
     for down_for, expected_code, status in ((299, 200, "warn"), (300, 503, "fail"), (None, 200, "ok")):
