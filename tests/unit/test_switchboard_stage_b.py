@@ -3,10 +3,13 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
+import threading
 import time
+import urllib.request
 import unittest
 from collections.abc import Callable
 from dataclasses import replace
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -322,6 +325,23 @@ class RelayEndToEndTests(unittest.TestCase):
             )
         )
         self.assertEqual(result.status, "accepted")
+
+    def test_daemon_reports_real_relay_session(self) -> None:
+        daemon = self._daemon()
+        self.assertTrue(self.link.agent.connected.wait(5))
+        with ThreadingHTTPServer(("127.0.0.1", 0), daemon.http_handler()) as server:
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+            thread.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_port}/relay/status"
+                with urllib.request.urlopen(url, timeout=2) as response:
+                    self.assertEqual(json.load(response), {"down_for_s": None})
+                self.link.stop()
+                with urllib.request.urlopen(url, timeout=2) as response:
+                    self.assertGreaterEqual(json.load(response)["down_for_s"], 0)
+            finally:
+                server.shutdown()
+                thread.join()
 
     def test_downlink_over_relay_and_uplink_over_mcp(self) -> None:
         daemon = self._daemon()
