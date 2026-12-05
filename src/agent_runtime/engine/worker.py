@@ -77,6 +77,7 @@ from agent_runtime.engine.closing import close_session
 from agent_runtime.engine.handler import REMOTE_KEY, IngestResult
 from agent_runtime.engine.intake import FOR_TASK_KEY, adds_to_task, task_inbox, task_of, to_entrance
 from agent_runtime.engine.forwarding import (
+    CLOSED_KEY,
     EventOrigin,
     ForwardStage,
     cancel_event,
@@ -1096,12 +1097,24 @@ class AgentWorker:
         trace_id = _run_trace_id([event], session)
         metadata = self._report_metadata([event], key, session.agent_id or "", new_id("run"), trace_id, spec)
         owed = spec.return_to is not None
+        closed = payload.get(CLOSED_KEY) is True
         # Results first: a crash before the session is saved repeats them, one after it does not.
         if not repeated:
-            if owed:
+            if owed and closed:
+                # Passed on as a close, so no agent up the chain runs to tell its chat either.
+                onward = cancel_event(
+                    spec, inbox_id=inbox_id, agent_id=session.agent_id or "",
+                    external_id=f"return:{session.session_id}:closed",
+                    reason=f"it waited for agent '{payload.get('forwarded_by')}' in inbox "
+                           f"'{payload.get('forwarded_from')}', whose session was closed",
+                    reply={}, sessions=self._sessions, closed=True,
+                )
+                if onward is not None:
+                    self._queue_event(onward)
+            elif owed:
                 self._give_back(inbox_id, session.agent_id or "", session, spec, [event], text=text, status="refused",
                                 metadata=metadata)
-            else:
+            elif not closed:
                 self._outbox.enqueue(
                     inbox_id=inbox_id,
                     content=f"[hibernaut] {text}",
