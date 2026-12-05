@@ -97,9 +97,14 @@ class RelayAgent:
         self._ws: WebSocketConnection | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._down_since = time.monotonic()
         self.connected = threading.Event()
         self.conn_epoch: int | None = None
         self.sessions = 0
+
+    def disconnected_for(self) -> float | None:
+        with self._lock:
+            return None if self.connected.is_set() else time.monotonic() - self._down_since
 
     def start(self) -> None:
         if self._thread is not None:
@@ -169,7 +174,8 @@ class RelayAgent:
             epoch = welcome.conn_epoch
             self.conn_epoch = epoch
             self.sessions += 1
-            self.connected.set()
+            with self._lock:
+                self.connected.set()
             safe_audit(self._audit, "relay_agent", "connected", consumer_id=self.consumer_id, detail={"conn_epoch": epoch})
             idle = self._idle_timeout or 3 * welcome.heartbeat_sec
             threading.Thread(target=self._watchdog, args=(ws, idle, done), daemon=True).start()
@@ -190,8 +196,10 @@ class RelayAgent:
         finally:
             welcome_timer.cancel()
             done.set()
-            self.connected.clear()
             with self._lock:
+                if welcomed:
+                    self._down_since = time.monotonic()
+                    self.connected.clear()
                 self._ws = None
             ws.close()
             if welcomed:
