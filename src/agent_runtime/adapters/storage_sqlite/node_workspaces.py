@@ -86,7 +86,8 @@ class SQLiteNodeWorkspaceStore:
             cur = conn.execute(
                 "UPDATE node_workspaces SET status = 'pending', cause = CASE WHEN status='active' THEN ? ELSE cause END, "
                 "updated_at = CASE WHEN status='active' THEN ? ELSE updated_at END "
-                f"WHERE work_key = ? AND status IN ('active', 'pending'){scope}",
+                # A merge already owns the reclaim, even without a vouched-for HEAD (empty string).
+                f"WHERE work_key = ? AND merged_head IS NULL AND status IN ('active', 'pending'){scope}",
                 params,
             )
             return cur.rowcount

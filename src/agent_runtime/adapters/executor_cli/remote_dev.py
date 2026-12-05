@@ -244,14 +244,14 @@ class RemoteDevelopment:
                           branch=ref.branch, head=ref.head_sha, dirty=bool(ref.dirty), bundle=bundle)
 
     async def reclaim(self, *, owner_scope: str, work_key: str, merged_head: str | None, runner_id: str = "") -> ReclaimResult:
+        req = ReclaimRequest(namespace=NAMESPACE, project_key=self._project_key, owner_scope=owner_scope,
+                             work_key=work_key, merged_head_sha=merged_head)
         ledger = self._ledger
         if ledger is None:
-            return await self._runner.reclaim_workspace(ReclaimRequest(
-                namespace=NAMESPACE, project_key=self._project_key, owner_scope=owner_scope,
-                work_key=work_key, merged_head_sha=merged_head,
-            ))
-        row = ledger.request_merged(owner_scope=owner_scope, project_key=self._project_key, work_key=work_key,
-                                    runner_id=runner_id, merged_head=merged_head)
+            return await self._runner.reclaim_workspace(req)
+        async with self._runner.dispatch_gate(req):
+            row = ledger.request_merged(owner_scope=owner_scope, project_key=self._project_key, work_key=work_key,
+                                        runner_id=runner_id, merged_head=merged_head)
         if row.status == "reclaimed":
             return ReclaimResult(reclaimed=True, status="reclaimed", reason=row.result)
         try:
