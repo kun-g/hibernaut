@@ -14,6 +14,7 @@ from datetime import datetime, UTC
 from pathlib import Path
 from typing import Any, cast
 
+from dashboard.claude_status import login_blocked
 from dashboard.config import DashboardConfig, safe_read_toml
 
 
@@ -596,8 +597,9 @@ def _read_hb_data(cfg: DashboardConfig, proc_info: dict[str, Any]) -> dict[str, 
                 }
                 has_peer_socket = "peer_socket" in cols
                 sock_expr = "peer_socket" if has_peer_socket else "NULL AS peer_socket"
+                native_expr = "native_session_id" if "native_session_id" in cols else "NULL AS native_session_id"
                 tb_all = conn.execute(
-                    f"SELECT session_id, executor_id, agent, workdir, handle, peer_name, peer_pid, {sock_expr}, updated_at "
+                    f"SELECT session_id, executor_id, agent, workdir, handle, peer_name, peer_pid, {sock_expr}, {native_expr}, updated_at "
                     "FROM terminal_bindings ORDER BY updated_at DESC"
                 ).fetchall()
                 for idx, r in enumerate(tb_all):
@@ -693,6 +695,7 @@ def _read_hb_data(cfg: DashboardConfig, proc_info: dict[str, Any]) -> dict[str, 
                             "title": title,
                             "phase": run_state.get("phase") or "running",
                             "stage": inner.get("stage") or "",
+                            "login_blocked": login_blocked(tb, str(row["executor_id"]), workdir, started_at),
                             "review_status": inner.get("review_status") or "",
                             "handbacks": int(inner.get("handbacks") or 0),
                             "workdir": workdir,
@@ -825,6 +828,7 @@ def _read_hb_data(cfg: DashboardConfig, proc_info: dict[str, Any]) -> dict[str, 
                         "open_run": (
                             {
                                 "phase": ar["phase"],
+                                "login_blocked": ar["login_blocked"],
                                 "stage": ar["stage"],
                                 "branch": ar["branch"],
                                 "elapsed_s": ar["elapsed_s"],

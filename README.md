@@ -118,6 +118,8 @@ Hibernaut 的配置在 `hibernaut.toml`，带注释的模板是 [`hibernaut.exam
 
 要定期整理项目记忆，在 `[memory_hub]` 填入 `tidy_model`，配置支持该模型的 `[credential_proxy]`，保留正数 `gc_interval_seconds` 后重启。每轮有新材料才调用模型。用 `memory_list_proposals` 查看摘要和来源，批准后摘要成为可检索笔记，拒绝则只保留原文。提示词放不下记忆时会列出省略条数和检索方法。
 
+看板会标出因 Claude 登录失败而受阻的活跃任务。运营者可以重新登录并继续原任务，也可以在确认原执行者结束后，使用 `hibernaut_replay_event` 为原事件指定该 Inbox 已允许的开发角色。
+
 升级 Taskboard 或 Switchboard 前，可用部署指南里的 `scripts/backup_sqlite.py` 在线备份各自的 SQLite 数据库。两端的 HTTP `/mcp` 都在读请求体前校验 Bearer 令牌，读取空闲超时为 10 秒。
 
 并发按 Runner 算：本机是一个 Runner，槽位写在 `[runner.local] max_concurrent`（不写为 4；旧写法 `[runtime] max_concurrency` 仍可读，加载时告警）。本机执行的 Run（本机 CLI、SDE 等角色、Steward、Orca 终端、Relay 节点都不在时的回落）各占一个本机槽；派给 Relay 节点的 Run 不占，节点的槽位在它自己的节点配置文件（如 `autonomous-node.toml`、`worker-runner.toml` 或 `agent-runner.toml`）里配。回落与本机工作共用本机槽，先到先得。项目、执行器（驱动）、Agent 三级 `max_concurrency` 是策略上限，跨所有 Runner 合计，不写就不限制；本机执行器的上限大于本机槽位时以本机槽位为准。派给节点的 Agent（项目 Inbox 里、名字列在 relay 的 `[runner] executors`）必须显式写 `max_concurrency`，改它要重启。满额的一级只让受它限制的 Inbox 按到达顺序排队，其他 Inbox 照常运行。
