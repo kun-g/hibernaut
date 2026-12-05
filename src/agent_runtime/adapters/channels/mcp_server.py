@@ -34,7 +34,9 @@ _CLOSE_LEASE_SECONDS = 60.0
 _TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "hibernaut_ingest_event",
-        "description": "Ingest a new event or task into Hibernaut Event Inbox.",
+        "description": "Ingest a new event or task into Hibernaut Event Inbox. An event for a project goes to its "
+                       "main inbox, where its Steward triages it, or to the open task its correlation_key names; the "
+                       "result's inbox_id says where it went.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -427,6 +429,7 @@ class MCPServerAdapter:
                 "event_id": result.event_id,
                 "status": result.status,
                 "duplicate": result.duplicate,
+                "inbox_id": result.inbox_id,
             }
 
         if tool_name == "hibernaut_list_sessions":
@@ -596,8 +599,10 @@ class MCPServerAdapter:
         raise KeyError(tool_name)
 
     def _abandon_delivery(self, args: dict[str, Any], remote: bool) -> dict[str, Any]:
-        if self._deliveries is None or self._usage is None:
-            raise ValueError("delivery records are not attached to MCPServerAdapter")
+        if self._deliveries is None:
+            return {"abandoned": False, "reason": "delivery records are unavailable"}
+        if self._usage is None:
+            return {"abandoned": False, "reason": "workspace usage is unavailable"}
         work_key = str(args["work_key"])
         actor = str(args.get("actor") or "").strip() or ("mcp (remote)" if remote else "mcp")
         reason = str(args["reason"]).strip()

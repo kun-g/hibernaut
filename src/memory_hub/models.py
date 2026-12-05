@@ -48,7 +48,6 @@ def generate_id(prefix: str) -> str:
 @dataclass(frozen=True, slots=True)
 class BaselineBudgetConfig:
     global_instructions: int = 1500
-    project_instructions: int = 2500
     project_index: int = 1500
     project_reported: int = 1000
     total_max_tokens: int = 6500
@@ -56,7 +55,6 @@ class BaselineBudgetConfig:
     def __post_init__(self) -> None:
         for name in (
             "global_instructions",
-            "project_instructions",
             "project_index",
             "project_reported",
             "total_max_tokens",
@@ -131,14 +129,8 @@ class BaselineBundle:
 
     def to_legacy_dict(self) -> dict[str, str]:
         by_uri = {b.uri: b.prompt_content() for b in (*self.stable_prefix, *self.volatile_tail)}
-        global_txt = by_uri.get("global://instructions.md", "").strip()
-        proj_instr = by_uri.get(f"proj://{self.project_key}/instructions.md", "").strip()
-        if global_txt and proj_instr:
-            combined_instr = f"{global_txt}\n\n{proj_instr}"
-        else:
-            combined_instr = global_txt or proj_instr
         return {
-            "instructions.md": combined_instr,
+            "instructions.md": by_uri.get("global://instructions.md", "").strip(),
             "index.md": by_uri.get(f"proj://{self.project_key}/index.md", ""),
             "reported.md": by_uri.get(f"proj://{self.project_key}/reported.md", ""),
         }
@@ -307,7 +299,6 @@ class PostMortemCandidate:
     recurrence_count: int = 1
     correlation_key: str | None = None
     slug: str | None = None
-    force_propose: bool = False
     schema_version: str = SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, Any]:
@@ -321,7 +312,6 @@ class PostMortemCandidate:
             "recurrence_count": self.recurrence_count,
             "correlation_key": self.correlation_key,
             "slug": self.slug,
-            "force_propose": self.force_propose,
         }
 
     @classmethod
@@ -335,23 +325,20 @@ class PostMortemCandidate:
             recurrence_count=int(data.get("recurrence_count", 1)),
             correlation_key=data.get("correlation_key"),
             slug=data.get("slug"),
-            force_propose=bool(data.get("force_propose", False)),
             schema_version=str(data.get("schema_version", SCHEMA_VERSION)),
         )
 
 
 @dataclass(frozen=True, slots=True)
 class PostMortemResult:
-    status: Literal["staged", "staged_and_proposed", "rejected_transient"]
+    status: Literal["staged", "rejected_transient"]
     note_uri: str | None = None
-    proposal_id: str | None = None
     message: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "status": self.status,
             "note_uri": self.note_uri,
-            "proposal_id": self.proposal_id,
             "message": self.message,
         }
 

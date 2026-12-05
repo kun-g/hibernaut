@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from unittest.mock import Mock
 from agent_runtime.adapters.delivery import PRDelivery
 from agent_runtime.adapters.executor_cli import OrcaWorktreeManager
 from agent_runtime.adapters.executor_cli.claude_code import ClaudeCodeProfile
+from agent_runtime.adapters.executor_cli.node_reclaim import NodeWorkspaceReclaimer
 from agent_runtime.adapters.executor_cli.remote_dev import BashPolicy, RemoteDevelopment
 from agent_runtime.adapters.executor_cli.sde import SDEExecutor, SDEOptions
 from agent_runtime.adapters.storage_sqlite import SQLiteDatabase, SQLiteSessionStoreAdapter
@@ -192,6 +194,8 @@ class NodeWorld:
         self.db = SQLiteDatabase(":memory:")
         self.workspaces = SQLiteWorkspaceStore(self.db)
         self.node_workspaces = SQLiteNodeWorkspaceStore(self.db)
+        self.hub.on_workspace_write = NodeWorkspaceReclaimer(
+            store=self.node_workspaces, runner=self.hub, target_for=lambda project: None).register_write
 
     def set_plan(self, *turns: dict[str, Any]) -> None:
         self.plan.write_text(json.dumps(list(turns)))
@@ -216,6 +220,10 @@ class NodeWorld:
         if self.agent is not None:
             await self.agent.stop()
             self.agent = None
+            # The client has closed; wait until the hub observes EOF before exercising offline routing.
+            async with asyncio.timeout(10):
+                while self.hub.registry.list_online():
+                    await asyncio.sleep(0.01)
 
     async def close(self) -> None:
         await self.disconnect()

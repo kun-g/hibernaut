@@ -1,6 +1,6 @@
 # ADR-0003：可观测性与遥测底座（`src/telemetry/`）——分服务指标、结构化日志与分级只读观测
 
-- **状态**：Accepted
+- **状态**：Accepted；基础包 `src/telemetry/` 交付后没有服务接入，2026-12-03 删除，接入时从提交 `aa7902d` 恢复
 - **日期**：2026-12-01
 - **关联范围**：Hibernaut 全仓常驻服务（`agent_runtime`、`switchboard`、`taskboard`、`runner`、`dashboard`、`connectors`）的结构化日志输出、Prometheus `/metrics` 暴露，以及面向远端观测 Agent（如 Regent）的只读查询边界
 - **关联决策**：[ADR-0001](0001-cross-project-protocol-schema.md)、[ADR-0002](0002-connector-layer.md)

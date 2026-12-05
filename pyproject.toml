@@ -78,7 +78,6 @@ extend-immutable-calls = ["agent_runtime.adapters.executor_cli.project_guidance.
 # These modules import shared pytest fixtures by name and take them as parameters of the same name.
 "tests/integration/test_collaboration_flow.py" = ["F811"]
 "tests/integration/test_memory_hub.py" = ["F811"]
-"tests/integration/test_runner_pilot.py" = ["F811"]
 "tests/integration/test_runner_remote.py" = ["F811"]
 "tests/integration/runner_fallback/test_hibernaut_falls_back.py" = ["F811"]
 "tests/integration/test_sde_memory.py" = ["F811"]

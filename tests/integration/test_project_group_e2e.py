@@ -100,7 +100,7 @@ class GroupTests(ProjectGroupCase):
         request = "Ash，请给订单页加导出。"
         result = "已核查，现有导出功能通过 3 项测试。"
         self.set_plan(
-            [{"calls": [forward("proj:a:sde", request, return_to=CHAT)]},
+            [{"calls": [forward("proj:a:sde:partner-1", request, return_to=CHAT)]},
              {"output": {"action": "escalate", "category": "改需求", "message": "导出格式将成为对客户的承诺。",
                          "recommendation": "批准"}}, reply(result)],
             [{"commit": False, "output": {"status": "needs_input", "summary": "", "test_evidence": "",
@@ -136,10 +136,10 @@ class GroupTests(ProjectGroupCase):
         [message] = self.thread_replies("om_1")
         self.assertEqual(json.loads(message)["text"], result)
         [back] = self.events(RETURN_SOURCE)
-        self.assertEqual((back.inbox_id, back.payload["forwarded_from"]), (CHAT, "proj:a:sde"))
+        self.assertEqual((back.inbox_id, back.payload["forwarded_from"]), (CHAT, "proj:a:sde:partner-1"))
         self.assertIn("导出已经有了，不用改", self.launches()[-1]["prompt"])
         self.assertIn("pytest: 3 passed", self.launches()[-1]["prompt"])
-        self.assertEqual([e.inbox_id for e in self.events(FORWARD_SOURCE)], ["proj:a:sde"])
+        self.assertEqual([e.inbox_id for e in self.events(FORWARD_SOURCE)], ["proj:a:sde:partner-1"])
         self.assertEqual([launch["role"] for launch in self.launches()], ["steward", "sde", "steward", "sde", "steward"])
 
     async def test_new_c_nobody_in_the_group_gets_work_out_of_the_project(self) -> None:

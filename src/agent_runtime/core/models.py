@@ -13,10 +13,14 @@ TimerKind: TypeAlias = Literal["follow_up", "schedule"]
 TimerStatus: TypeAlias = Literal["pending", "done", "cancelled"]
 OutboxStatus: TypeAlias = Literal["pending", "sent", "failed"]
 PermissionAction: TypeAlias = Literal["allow", "block", "defer"]
+# Who a deferred call goes to first: a person, or the dispatcher (Steward) that may settle it before a person does.
+PermissionAsk: TypeAlias = Literal["person", "steward"]
 NewEventPolicy: TypeAlias = Literal["defer", "fold", "interrupt"]
 # How an Emit ended, as the executor states it; channels never infer it from the message text.
-EmitStatus: TypeAlias = Literal["done", "failed", "stopped", "refused"]
-EMIT_STATUSES: tuple[EmitStatus, ...] = ("done", "failed", "stopped", "refused")
+# needs_person: stopped until a person does something (installs an app, binds a group, answers); handled as failed,
+# shown and counted apart from failures.
+EmitStatus: TypeAlias = Literal["done", "failed", "stopped", "refused", "needs_person"]
+EMIT_STATUSES: tuple[EmitStatus, ...] = ("done", "failed", "stopped", "refused", "needs_person")
 # abandoned: a person gave the delivery up (duplicate, fixed elsewhere); nothing is pushed, and the worktree may go.
 DeliveryState: TypeAlias = Literal["local", "pr_open", "merged", "abandoned"]
 MergeHold: TypeAlias = Literal["", "review", "ci", "other"]
@@ -45,11 +49,17 @@ CLOSE_SOURCE = "agent:close"
 CLOSEOUT_SOURCE = "agent:closeout"
 # Only Hibernaut queues these, and the worker trusts them for it; no public entrance accepts them.
 QUESTION_SOURCE = "agent:development_question"
+REJECTION_SOURCE = "agent:development_rejection"
 ADVICE_SOURCE = "agent:development_answer"
 PR_WAKE_SOURCE = "agent:pr_update"
+# The note the autonomous bridge adds for a node when a task this host ran moves there (its "branch" picks the
+# branch the node's worktree goes on from), or when a Run of the task timed out and the next goes on from its work.
+HANDOVER_SOURCE = "hb:handover"
 INTERNAL_SOURCES = frozenset({FORWARD_SOURCE, RETURN_SOURCE, RETURN_CANCELLED_SOURCE, CLOSE_SOURCE, CLOSEOUT_SOURCE,
-                              QUESTION_SOURCE, ADVICE_SOURCE, PR_WAKE_SOURCE})
+                              QUESTION_SOURCE, ADVICE_SOURCE, REJECTION_SOURCE, PR_WAKE_SOURCE, HANDOVER_SOURCE})
 MCP_APPROVAL_SOURCE = "mcp:approval"
+# The decision an Outbox file's curl command posts to /events.
+FILE_APPROVAL_SOURCE = "events:approval"
 NODE_RECEIPT_REQUEST = "node_receipt"
 
 
@@ -151,6 +161,9 @@ class TaskLink:
     task_id: str
     trace_id: str | None = None
     hop_count: int | None = None
+    # A failed Run gave the task back to Taskboard (release, so it is ready again), but the session still works on
+    # it: a later Run that delivers claims and completes it; one that does not reports nothing.
+    released: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,6 +271,14 @@ class InboxRoute:
     forward_to: tuple[str, ...] = ()
     # A system inbox: it takes work from a person only (see AgentWorker and ForwardStage), and passes none on.
     system: bool = False
+    # The main inbox of the inbox's project, where its events from outside arrive; empty outside a project.
+    main_inbox: str = ""
+    # A Steward triages what arrives here: the main inbox, or the inbox of a project group. Every other project inbox
+    # holds one task.
+    entrance: bool = False
+    # The project's main inbox when a Steward answers there: the dispatcher of last resort for a task's stuck
+    # approvals. Empty when its agent is no Steward.
+    steward_inbox: str = ""
 
 
 class AgentNotAllowed(ValueError):
@@ -386,6 +407,8 @@ class PermissionDecision:
     reason: str = ""
     # An authorizer can bind a deferred tool call to a Suspend carrying this request ID.
     request_id: str | None = None
+    # Only for "defer". An executor without a dispatcher path treats "steward" as "person".
+    ask: PermissionAsk = "person"
 
 
 @dataclass(frozen=True, slots=True)
@@ -471,8 +494,8 @@ class Suspend:
 
 
 # What a dispatcher does with a question or approval of a development task it handed out: answer it (or tell the
-# developer how to get unstuck), approve a plain retry, ask its own dispatcher, or escalate it to a person.
-AdviceAction: TypeAlias = Literal["answer", "retry", "upstream", "escalate"]
+# developer how to get unstuck), approve a plain retry, stop with changes preserved, consult upstream or escalate.
+AdviceAction: TypeAlias = Literal["answer", "retry", "reject", "upstream", "escalate"]
 
 
 @dataclass(frozen=True, slots=True)

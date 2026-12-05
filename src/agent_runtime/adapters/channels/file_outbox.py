@@ -15,13 +15,13 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
-from agent_runtime.core.models import TASK_CONTEXT_KEY, TASK_SYNC_KIND
+from agent_runtime.core.models import FILE_APPROVAL_SOURCE, TASK_CONTEXT_KEY, TASK_SYNC_KIND
 from agent_runtime.core.ports import ChannelPort
 
 _log = logging.getLogger(__name__)
 
 NONE = "无"
-APPROVAL_EVENT_SOURCE = "events:approval"
+APPROVAL_EVENT_SOURCE = FILE_APPROVAL_SOURCE
 _MAX_REMEMBERED = 1024
 
 _STATUS_LABELS = {
@@ -29,6 +29,7 @@ _STATUS_LABELS = {
     "failed": "失败",
     "stopped": "已停止",
     "refused": "已拒绝",
+    "needs_person": "需要人",
     "awaiting_approval": "等待审批",
     "awaiting_merge": "待合并",
 }
@@ -37,6 +38,7 @@ _ACTIONS = {
     "failed": "查看失败原因，修正后重新提交任务",
     "stopped": "查看停止原因，需要时重新提交任务",
     "refused": "查看拒绝原因（权限或工作区规则），调整后重新提交任务",
+    "needs_person": "照正文做完要人做的事，再重新发起任务",
     "awaiting_approval": "批准或拒绝审批请求 {request_id}，命令见下方「审批」",
     "awaiting_merge": "查看 PR {pr_url}，未合并原因：{merge_reason}；处理后手动合并或重新提交任务",
 }

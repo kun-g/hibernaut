@@ -1,0 +1,11 @@
+# The steward role as data. It has no built-in Claude Code tool: everything it can do is one of Hibernaut's own MCP
+# tools (the Steward toolbox, offered per inbox), so every call passes PermissionPort. The refusals only matter for a
+# launcher that adds its own --tools.
+description = "Looks after a project: reads what arrives, answers it, and hands work to the right inbox and agent."
+instructions = ["SKILL.md"]
+checkout = "readonly"
+interactive = false
+launch_tool = "steward.launch"
+report = "report.schema.json"
+tools = []
+denied_tools = ["Read", "Grep", "Glob", "Bash", "Edit", "Write", "MultiEdit", "NotebookEdit", "Agent", "Task", "WebFetch", "WebSearch"]

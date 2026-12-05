@@ -5,8 +5,7 @@
 
 What changes: the macOS home directory becomes --home; Homebrew's uv becomes the one `uv` installs in ~/.local/bin and
 other Homebrew tools their /usr/bin copies; this host's slots ([runner.local] max_concurrent, or [runtime]
-max_concurrency, its old name) become --max-concurrency; [runner_pilot] is
-switched off (the pilot runner is macOS only); [ops_tools] reaches Dokploy through the credential proxy
+max_concurrency, its old name) become --max-concurrency; [ops_tools] reaches Dokploy through the credential proxy
 (deploy/dokploy-proxy) instead of the keychain. It stops, writing nothing, when a macOS path is left over.
 
 By default the result is a shadow config: [switchboard] and [gdrive] are off and every [[timers]] entry is disabled, so a
@@ -71,8 +70,6 @@ def convert(text: str, *, mac_home: str, home: str, max_concurrency: int, live: 
         key = _KEY.match(line)
         if key and (section, key.group(2)) in (("runtime", "max_concurrency"), ("runner.local", "max_concurrent")):
             line = f"{key.group(1)}{key.group(2)}{key.group(3)}{max_concurrency}{key.group(5) or ''}\n"
-        if key and section == "runner_pilot" and key.group(2) == "enabled":
-            line = f"{key.group(1)}enabled{key.group(3)}false  # Linux: the pilot runner is macOS only\n"
         if key and shadowed and key.group(2) == "enabled":
             continue  # the override under the header stands in for it
         if key and section == "ops_tools" and key.group(2) in ("dokploy_proxy_url", "dokploy_proxy_token_file"):

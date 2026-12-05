@@ -1,4 +1,5 @@
-# Standalone Runner process of the read-only pilot: python -m runner.service --config runner.toml (docs/runner.md §9).
+# What the standalone Runner node services (runner.agent_service, runner.worker_service) share: the read-only node
+# shape, the single-instance lock, the Relay connection and the stop on SIGTERM.
 from __future__ import annotations
 
 import argparse
@@ -10,14 +11,12 @@ import os
 import ssl
 import signal
 import sys
-import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, cast
 from collections.abc import Callable, Mapping
 from urllib.parse import urlsplit
 
-from runner.check_driver import ProtocolCheckDriver
 from runner.cli_drivers import CLIDriver, TemplateCLIDriver
 from runner.config import RunnerConfig, parse_runner_config
 from runner.daemon import RunnerDaemon, ToolGuard
@@ -39,19 +38,12 @@ _TABLES: Final[Mapping[str, frozenset[str]]] = {
 }
 
 
-def service_drivers() -> dict[str, CLIDriver]:
-    # The only program this service can start. No configuration adds another: an agent CLI has its own service
-    # (runner.agent_service), and the pilot's relay does not admit it.
-    driver = ProtocolCheckDriver()
-    return {driver.executor_id: driver}
-
-
 @dataclass(frozen=True, slots=True)
 class RunnerServiceConfig:
     runner: RunnerConfig
     relay_url: str
     token_file: Path
-    drivers: Mapping[str, CLIDriver] = field(default_factory=service_drivers)
+    drivers: Mapping[str, CLIDriver] = field(default_factory=dict[str, CLIDriver])
     tool_guard: ToolGuard | None = None
     # wss only: the one CA the hub's certificate must chain to.
     ca_file: Path | None = None
@@ -122,11 +114,6 @@ def parse_service_config(raw: Mapping[str, Any], *, base_dir: Path) -> RunnerSer
 def _under(base_dir: Path, raw: str) -> Path:
     path = Path(raw).expanduser()
     return path if path.is_absolute() else base_dir / path
-
-
-def load_service_config(path: Path) -> RunnerServiceConfig:
-    resolved = path.expanduser().resolve()
-    return parse_service_config(tomllib.loads(resolved.read_text(encoding="utf-8")), base_dir=resolved.parent)
 
 
 def _check_paths(config: RunnerServiceConfig) -> None:
@@ -206,13 +193,3 @@ def run_service(
         return asyncio.run(_main(config, token))
     finally:
         os.close(lock)
-
-
-def main(argv: list[str] | None = None) -> int:
-    return run_service(
-        argv, prog="python -m runner.service", description="Standalone read-only Runner", load=load_service_config
-    )
-
-
-if __name__ == "__main__":
-    sys.exit(main())

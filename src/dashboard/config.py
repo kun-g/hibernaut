@@ -27,6 +27,7 @@ class DashboardConfig:
     workspace_pull_status: Path | None = None
     workspace_pull_max_age: float = 1800.0
     fleet_config: Path | None = None
+    hub_url_explicit: bool = False
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
@@ -141,6 +142,7 @@ def resolve_config(
         tb_config_path=deploy_dir / "taskboard.toml",
         tb_env_path=deploy_dir / "taskboard.env",
         hub_base_url=resolved_hub,
+        hub_url_explicit=bool(hub_url),
         remote_cache_ttl=remote_cache_ttl,
         lease_grace_seconds=lease_grace_seconds,
         relay_grace_seconds=relay_grace_seconds,

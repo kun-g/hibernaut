@@ -202,7 +202,7 @@ class RunnerHandle:
 
     def remote_development(self, project: ProjectConfig, *, resume: bool = False) -> RemoteDevelopment | None:
         # The development turns of the SDE roles in [runner.sde]: on writable relay nodes, never on this host.
-        if not self._nodes or (not resume and not self._link.sde.roles):
+        if not isinstance(self._port, RunnerRelayHub) or (not resume and not self._link.sde.roles):
             return None
         if project.delivery is None or not project.delivery.open_pr:
             # Nodes push hb/* and never open a PR themselves: only a project whose delivery pushes and opens PRs
@@ -214,9 +214,9 @@ class RunnerHandle:
                                  bash=sde.bash, ledger=self._node_workspaces)
 
     @property
-    def node_port(self) -> RunnerPort | None:
+    def node_port(self) -> RunnerRelayHub | None:
         # The port to the writable relay nodes, when there are any.
-        return self._port if self._nodes else None
+        return self._port if isinstance(self._port, RunnerRelayHub) else None
 
     def attach_node_workspaces(self, store: SQLiteNodeWorkspaceStore) -> None:
         self._node_workspaces = store
@@ -242,6 +242,7 @@ class RunnerHandle:
             runner=self._port,
             executor_id=executor_id,
             project_key=project.name,
+            delivery=project.delivery,
             on_workspace_finished=reclaimer.finished if reclaimer else None,
             legacy=legacy, local=local, readonly=readonly, portable=portable, work_key_for=work_key_for,
             thin=self.remote_development(project, resume=True) if legacy is not None else None,

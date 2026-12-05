@@ -1,5 +1,7 @@
 # 多机可写 SDE 需求
 
+> **形态说明**：本文档对应 `[runner.sde]`（`runner.worker_service`）受限模式——仅用于**节点不持有 GitHub 凭据、由主控集中推 `hb/*` 并评审/开 PR** 的部署。若节点可在原地完成开发、评审与 PR 交付并统一承接多种执行器，请直接使用 v2 自治执行节点（[`autonomous-runner-v2.md`](autonomous-runner-v2.md)，`[runner.autonomous]`）。
+
 这份文档管把 SDE 的开发轮派到别的 Mac（可写 Runner 节点）上做。怎么做见 [`docs/runner.md`](../runner.md) §11，部署见 [`deploy/runner/WRITABLE.md`](../../deploy/runner/WRITABLE.md)；用词以 [glossary.md](../glossary.md) 为准。R、C 各条是用户定的（事项 173，2026-12-02：外部交付包 HANDOFF 的 W1–W4，加 #214 评论里冲突 1–5 的推荐做法），编号不改，改之前先问。R5、R9 和 C1–C3 已按 Kun 同日的后续决定改过（事项 173，2026-12-02：节点不拿 GitHub 凭据、改由主控用 lambdatheory-agent 推送；节点 `Bash` 与本机 SDE 一样；节点用现有用户账号）。
 
 ## 要的结果
@@ -52,7 +54,7 @@
 
 **C3 往 GitHub 推任务分支的只有主控，用主控现有的 lambdatheory-agent 凭据，只推 `hb/*`，不强推。** 来自：冲突 4；事项 173，2026-12-02，Kun 定（改用 lambdatheory-agent）。
 
-**C4 不配置就不启用：`[runner.sde]` 不写时，本机 SDE、只读试点和只读节点的行为都不变。** 来自：事项 173。
+**C4 不配置就不启用：`[runner.sde]` 不写时，本机 SDE 和只读节点的行为都不变。** 来自：事项 173。（原文还有只读试点，试点 2026-12-03 已删除。）
 
 **C5 交互角色不静默改成 headless：列进 `[runner.sde] roles` 的角色必须是 `interactive = false`。** 来自：`docs/runner.md` §4 的 3C。
 
@@ -60,8 +62,8 @@
 
 | 指标 | 量的是 | 目标 | 现在 |
 |---|---|---|---|
-| 节点离线时发出的审批卡 | R6 | 0 | 未上线 |
-| 远端开发的任务里，走完评审和 PR 交付的比例 | R4 | 100% | 未上线 |
+| 节点离线时发出的审批卡 | R6 | 0 | 已合入（默认关闭） |
+| 远端开发的任务里，走完评审和 PR 交付的比例 | R4 | 100% | 已合入（默认关闭） |
 
 ## 按默认定
 

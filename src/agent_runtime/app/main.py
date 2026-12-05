@@ -11,7 +11,7 @@ import ssl
 import sys
 import threading
 from collections import deque
-from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, MutableMapping
+from collections.abc import AsyncGenerator, Callable, Collection, Iterable, Mapping, MutableMapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -36,7 +36,11 @@ from agent_runtime.adapters.channels import (
 )
 from agent_runtime.adapters.channels.channels import webhook_request_handler
 from agent_runtime.adapters.channels.ingress import GroupEntrances, event_origin_for
-from agent_runtime.adapters.channels.switchboard_bridge import SwitchboardChannelAdapter, SwitchboardInboundBridge
+from agent_runtime.adapters.channels.switchboard_bridge import (
+    SWITCHBOARD_SOURCE_PREFIX,
+    SwitchboardChannelAdapter,
+    SwitchboardInboundBridge,
+)
 from agent_runtime.adapters.channels.switchboard_relay import SwitchboardBus, SwitchboardRelayLink
 from agent_runtime.adapters.collaboration_bridge import (
     ChiefOfStaffInboxSink,
@@ -45,7 +49,7 @@ from agent_runtime.adapters.collaboration_bridge import (
     ProjectCloseoutCoordinator,
     TaskboardFollowUpSink,
 )
-from agent_runtime.adapters.delivery import DeliveryConfig, PRDelivery, merged_head
+from agent_runtime.adapters.delivery import DeliveryConfig, DeliveryRecord, PRDelivery, merged_head
 from agent_runtime.adapters.executor_cli import (
     CODE_REVIEWER_ROLE,
     DEFAULT_CLI_TEMPLATES,
@@ -58,6 +62,7 @@ from agent_runtime.adapters.executor_cli import (
     SDEExecutor,
     StewardExecutor,
 )
+from agent_runtime.adapters.executor_cli.approval_pr import ApprovalPR, check_approval_pr, question_pr
 from agent_runtime.adapters.executor_cli.process import task_work_key
 from agent_runtime.adapters.executor_cli.memory_access import MemoryAccess, channel_path
 from agent_runtime.adapters.executor_cli.orca import (
@@ -69,6 +74,7 @@ from agent_runtime.adapters.executor_cli.orca import (
 from agent_runtime.adapters.executor_cli.attempt_notes import AttemptNotes
 from agent_runtime.adapters.executor_cli.steward import GlobalScope, GroupRoster
 from agent_runtime.adapters.executor_cli.look_around_report import LookAroundReporter
+from agent_runtime.adapters.executor_cli.look_around_followups import FailedRun, FollowupProject, LookAroundFollowups
 from agent_runtime.adapters.executor_cli.look_around_triage import LookAroundTriage
 from agent_runtime.adapters.executor_cli.node_reclaim import (
     DEFAULT_RETRY_SECONDS as NODE_RECLAIM_RETRY_SECONDS,
@@ -106,7 +112,6 @@ from agent_runtime.adapters.memory_bridge import (
 from agent_runtime.adapters.memory_fs import ExpertMount, GovernedMemoryHub, WorkspacePartitionRegistry, check_inbox_id
 from agent_runtime.adapters.memory_fs.tidy import MemoryTidy
 from agent_runtime.adapters.permissions import AutoModePermissionAdapter, CredentialProxyClient, read_private_token
-from agent_runtime.adapters.runner_pilot import ClosedRouteExecutor, ProtocolCheckExecutor, RunnerPilotRelay
 from agent_runtime.adapters.storage_sqlite.terminals import SQLiteTerminalBindingStore
 from agent_runtime.adapters.storage_sqlite.open_runs import SQLiteOpenRunStore
 from agent_runtime.adapters.storage_sqlite import (
@@ -150,7 +155,6 @@ from agent_runtime.app.config import (
     RepoToolsConfig,
     RoleConfig,
     RunnerLinkConfig,
-    RunnerPilotConfig,
     SwitchboardLinkConfig,
     config_changes,
     load_config,
@@ -175,8 +179,8 @@ from agent_runtime.app.ops_tools import DokployProxyClient, DokployTools
 from agent_runtime.app.release_tools import ReleaseTagTools
 from agent_runtime.app.repo_tools import DriveSources, RepoCreator
 from agent_runtime.app.system_tools import RuntimeStatus, SystemToolbox
-from agent_runtime.core.models import Event, InboxBinding, InboxRoute, NewEventPolicy
-from agent_runtime.core.ports import ChannelPort, ExecutorPort, OutboxPort, RunCapabilities
+from agent_runtime.core.models import REJECTION_SOURCE, Event, InboxRoute, NewEventPolicy, SessionRef, resolve_agent_id
+from agent_runtime.core.ports import ChannelPort, ExecutorPort, OutboxPort, PermissionPort, RunCapabilities
 from agent_runtime.engine import (
     AgentWorker,
     EventHandler,
@@ -184,14 +188,24 @@ from agent_runtime.engine import (
     RunReport,
     TimerScheduler,
 )
-from agent_runtime.engine.worker import ExecutorFailed
-from agent_runtime.adapters.executor_cli.role_skills import canonical_role
-from agent_runtime.adapters.executor_cli.sde import SDE_ROLE
+from agent_runtime.engine.handler import IntakeRefused
+from agent_runtime.engine.intake import INTAKE_KEYS, admit, for_triage, open_tasks, task_inbox
+from agent_runtime.engine.worker import ExecutorFailed, dispatcher_question
+from agent_runtime.adapters.executor_cli.sde import SDE_ROLE, approval_question, stoppable_approval
+from agent_runtime.adapters.executor_cli.role_executor import RoleExecutor
 from agent_runtime.adapters.ledger_bridge import RunLedger
 from agent_runtime.adapters.storage_sqlite.ops_status import RunSummary, SQLiteOpsStatus
+from agent_runtime.app.node_update import (
+    NodeSeen,
+    WithNodeVersions,
+    checkout_root,
+    commits_behind,
+    host_labels,
+    node_versions,
+    running_commit,
+)
 from collaboration import CloseoutCoordinator, NotificationPolicyEngine
 from memory_hub import MemoryHubConfig
-from runner.protocol_check import PROTOCOL_CHECK_EXECUTOR_ID
 from switchboard.ports import AuditSinkPort
 from switchboard.app import EnvCredentialBroker, Switchboard, build_switchboard
 from switchboard.config import load_config as load_switchboard_config
@@ -527,6 +541,7 @@ class AlwaysOnDaemon:
     gdrive_result_writer: DriveResultWriter | None = None
     mcp_server: MCPServerAdapter | None = None
     switchboard_bridge: SwitchboardInboundBridge | None = None
+    relay_disconnected_for: Callable[[], float | None] | None = None
     worktree_sweeper: WorktreeReclaimSweeper | None = None
     worktree_sweep_interval_seconds: float = DEFAULT_SWEEP_INTERVAL_SECONDS
     node_reclaimer: NodeWorkspaceReclaimer | None = None
@@ -563,6 +578,7 @@ class AlwaysOnDaemon:
         return webhook_request_handler(
             self.handler,
             mcp_adapter=self.mcp_server,
+            relay_disconnected_for=self.relay_disconnected_for,
         )
 
     async def run(
@@ -1105,68 +1121,22 @@ def build_daemon(
     )
 
 
-def open_runner_pilot(pilot: RunnerPilotConfig) -> RunnerPilotRelay | None:
-    # Reads the Relay token (ValueError when it cannot be used) and listens on nothing yet.
-    if not pilot.enabled:
-        return None
-    return RunnerPilotRelay(
-        runner_id=pilot.runner_id,
-        project_key=pilot.project_key,
-        port=pilot.port,
-        token_file=Path(pilot.token_file),
-    )
-
-
-async def start_runner_pilot(relay: RunnerPilotRelay | None) -> bool:
-    if relay is None or relay.listening:
-        return relay is not None
-    try:
-        await relay.start()
-    except OSError as exc:
-        print(f"[runner_pilot] Relay cannot listen: {exc.strerror}; the pilot inbox stays held.",
-              file=sys.stderr, flush=True)
-        return False
-    return True
-
-
-async def next_runner_pilot(
-    current: RunnerPilotRelay | None, before: RunnerPilotConfig, after: RunnerPilotConfig
-) -> RunnerPilotRelay | None:
-    # The Relay after a reload. A route being turned on has to open, or the reload is refused; one that was on already
-    # but could not open is tried again without holding up the other settings.
-    if not after.enabled:
-        return None
-    try:
-        relay = current if current is not None else open_runner_pilot(after)
-    except ValueError as exc:
-        print(f"[runner_pilot] {exc}; the pilot inbox stays held.", file=sys.stderr, flush=True)
-        if not before.enabled:
-            raise
-        return None
-    if not await start_runner_pilot(relay) and not before.enabled:
-        raise OSError("the pilot relay cannot listen")
-    return relay
-
-
-def pilot_inbox(project: str) -> InboxRoute:
-    return InboxRoute(project=project, has_bindings=True, binding=InboxBinding(
-        inbox="[runner_pilot]", default_agent=PROTOCOL_CHECK_EXECUTOR_ID, agents=(PROTOCOL_CHECK_EXECUTOR_ID,),
-    ))
-
-
-def pilot_hold(
-    relay: RunnerPilotRelay | None, executor_of: Callable[[Event], str | None]
-) -> Callable[[Event], str | None]:
-    # The pilot inbox never runs on another executor, so whatever cannot run on the route waits for a person.
-    def hold(event: Event) -> str | None:
-        executor = executor_of(event)
-        if executor is None:
+def project_routes(
+    router: ProjectRouter[ProjectConfig], grouped: Collection[str], runtime_default: str | None = None
+) -> Callable[[str], InboxRoute | None]:
+    # The route of a project inbox; a project group's inbox is an entrance like the main inbox. None outside projects.
+    def route(inbox_id: str) -> InboxRoute | None:
+        try:
+            check_inbox_id(inbox_id)
+            project = router.resolve(inbox_id)
+        except (ValueError, AmbiguousProjectMatch):
             return None
-        if executor != PROTOCOL_CHECK_EXECUTOR_ID:
-            return f"the pilot inbox only runs {PROTOCOL_CHECK_EXECUTOR_ID}"
-        return None if relay is not None and relay.listening else "the pilot relay is not listening"
+        if project is None:
+            return None
+        found = project.route(inbox_id, runtime_default)
+        return replace(found, entrance=True) if inbox_id in grouped else found
 
-    return hold
+    return route
 
 
 def projectless_inboxes(config: HibernautConfig) -> Callable[[str], bool]:
@@ -1182,6 +1152,85 @@ def _permissions(link: RunnerLinkConfig) -> AutoModePermissionAdapter:
     )
 
 
+def followup_projects(
+    config: HibernautConfig, gate: Callable[[str, str | None], PermissionPort],
+    routes: Callable[[str], InboxRoute | None],
+) -> list[FollowupProject]:
+    # Every project whose main inbox has a Steward, which takes what the look-around sends; its permission table, as
+    # that Steward has it, says what is sent.
+    found: list[FollowupProject] = []
+    for project in config.projects.values():
+        route = project.route(project.inbox_id, config.runtime.default_agent)
+        if not route.steward_inbox:
+            continue
+        agent = resolve_agent_id(None, None, route.binding, project.default_agent, config.runtime.default_agent)
+        delivery = project.delivery
+
+        def owns(inbox_id: str, name: str = project.name) -> bool:
+            there = routes(inbox_id)
+            return there is not None and there.project == name
+
+        def holds_tasks(inbox_id: str, name: str = project.name) -> bool:
+            there = routes(inbox_id)
+            return task_inbox(there) and there is not None and there.project == name
+
+        found.append(FollowupProject(
+            name=project.name, main_inbox=project.inbox_id, repo=project.repo if delivery is not None else "",
+            checkout=project.checkout, base_branch=delivery.base_branch if delivery is not None else "main",
+            gh=delivery.gh_command if delivery is not None else "gh", gate=gate(project.inbox_id, agent),
+            owns=owns, holds_tasks=holds_tasks,
+        ))
+    return found
+
+
+def failed_runs(ledger: RunLedger | None, inbox: SQLiteInboxAdapter, since: str) -> list[FailedRun]:
+    # The look-around's retries: what each failed Run was asked, from its own first event (a long conversation's
+    # session began with something else), or the first event of its session.
+    if ledger is None:
+        return []
+    runs = ledger.retryable_failures(since)
+    own = inbox.events_by_id([event_id for run, _kind in runs for event_id in run.event_ids])
+    firsts = inbox.first_events([run.session_id for run, _kind in runs])
+    found: list[FailedRun] = []
+    for run, kind in runs:
+        # Every event the Run took: a later one may correct an earlier one.
+        events = [own[e] for e in run.event_ids if e in own] or [
+            first for first in (firsts.get(run.session_id),) if first is not None]
+        title = next((v.strip() for event in events for k in ("title", "subject")
+                      if isinstance(v := event.payload.get(k), str) and v.strip()), run.correlation_key or run.session_id)
+        request = "\n\n".join(found_text for event in events if (found_text := next(
+            (v.strip() for k in ("text", "body", "requirements")
+             if isinstance(v := event.payload.get(k), str) and v.strip()), "")))
+        found.append(FailedRun(
+            run_id=run.run_id, inbox_id=run.inbox_id, session_id=run.session_id,
+            key=run.correlation_key or run.work_key or run.session_id, error_kind=kind,
+            error=" ".join((run.error_summary or "").split())[:300], title=title, request=request,
+        ))
+    return found
+
+
+def permission_scope(config: HibernautConfig) -> Callable[[str, str | None], AutoModePermissionAdapter]:
+    # (inbox_id, agent_id) -> the gate of that Run: the defaults with [runner]'s lists, then the project's table, then
+    # the table of the agent's role in it. An inbox of no project, or a project without a table, gets the defaults.
+    base = _permissions(config.runner)
+    router = ProjectRouter(config.projects.values())
+    built: dict[tuple[str, str], AutoModePermissionAdapter] = {}
+
+    def scoped(inbox_id: str, agent_id: str | None = None) -> AutoModePermissionAdapter:
+        project = router.resolve(inbox_id)
+        table = project.permissions if project is not None else None
+        if project is None or table is None:
+            return base
+        agent = config.agents.get(agent_id) if agent_id else None
+        role = agent.role if agent is not None and agent.role and agent.role in table.roles else ""
+        key = (project.name, role)
+        if key not in built:
+            built[key] = base.with_tables(table, *((table.roles[role],) if role else ()))
+        return built[key]
+
+    return scoped
+
+
 def build_daemon_from_config(
     config: HibernautConfig,
     *,
@@ -1193,7 +1242,6 @@ def build_daemon_from_config(
     # Only the active daemon owns timer reconciliation and Switchboard delivery.
     attach: bool = True,
     ledger: RunLedger | None = None,
-    runner_pilot: RunnerPilotRelay | None = None,
     stage_host_node: bool = False,
     runner: RunnerHandle | None = None,
     limiter: ConcurrencyLimiter | None = None,
@@ -1203,13 +1251,14 @@ def build_daemon_from_config(
     memory_access: MemoryAccess | None = None,
     reloads: ReloadStatus | None = None,
 ) -> AlwaysOnDaemon:
-    if demo and config.runner_pilot.enabled:
-        raise ValueError("runner_pilot.enabled cannot be used with --demo")
     # Every inbox -> project lookup goes through the router, so pattern-matched inboxes get their project's settings
     # and an inbox matching two projects raises AmbiguousProjectMatch instead of picking one.
     router = ProjectRouter(config.projects.values())
+    gate = permission_scope(config)
     inbox_checkout_map = router.inbox_map(lambda p: p.checkout)
     entrances = group_entrances(config)
+    grouped = frozenset(group.inbox_id for group in config.feishu_groups)
+    in_project_route = project_routes(router, grouped, config.runtime.default_agent)
 
     resolved_channel = channel if channel is not None else ConsoleChannelAdapter(echo=not config.channels.outbox_dir)
     if switchboard is not None:
@@ -1333,7 +1382,7 @@ def build_daemon_from_config(
     channel_at = channel_path(config.runtime.db_path) if not demo else None
     if memory_access is None and channel_at is not None:
         memory_access = MemoryAccess(grants=SQLiteMemoryGrantStore(daemon.db), sessions=daemon.sessions, path=channel_at)
-        memory_access.activate(daemon.partitions.memory_for, _permissions(config.runner))
+        memory_access.activate(daemon.partitions.memory_for, gate)
     daemon.memory_access = memory_access
 
     attempts = AttemptNotes(store=SQLiteAttemptStore(daemon.db), memory_for=daemon.partitions.memory_for)
@@ -1345,6 +1394,9 @@ def build_daemon_from_config(
         # A reload passes the running one, whose settings cannot change without a restart.
         daemon.runner = runner if runner is not None else open_runner(config)
         node_port = daemon.runner.node_port if daemon.runner is not None else None
+        if node_port is not None:
+            # Nodes that follow main move to the code this host runs, never ahead of it.
+            node_port.host_labels = host_labels()
         if daemon.runner is not None and node_port is not None:
             node_workspaces = SQLiteNodeWorkspaceStore(daemon.db)
             daemon.runner.attach_node_workspaces(node_workspaces)
@@ -1400,6 +1452,54 @@ def build_daemon_from_config(
         reviewer_store = SQLiteReviewerStore(daemon.db)
         usage = SQLiteWorkUsage(daemon.db)
 
+        def _approval_pr(session: SessionRef) -> ApprovalPR | None:
+            stage = stoppable_approval(session.checkpoint)
+            if stage not in ("delivery_pending", "needs_input"):
+                return None
+            project = router.resolve(session.inbox_id)
+            if project is None:
+                return None
+            if stage == "needs_input":
+                url = question_pr(approval_question(session.checkpoint), project.repo)
+            else:
+                if not session.work_key:
+                    return None
+                key = wt_mgr_by_project[project.name].workspace_key(session.inbox_id, session.work_key)
+                record = DeliveryRecord.from_dict(deliveries.get(key))
+                url = record.pr_url or (f"https://github.com/{project.repo}/pull/{record.pr_number}" if record.pr_number else "")
+            return check_approval_pr(project.repo, url, project.delivery.gh_command if project.delivery else "gh",
+                                     Path(project.checkout).expanduser(), gate(session.inbox_id, session.executor_id))
+
+        def _reject_approval(session: SessionRef, reason: str) -> None:
+            request = session.pending_request_id
+            if not request or not stoppable_approval(session.checkpoint):
+                return
+            with daemon.db.transaction():
+                current = daemon.sessions.find_by_request_id(request)
+                if current is None or current.session_id != session.session_id or current.status != "suspended":
+                    return
+                if daemon.inbox.has_approval_reply(session.inbox_id, request):
+                    return
+                daemon.handler.queue(Event(
+                    inbox_id=session.inbox_id, session_id=session.session_id, source=REJECTION_SOURCE, external_id=request,
+                    payload={"event_type": "approval.decided", "approval_request_id": request, "task": session.work_key,
+                             "approved": False, "comment": reason},
+                ))
+                daemon.outbox.withdraw_approval(request)
+
+        def _approval_current(inbox_id: str, request: str) -> bool:
+            # A paced or digest card can become due before the patrol runs, or be withdrawn after fetch_pending().
+            session = daemon.sessions.find_by_request_id(request)
+            if (session is not None and session.inbox_id == inbox_id
+                    and stoppable_approval(session.checkpoint) == "delivery_pending"):
+                pr = _approval_pr(session)
+                if pr is not None and pr.state in ("MERGED", "CLOSED"):
+                    _reject_approval(session, pr.evidence)
+                    return False
+            return daemon.outbox.approval_card(request) is not None
+
+        daemon.dispatcher.approval_current = _approval_current
+
         def _steward(
             role: RoleConfig, project: ProjectConfig | None, no_terminal: str | None
         ) -> StewardExecutor:
@@ -1412,6 +1512,7 @@ def build_daemon_from_config(
             return StewardExecutor(
                 profile=role.profile,
                 checkouts=inbox_checkout_map,
+                approval_pr=_approval_pr,
                 sessions=daemon.sessions,
                 events=daemon.inbox,
                 manifest=lambda: build_routing_manifest(project) if project is not None else "",
@@ -1421,6 +1522,8 @@ def build_daemon_from_config(
                 branch=role.branch,
                 group=_project_group,
                 release=_release_tools(project),
+                open_tasks=lambda: open_tasks(project=project.name, routes=in_project_route, sessions=daemon.sessions,
+                                              inbox=daemon.inbox) if project is not None else (),
             )
 
         def _release_tools(project: ProjectConfig | None) -> ReleaseTagTools | None:
@@ -1455,10 +1558,21 @@ def build_daemon_from_config(
             daemon.db, timers=lambda: config.timers, delivers=_delivers, runs=ledger_runs(daemon.ledger),
             sde_agents=lambda: frozenset(
                 name for name, agent in config.agents.items()
-                if agent.role is not None and canonical_role(agent.role) == SDE_ROLE
+                if agent.role is not None and agent.role == SDE_ROLE
             ),
         )
 
+        nodes = daemon.runner.node_port if daemon.runner is not None else None
+        if nodes is not None:
+            node_hub, root, host_commit = nodes, checkout_root(), running_commit()
+
+            def _node_versions() -> dict[str, Any]:
+                return node_versions(
+                    (NodeSeen(rec.runner_id, rec.online, rec.capabilities.labels) for rec in node_hub.registry.list_all()),
+                    host_commit=host_commit, behind=lambda commit, host: commits_behind(root, commit, host),
+                )
+
+            ops_status = WithNodeVersions(ops_status, _node_versions)
         # The chat's Steward reads the same status as the system Steward, without any system tool.
         runtime_status = RuntimeStatus(ops_status, daemon.reloads)
 
@@ -1467,13 +1581,61 @@ def build_daemon_from_config(
             assert daemon.mcp_server is not None
             return daemon.mcp_server.call_tool(name, args)
 
+        def _consult(session: SessionRef, brief: str, question: str) -> tuple[str, str] | None:
+            # The consultation a new stuck approval gets (AgentWorker._dispatcher_question), for one that never had it.
+            request = session.pending_request_id or ""
+            spec = session.forward
+            # Whatever the routes say now, one already asked stays with whoever has it.
+            before = daemon.inbox.consultation(request)
+            if before is not None and before[0] == "open":
+                return before[1], "queued"
+            if before is not None:
+                if daemon.outbox.approval_card(request) is None:
+                    # Consulted when it suspended, so it never had a card: the person gets one where the task answers.
+                    daemon.outbox.enqueue(session.inbox_id, f"[sde] 派活方处理过，仍卡着：{question}\n批准或拒绝。", {
+                        "kind": "approval_request", "outcome_kind": "suspend", "request_id": request,
+                        "approval_request_id": request, "session_id": session.session_id,
+                        **({"correlation_key": session.correlation_key} if session.correlation_key else {}),
+                        **({key: value for key, value in (("reply_channel", spec.reply_channel),
+                                                          ("reply_target", spec.reply_target)) if value}
+                           if spec else {}),
+                    })
+                return before[1], "answered"
+            parents = list(spec.question_parents) if spec else []
+            if spec is not None and spec.forwarded_from and not parents:
+                # Forwarded before question_parents were kept: which session dispatched it is not known for sure.
+                return None
+            asked = dispatcher_question(
+                session.inbox_id, session.executor_id or "",
+                {"request": session.pending_request_id, "asker": session.session_id, "brief": brief,
+                 "question": question, "findings": "", "parents": parents},
+                sessions=daemon.sessions, permissions=gate(session.inbox_id, session.executor_id), routes=_route,
+                named=spec.question_inbox if spec else None, fallback=True,
+            )
+            if asked is None:
+                return None
+            _, duplicate = daemon.inbox.append(asked)
+            if not duplicate:
+                daemon.pool.wake(asked.inbox_id)
+            return asked.inbox_id, "sent"
+
+        look_around_followups = LookAroundFollowups(
+            projects=lambda: followup_projects(config, gate, in_project_route), deliveries=deliveries,
+            sessions=daemon.sessions, queued=daemon.inbox.list_queued, sent=daemon.inbox.inboxes_of,
+            failed_runs=lambda since: failed_runs(daemon.ledger, daemon.inbox, since),
+            open_task=lambda project, key: bool(open_tasks(project=project, routes=in_project_route,
+                                                           sessions=daemon.sessions, inbox=daemon.inbox, key=key)),
+            call=_operator_tool,
+        )
         look_around_triage = LookAroundTriage(
             workspaces=daemon.workspaces, deliveries=deliveries, sessions=daemon.sessions,
             target_for=lambda record: _sweep_target(record), activity=usage.activity, call=_operator_tool,
+            approval_pr=_approval_pr, reject_approval=_reject_approval,
+            consult=_consult, card=daemon.outbox.approval_card, followups=look_around_followups.run,
         )
         report_at = config.collaboration.look_around_report_at
         look_around_report = (
-            LookAroundReporter(collaboration.suggestions, report_at)
+            LookAroundReporter(collaboration.suggestions, report_at, rejections=daemon.inbox.approval_rejections)
             if collaboration is not None and collaboration.suggestions is not None and report_at is not None else None
         )
 
@@ -1511,6 +1673,7 @@ def build_daemon_from_config(
             return StewardExecutor(
                 profile=role.profile,
                 checkouts=inbox_checkout_map,
+                approval_pr=_approval_pr,
                 sessions=daemon.sessions,
                 events=daemon.inbox,
                 manifest=lambda: "",
@@ -1587,6 +1750,12 @@ def build_daemon_from_config(
 
             built: dict[str, ExecutorPort] = dict(reviewers)
             for name, role in config.roles.items():
+                spec = config.role_specs[role.role]
+                if not spec.builtin:
+                    # A role written as data ([roles.<name>]) runs on the generic role executor.
+                    built[name] = RoleExecutor(spec=spec, profile=role.profile, checkouts=inbox_checkout_map,
+                                               terminal=terminal(role))
+                    continue
                 if role.role == STEWARD_ROLE:
                     built[name] = _steward(role, project, no_terminal)
                 if role.sde is None:
@@ -1751,8 +1920,6 @@ def build_daemon_from_config(
                     bound_executors[bound.rule.pattern][name] = _bound_steward(config.roles[name], bound)
             if not bound.readonly and bound.rule.literal is not None:
                 daemon.partitions.register(bound.rule.literal, bound.workdir)
-        for registry in (*executors_by_project.values(), *bound_executors.values(), fallback_executors):
-            registry[PROTOCOL_CHECK_EXECUTOR_ID] = ClosedRouteExecutor()
 
         def _manager_for(inbox_id: str | None, work_key: str) -> OrcaWorktreeManager:
             if inbox_id is not None:
@@ -1778,11 +1945,6 @@ def build_daemon_from_config(
             )
             daemon.worktree_sweep_interval_seconds = config.runtime.worktree_sweep_interval_seconds
 
-        pilot = config.runner_pilot
-
-        def _on_pilot_route(inbox_id: str) -> bool:
-            return pilot.enabled and inbox_id == pilot.inbox_id
-
         def _route(inbox_id: str) -> InboxRoute | None:
             # None means nothing may be forwarded there: no project, two projects, or no memory partition of that name.
             try:
@@ -1790,35 +1952,21 @@ def build_daemon_from_config(
                 project = router.resolve(inbox_id)
             except (ValueError, AmbiguousProjectMatch):
                 return None
-            # The pilot inbox offers its own executor and no other, whatever binding covers it when the route is off.
             if project is not None:
-                route = project.route(inbox_id)
-            else:
-                bound = config.runtime.workdir_binding(inbox_id)
-                route = replace(bound.route(), forward_to=targets.allowed(inbox_id, bound.forward_to)) if (
-                    bound is not None) else None
-            return pilot_inbox(route.project) if route is not None and _on_pilot_route(inbox_id) else route
+                return in_project_route(inbox_id)
+            bound = config.runtime.workdir_binding(inbox_id)
+            return replace(bound.route(), forward_to=targets.allowed(inbox_id, bound.forward_to)) if (
+                bound is not None) else None
 
         # One per config generation, so a held event is logged once each time it enters the wait.
         unmatched_hold = UnmatchedProjectHold(daemon.sessions)
         workdir_holds = {b.rule.pattern: MissingWorkdirHold(daemon.sessions, b.workdir)
                          for b in config.runtime.inbox_bindings}
 
-        def _pilot_executor(event: Event) -> str | None:
-            return AgentWorker.expected_executor_id(
-                event, daemon.sessions, project_default=PROTOCOL_CHECK_EXECUTOR_ID, global_default=None,
-            )
-
-        pilot_route = LimitRoute(
-            default_executor=PROTOCOL_CHECK_EXECUTOR_ID, hold=pilot_hold(runner_pilot, _pilot_executor)
-        )
-
         def _receipt_hold(event: Event) -> str | None:
             return receipt_hold(event, daemon.sessions)
 
         def _cli_route(inbox_id: str) -> LimitRoute:
-            if _on_pilot_route(inbox_id):
-                return pilot_route
             project = router.resolve(inbox_id)
             if project is None:
                 bound = config.runtime.workdir_binding(inbox_id)
@@ -1837,50 +1985,6 @@ def build_daemon_from_config(
             drivers={name: agent.executor for name, agent in config.agents.items()},
         )
 
-        def _pilot_worker(inbox_id: str, worker_id: str) -> AgentWorker:
-            # Detached Runs of another executor belong to the worker that can resume them, so nothing runs meanwhile.
-            detached = daemon.open_runs.list_open(inbox_id) if daemon.open_runs is not None else []
-            if detached:
-                raise ExecutorFailed(
-                    f"Inbox {inbox_id} still has detached Runs of "
-                    f"{', '.join(sorted({run.executor_id for run in detached}))}; "
-                    "turn runner_pilot off to let them finish first"
-                )
-            executor: ExecutorPort = (
-                ProtocolCheckExecutor(
-                    runner=runner_pilot, inbox_id=pilot.inbox_id, project_key=pilot.project_key,
-                    timeout_seconds=pilot.timeout_seconds,
-                )
-                if runner_pilot is not None
-                else ClosedRouteExecutor()
-            )
-            return AgentWorker(
-                worker_id=worker_id,
-                receipt_transaction=daemon.db.transaction,
-                inbox=daemon.inbox,
-                timers=daemon.timers,
-                memory=daemon.partitions.memory_for(inbox_id),
-                permissions=_permissions(config.runner),
-                outbox=daemon.outbox,
-                executors={PROTOCOL_CHECK_EXECUTOR_ID: executor},
-                project_default_executor=PROTOCOL_CHECK_EXECUTOR_ID,
-                routes=_route,
-                origin=origin,
-                on_forward=daemon.pool.wake,
-                # The runner reclaims its own read-only worktrees; no worktree of this process is involved.
-                on_worktree_reclaim=None,
-                hold=executor_quota_hold(inbox_id, pool=daemon.pool, limits=limits, keys=limit_keys, route=pilot_route),
-                on_batch_start=batch_counter(daemon.pool, limit_keys),
-                run_start_listener=daemon.gdrive_result_writer,
-                open_runs=daemon.open_runs,
-                run_ledger=daemon.ledger.recorder if daemon.ledger is not None else None,
-                code_version=__version__,
-                lock=daemon.lock,
-                sessions=daemon.sessions,
-                # A check has no side effects to protect, and a new event is the controlled way to interrupt it.
-                new_event_policy="interrupt",
-            )
-
         digest_at = config.runtime.approval_digest_at
         _next_digest = (lambda: next_digest_at(digest_at, datetime.now(UTC))) if digest_at is not None else None
 
@@ -1888,8 +1992,6 @@ def build_daemon_from_config(
             # Both raise (InboxRefused by way of the pool, AmbiguousProjectMatch) before any lease, executor or
             # workspace exists for the inbox.
             check_inbox_id(inbox_id)
-            if _on_pilot_route(inbox_id):
-                return _pilot_worker(inbox_id, worker_id)
             project = router.resolve(inbox_id)
             bound = config.runtime.workdir_binding(inbox_id) if project is None else None
             if project is not None:
@@ -1906,7 +2008,8 @@ def build_daemon_from_config(
                 inbox=daemon.inbox,
                 timers=daemon.timers,
                 memory=daemon.partitions.memory_for(inbox_id),
-                permissions=_permissions(config.runner),
+                permissions=gate(inbox_id, None),
+                agent_permissions=lambda agent: gate(inbox_id, agent),
                 outbox=daemon.outbox,
                 executors=executors,
                 project_default_executor=project.default_agent if project is not None else None,
@@ -1925,7 +2028,8 @@ def build_daemon_from_config(
                 lock=daemon.lock,
                 sessions=daemon.sessions,
                 new_event_policy=config.runtime.new_event_policy,
-                next_digest=_next_digest,
+                reject_approval=_reject_approval, next_digest=_next_digest,
+                readmit=daemon.handler.readmit,
             )
 
         def _cli_on_reports(reports: list[RunReport]) -> None:
@@ -1972,7 +2076,43 @@ def build_daemon_from_config(
             node_reclaim=daemon.node_reclaimer,
         )
 
-    grouped = frozenset(group.inbox_id for group in config.feishu_groups)
+    # A Steward at the main inbox is who triages; a project without one keeps taking events where they are sent.
+    triaged = frozenset(p.inbox_id for p in config.projects.values()
+                        if p.route(p.inbox_id, config.runtime.default_agent).steward_inbox)
+    for untriaged in sorted(p.name for p in config.projects.values() if p.inbox_id not in triaged):
+        print(f"[intake] project {untriaged!r}: no Steward at its main inbox, so events from outside are queued "
+              "where they are sent", file=sys.stderr, flush=True)
+
+    def _intake_route(inbox_id: str) -> InboxRoute | None:
+        route = in_project_route(inbox_id)
+        return route if route is not None and route.main_inbox in triaged else None
+
+    # The Steward of each entrance: a main inbox that triages, and the inbox of a project group.
+    stewards = {p.inbox_id: resolve_agent_id(None, None, p.route(p.inbox_id).binding, p.default_agent,
+                                             config.runtime.default_agent)
+                for p in config.projects.values() if p.inbox_id in triaged}
+    for group_inbox in grouped:
+        if (route := _intake_route(group_inbox)) is not None:
+            owner = config.projects[route.project]
+            stewards[group_inbox] = resolve_agent_id(None, None, route.binding, owner.default_agent,
+                                                     config.runtime.default_agent)
+
+    def _admit(event: Event) -> Event:
+        group_message = event.source.strip().lower() == f"{SWITCHBOARD_SOURCE_PREFIX}feishu"
+        # A group's own messages stay with its Steward: its people reach other agents only through it.
+        placed = event if group_message and event.inbox_id in grouped else admit(
+            event, routes=_intake_route, sessions=daemon.sessions, inbox=daemon.inbox)
+        if (placed.inbox_id != event.inbox_id and placed.inbox_id in grouped and group_message
+                and entrances.admits(placed) is None):
+            # A group's inbox takes no other chat's messages, nor its own unlisted people's, and the inbox it was sent
+            # to takes no new task: nothing in the project takes it.
+            raise IntakeRefused(f"{placed.inbox_id!r}, where {event.inbox_id!r} takes its new work from, is a project "
+                                "group's inbox and takes no message from this chat or person")
+        steward = stewards.get(placed.inbox_id)
+        return for_triage(placed, steward) if steward is not None else placed
+
+    # Events from outside go to an entrance of their project, or straight to the open task their key names.
+    daemon.handler.triage(_admit, INTAKE_KEYS)
     # Another host cannot speak for a group's people, nor put anything else into the inbox their group is bound to.
     daemon.handler.keep_local(
         lambda inbox_id: inbox_id in grouped
@@ -1993,6 +2133,8 @@ def build_daemon_from_config(
             sessions=daemon.sessions,
         )
 
+    if isinstance(switchboard, SwitchboardRelayLink):
+        daemon.relay_disconnected_for = switchboard.agent.disconnected_for
     if switchboard is not None and attach:
         attach_switchboard(daemon, switchboard, config.switchboard.consumer_id, entrances)
 
@@ -2162,7 +2304,6 @@ async def serve_configured(
     reload_interval: float = 1.0,
     outbox_interval_seconds: float = 1.0,
     listeners: ListenerHandover | None = None,
-    runner_pilot: RunnerPilotRelay | None = None,
 ) -> None:
     # A reload never waits for Runs in progress: the listener stays up and takes the new handler, services restart
     # within one tick, and the old worker pool is retired (no new claims) while its last Runs finish in the
@@ -2184,9 +2325,6 @@ async def serve_configured(
         print(f"[config] {reason}", file=sys.stderr, flush=True)
         reloads.settle(version, reason)
 
-    # Before the first pool scans its inbox: held events are not looked at again until the next wake.
-    await start_runner_pilot(runner_pilot)
-
     # The runner outlives the task group, which ends with the last Run of every generation.
     async with _memory_served(daemon.memory_access), _running_runner(daemon.runner), asyncio.TaskGroup() as tasks:
         # Shared across config-reload generations so retired Runs keep occupying slots until they finish.
@@ -2194,18 +2332,10 @@ async def serve_configured(
         generation = _Generation.start(daemon, tasks, outbox_interval_seconds=outbox_interval_seconds, halt=stop)
         # Every generation whose pool may still hold Runs: the current one and those retired by reloads.
         generations = [generation]
-        # Relays a reload took out of service, each stopping once the Runs that were using it have ended.
-        closing: list[asyncio.Task[None]] = []
         server_thread = _serve_in_thread(server)
 
         def wake_current(inbox_id: str) -> None:
             generation.daemon.pool.wake(inbox_id)
-
-        async def close_relay(relay: RunnerPilotRelay, users: list[asyncio.Task[None]]) -> None:
-            if users:
-                await asyncio.wait(users)
-            await relay.stop()
-            print("[runner_pilot] Relay closed.", file=sys.stderr, flush=True)
 
         try:
             async for candidate in changes:
@@ -2223,11 +2353,6 @@ async def serve_configured(
                 if candidate.switchboard != config.switchboard:
                     refuse("[switchboard] changes require a restart.")
                     continue
-                if config.runner_pilot.enabled and candidate.runner_pilot.enabled and (
-                    candidate.runner_pilot != config.runner_pilot
-                ):
-                    refuse("[runner_pilot] changes need enabled = false first; keeping current settings.")
-                    continue
                 if replace(candidate.runner, executors=()) != replace(config.runner, executors=()):
                     refuse("[runner] changes require a restart.")
                     continue
@@ -2243,16 +2368,13 @@ async def serve_configured(
                     continue
                 address = (candidate.channels.host, candidate.channels.port)
                 next_server: WebhookHTTPServer | None = None
-                next_pilot: RunnerPilotRelay | None = None
                 try:
-                    next_pilot = await next_runner_pilot(runner_pilot, config.runner_pilot, candidate.runner_pilot)
                     replacement = build_daemon_from_config(
                         candidate,
                         database=daemon.db,
                         demo=demo,
                         switchboard=switchboard,
                         ledger=daemon.ledger,
-                        runner_pilot=next_pilot,
                         runner=daemon.runner,
                         stage_host_node=True,
                         limiter=shared_limiter,
@@ -2269,8 +2391,6 @@ async def serve_configured(
                 except (OSError, ValueError, OverflowError) as exc:
                     if reloads.on_disk(version):
                         refuse(f"Cannot activate settings ({type(exc).__name__}); keeping current settings.")
-                    if next_pilot is not None and next_pilot is not runner_pilot:
-                        await next_pilot.stop()
                     continue
                 finally:
                     # Building it applies the candidate's to the shared hub, but the current settings are in force still.
@@ -2286,8 +2406,6 @@ async def serve_configured(
                     generation.start_services(tasks, outbox_interval_seconds=outbox_interval_seconds, halt=stop)
                     if next_server is not None:
                         next_server.server_close()
-                    if next_pilot is not None and next_pilot is not runner_pilot:
-                        await next_pilot.stop()
                     continue
 
                 if daemon.memory_hub is not None:
@@ -2302,7 +2420,7 @@ async def serve_configured(
                 if replacement.forward_targets is not None:
                     replacement.forward_targets.activate(candidate)
                 if replacement.memory_access is not None:
-                    replacement.memory_access.activate(replacement.partitions.memory_for, _permissions(candidate.runner))
+                    replacement.memory_access.activate(replacement.partitions.memory_for, permission_scope(candidate))
                 replacement.timers.reconcile(candidate.timers)
                 previous = generation
                 # Apply the new caps only after activation succeeds; retired Runs stay counted in shared_limiter.
@@ -2316,12 +2434,6 @@ async def serve_configured(
                 # From here every wake reaching the old pool, from its in-flight requests or released leases,
                 # is forwarded to the new one.
                 previous.retire_pool(wake_current)
-                if runner_pilot is not None and next_pilot is not runner_pilot:
-                    closing.append(tasks.create_task(close_relay(
-                        runner_pilot,
-                        [g.runs for g in generations if g is not generation and g.runs is not None],
-                    )))
-                runner_pilot = next_pilot
                 replaced_listener: tuple[WebhookHTTPServer, threading.Thread] | None = None
                 if next_server is None:
                     server.RequestHandlerClass = handler
@@ -2346,10 +2458,6 @@ async def serve_configured(
             )
             for g in generations:
                 g.pool_stop.set()
-            # Every Run has ended, and an interrupted one was stopped on the node first.
-            await asyncio.gather(*closing)
-            if runner_pilot is not None:
-                await runner_pilot.stop()
             await _close_server(server, server_thread, release=listeners.release if listeners is not None else None)
             await generation.stop_services()
 
@@ -2465,7 +2573,6 @@ def main() -> None:
     listeners = ListenerHandover.from_environ(os.environ)
     board: SwitchboardHandle | None = None
     cfg: HibernautConfig | None = None
-    runner_pilot: RunnerPilotRelay | None = None
     if args.config:
         reloads = ReloadStatus()
         cfg = load_config(args.config, reloads=reloads)
@@ -2479,15 +2586,9 @@ def main() -> None:
             if args.mcp_stdio
             else start_switchboard(cfg.switchboard, audit=ledger.switchboard_audit() if ledger is not None else None)
         )
-        if not args.mcp_stdio:
-            try:
-                runner_pilot = open_runner_pilot(cfg.runner_pilot)
-            except ValueError as exc:
-                # The rest of the daemon runs; the pilot inbox is held, never run on another executor.
-                print(f"[runner_pilot] {exc}; the pilot inbox stays held.", file=sys.stderr, flush=True)
         companion = companion_config(cfg, os.environ) if args.mcp_stdio else cfg
         daemon = build_daemon_from_config(
-            companion, demo=args.demo, switchboard=board, ledger=ledger, runner_pilot=runner_pilot,
+            companion, demo=args.demo, switchboard=board, ledger=ledger,
             attach=not args.mcp_stdio, reloads=reloads,
         )
         host = cfg.channels.host
@@ -2546,7 +2647,6 @@ def main() -> None:
                     reload_interval=args.config_poll_interval,
                     outbox_interval_seconds=args.outbox_interval,
                     listeners=listeners,
-                    runner_pilot=runner_pilot,
                 )
             else:
                 server = listeners.server((host, port), daemon.http_handler())

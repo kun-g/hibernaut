@@ -1,3 +1,5 @@
+# One of three RFC 6455 codecs in this repository, kept apart on purpose: runner, switchboard and connectors may not
+# import each other (.importlinter); switchboard's is blocking, connectors' is a client-only subset.
 from __future__ import annotations
 
 import asyncio

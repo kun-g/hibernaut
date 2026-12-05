@@ -52,6 +52,16 @@ def test_expired_grant_is_refused(pair):
     assert refused(verifier, token) == "expired"
 
 
+def test_consumed_grant_arriving_at_expiry_is_replayed_before_it_is_forgotten(pair):
+    signer, verifier, clock = pair
+    token = signer.issue("scys", "contentSearch", ARGS)
+    claims = verifier.verify(token, "scys", "contentSearch", ARGS)
+    clock.now = claims.exp
+    assert refused(verifier, token) == "replayed"
+    assert claims.nonce not in verifier.seen
+    assert refused(verifier, token) == "expired"
+
+
 def test_tampered_arguments_are_refused(pair):
     signer, verifier, _ = pair
     token = signer.issue("scys", "contentSearch", ARGS)

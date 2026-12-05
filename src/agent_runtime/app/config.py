@@ -10,7 +10,7 @@ import re
 import sys
 import tomllib
 import warnings
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
@@ -32,13 +32,19 @@ from agent_runtime.adapters.executor_cli.orca import registered_checkout
 from agent_runtime.adapters.executor_cli.peer_handoff import PeerHandoffConfig
 from agent_runtime.adapters.executor_cli.quota import parse_quota_errors
 from agent_runtime.adapters.executor_cli.reviewer import CODE_REVIEWER_ROLE
-from agent_runtime.adapters.executor_cli.role_skills import ROLE_ALIASES, canonical_role
+from agent_runtime.adapters.executor_cli.role_spec import BUILTIN_ROLE_SPECS, BUILTIN_ROLES, RoleSpec, parse_role_spec
 from agent_runtime.adapters.executor_cli.sde import SDE_OPTION_KEYS, SDE_ROLE, SDEOptions
 from agent_runtime.adapters.executor_cli.steward import STEWARD_ROLE
 from agent_runtime.adapters.executor_cli.reclaim_sweep import DEFAULT_SWEEP_INTERVAL_SECONDS
 from agent_runtime.adapters.executor_cli.worktree import WorktreeBackend
 from agent_runtime.adapters.memory_bridge import DEFAULT_GC_INTERVAL_SECONDS
-from agent_runtime.adapters.permissions.security import proxy_service_url
+from agent_runtime.adapters.permissions.security import (
+    PERMISSION_TIERS,
+    AutoModePermissionAdapter,
+    PermissionTable,
+    PermissionTier,
+    proxy_service_url,
+)
 from agent_runtime.app.config_redaction import scrub
 from agent_runtime.app.projects import (
     AgentConfig,
@@ -67,7 +73,6 @@ from memory_hub import BaselineBudgetConfig, KnowledgeMountConfig, MemoryHubConf
 from memory_hub.models import AccessRole
 from memory_hub.partition import sanitize_segment
 from runner.cli_drivers import TemplateCLIDriver, ToolHookStyle
-from runner.protocol_check import PROTOCOL_CHECK_EXECUTOR_ID
 
 _log = logging.getLogger(__name__)
 
@@ -157,7 +162,7 @@ class ProjectConfig:
     # How interactive Claude Code role sessions get their task and return the result: "mcp" (the launcher's
     # hibernaut_handoff server) or "peer" (peer messages through the [peer] receiver).
     handoff: Handoff = "mcp"
-    # Agent of inboxes no binding covers; `executor` is its old name in the file.
+    # Agent of inboxes no binding covers.
     default_agent: str | None = None
     # Hibernaut's PR delivery step for finished SDE tasks; None ends a task with local commits.
     delivery: DeliveryConfig | None = None
@@ -175,14 +180,20 @@ class ProjectConfig:
     max_concurrency: int | None = None
     # What the project is, for a Steward outside it that may send work here.
     description: str = ""
+    # [projects.<p>.permissions]: which tools run, go to the Steward first, or wait for a person, over the defaults.
+    permissions: PermissionTable | None = None
 
-    def route(self, inbox_id: str) -> InboxRoute:
+    def route(self, inbox_id: str, runtime_default: str | None = None) -> InboxRoute:
         bound = next((b.binding for b in (*self.expert_bindings, *self.inbox_bindings) if b.rule.matches(inbox_id)), None)
-        return InboxRoute(project=self.name, binding=bound, has_bindings=bool(self.inbox_bindings))
+        return InboxRoute(project=self.name, binding=bound, has_bindings=bool(self.inbox_bindings),
+                          main_inbox=self.inbox_id, entrance=inbox_id == self.inbox_id,
+                          steward_inbox=self.inbox_id if self._steward_answers_main(runtime_default) else "")
 
-    @property
-    def executor(self) -> str | None:
-        return self.default_agent
+    def _steward_answers_main(self, runtime_default: str | None) -> bool:
+        main = next((b.binding for b in (*self.expert_bindings, *self.inbox_bindings) if b.rule.matches(self.inbox_id)),
+                    None)
+        name = main.default_agent if main is not None else self.default_agent or runtime_default
+        return any(a.name == name and a.role == STEWARD_ROLE for a in self.agents)
 
     @property
     def inbox_rules(self) -> tuple[InboxRule, ...]:
@@ -196,9 +207,8 @@ class ProjectConfig:
         return len(rules) > 1 or any(r.literal is None for r in rules)
 
 
-ROLES = (CODE_REVIEWER_ROLE, SDE_ROLE, STEWARD_ROLE)
-# Before code-reviewer the review role and its usual executor were both named coder-reviewer.
-_LEGACY_REVIEWER = "coder-reviewer"
+# The built-in roles; a deployment adds its own in [roles.<name>] (adapters/executor_cli/role_spec.py).
+ROLES = BUILTIN_ROLES
 # Deployment mode shared by every role, as an executor or an agent; visible is the old name of interactive.
 ROLE_DEPLOYMENT_KEYS = frozenset({"interactive", "visible"})
 # On [executors.<id>] it caps all agents running on that driver together, on [agents.<id>] just that agent.
@@ -248,17 +258,24 @@ def _role_options(role: str) -> frozenset[str]:
     return ROLE_DEPLOYMENT_KEYS
 
 
+def _known_role(raw: object, specs: Mapping[str, RoleSpec]) -> bool:
+    return isinstance(raw, str) and raw in specs
+
+
 def _parse_role(
-    name: str, item: dict[str, Any], *, launchers: dict[str, ClaudeCodeLauncher], anthropic_url: str,
-    base_dir: Path | None, extra_keys: frozenset[str] = frozenset(),
+    name: str, item: dict[str, Any], *, specs: Mapping[str, RoleSpec], launchers: dict[str, ClaudeCodeLauncher],
+    anthropic_url: str, base_dir: Path | None, extra_keys: frozenset[str] = frozenset(),
 ) -> RoleConfig:
     raw_role = item["role"]
-    if not isinstance(raw_role, str) or (raw_role not in ROLES and raw_role not in ROLE_ALIASES):
-        raise ValueError(f"executors.{name}: unsupported role '{raw_role}' (supported: {', '.join(ROLES)})")
-    role = canonical_role(str(raw_role))
+    if not _known_role(raw_role, specs):
+        raise ValueError(f"executors.{name}: unsupported role '{raw_role}' (supported: {', '.join(sorted(specs))})")
+    role = str(raw_role)
+    spec = specs[role]
     profile = parse_profile(
         name, item, role=role, launchers=launchers, credential_proxy_url=anthropic_url,
         extra_keys=_role_options(role) | extra_keys, base_dir=base_dir,
+        # An agent that lists no skills gets the role's instructions (a built-in role's are its builtin: skill).
+        default_skills=spec.instructions,
     )
     if role == STEWARD_ROLE:
         access = item.get("checkout_access", READONLY_CHECKOUT)
@@ -272,7 +289,8 @@ def _parse_role(
                           branch=_optional_text(f"executors.{name}", item, "branch"),
                           max_concurrency=_max_concurrency(f"executors.{name}", item))
     return RoleConfig(role=role, profile=profile, sde=_sde_options(name, item) if role == SDE_ROLE else None,
-                      interactive=_interactive(name, item),
+                      interactive=_interactive(name, item, default=spec.interactive),
+                      checkout_access="" if spec.builtin else READONLY_CHECKOUT,
                       max_concurrency=_max_concurrency(f"executors.{name}", item))
 
 
@@ -281,7 +299,7 @@ _AGENT_KEYS = frozenset({"role", "executor", "description"}) | EXECUTOR_LIMIT_KE
 
 def _parse_agent(
     name: str, item: Mapping[str, Any], *, bases: Mapping[str, dict[str, Any]], templates: Mapping[str, CLITemplate],
-    launchers: dict[str, ClaudeCodeLauncher], anthropic_url: str, base_dir: Path | None,
+    specs: Mapping[str, RoleSpec], launchers: dict[str, ClaudeCodeLauncher], anthropic_url: str, base_dir: Path | None,
 ) -> RoleConfig | CLITemplate:
     # An agent is a role with its own profile on a pure Claude Code executor, or a CLI template under its own name.
     driver = item.get("executor")
@@ -306,15 +324,16 @@ def _parse_agent(
         raise ValueError(f"executors.{name}: executor '{driver}' is not declared as a role-less [executors.{driver}] "
                          f"(declared: {', '.join(sorted({*bases, *templates})) or 'none'})")
     if role is None:
-        raise ValueError(f"executors.{name}: executor '{driver}' needs a role (supported: {', '.join(ROLES)})")
-    if isinstance(role, str) and (role in ROLES or role in ROLE_ALIASES):
-        unknown = sorted(set(item) - _AGENT_KEYS - AGENT_PROFILE_KEYS - _role_options(canonical_role(str(role))))
+        raise ValueError(f"executors.{name}: executor '{driver}' needs a role (supported: {', '.join(sorted(specs))})")
+    if _known_role(role, specs):
+        unknown = sorted(set(item) - _AGENT_KEYS - AGENT_PROFILE_KEYS - _role_options(str(role)))
         if unknown:
             raise ValueError(f"executors.{name}: {', '.join(unknown)} not supported for role '{role}'; "
                              "the driver's own settings belong in [executors]")
     own = {k: v for k, v in item.items() if k not in _AGENT_KEYS or k == "role"}
     merged = {**bases[driver], **own}
-    return _parse_role(name, merged, launchers=launchers, anthropic_url=anthropic_url, base_dir=base_dir)
+    return _parse_role(name, merged, specs=specs, launchers=launchers, anthropic_url=anthropic_url,
+                       base_dir=base_dir)
 
 
 def _as_agent_error(name: str, exc: ValueError) -> ValueError:
@@ -334,11 +353,11 @@ def _default_agent(where: str, item: Mapping[str, Any], legacy_key: str) -> str 
     return next(iter(found.values()), None)
 
 
-def _interactive(name: str, item: dict[str, Any]) -> bool:
+def _interactive(name: str, item: dict[str, Any], *, default: bool = True) -> bool:
     if "interactive" in item and "visible" in item:
         raise ValueError(f"executors.{name}: both interactive and visible are set; visible is the old name, keep only interactive")
     key = "interactive" if "interactive" in item else "visible"
-    value = item.get(key, True)
+    value = item.get(key, default)
     if not isinstance(value, bool):
         raise ValueError(f"executors.{name}: {key} must be true or false")
     return value
@@ -371,17 +390,11 @@ def _reviewer_option(where: str, raw: object) -> str | tuple[str, ...]:
 
 
 def _resolve_reviewer(
-    name: str, opts: SDEOptions, *, explicit: bool, roles: dict[str, RoleConfig], executors: dict[str, CLITemplate],
+    name: str, opts: SDEOptions, *, roles: dict[str, RoleConfig], executors: dict[str, CLITemplate],
 ) -> SDEOptions:
     # A reviewer is a code-reviewer role executor or any CLI template, built-in ones included.
     templates = {**DEFAULT_CLI_TEMPLATES, **executors}
-    reviewer = opts.reviewer
-    if not explicit and reviewer not in roles and reviewer not in templates:
-        legacy = roles.get(_LEGACY_REVIEWER)
-        if legacy is not None and legacy.role == CODE_REVIEWER_ROLE:
-            # Deployments from before the rename keep working without naming their reviewer.
-            reviewer = _LEGACY_REVIEWER
-    resolved = SDEOptions(review=opts.review, reviewer=reviewer, max_review_rounds=opts.max_review_rounds)
+    resolved = SDEOptions(review=opts.review, reviewer=opts.reviewer, max_review_rounds=opts.max_review_rounds)
     if not opts.review:
         return resolved
     choices = sorted({n for n, r in roles.items() if r.role == CODE_REVIEWER_ROLE} | set(templates))
@@ -644,19 +657,6 @@ class CollaborationConfig:
 
 
 @dataclass(frozen=True, slots=True)
-class RunnerPilotConfig:
-    # One task inbox checked by one standalone Runner (docs/runner.md §8); off unless a deployment turns it on.
-    enabled: bool = False
-    inbox_id: str = ""
-    runner_id: str = ""
-    project_key: str = ""
-    # The Relay listens on 127.0.0.1 only; the address is not configurable.
-    port: int = 8791
-    token_file: str = ""
-    timeout_seconds: float = 120.0
-
-
-@dataclass(frozen=True, slots=True)
 class HibernautConfig:
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
     channels: ChannelsConfig = field(default_factory=ChannelsConfig)
@@ -666,6 +666,8 @@ class HibernautConfig:
     launchers: dict[str, ClaudeCodeLauncher] = field(default_factory=dict[str, ClaudeCodeLauncher])
     credential_proxy: CredentialProxyConfig = field(default_factory=CredentialProxyConfig)
     roles: dict[str, RoleConfig] = field(default_factory=dict[str, RoleConfig])
+    # Every role by name: the built-in ones and those of [roles.<name>].
+    role_specs: dict[str, RoleSpec] = field(default_factory=lambda: dict(BUILTIN_ROLE_SPECS))
     # Every agent an inbox can run: [agents], plus [executors] that carry a role or a command (the old form).
     agents: dict[str, AgentConfig] = field(default_factory=dict[str, AgentConfig])
     # max_concurrency of the [executors.<id>] that are neither, and only run through agents.
@@ -677,7 +679,6 @@ class HibernautConfig:
     runner: RunnerLinkConfig = field(default_factory=RunnerLinkConfig)
     memory_hub: MemoryHubLinkConfig = field(default_factory=MemoryHubLinkConfig)
     collaboration: CollaborationConfig = field(default_factory=CollaborationConfig)
-    runner_pilot: RunnerPilotConfig = field(default_factory=RunnerPilotConfig)
     onboarding: OnboardingConfig = field(default_factory=OnboardingConfig)
     repo_tools: RepoToolsConfig = field(default_factory=RepoToolsConfig)
     ops_tools: OpsToolsConfig = field(default_factory=OpsToolsConfig)
@@ -980,49 +981,6 @@ def parse_switchboard_link(raw: Any, *, base_dir: Path | None = None) -> Switchb
     )
 
 
-_PILOT_KEYS = frozenset({"enabled", "inbox_id", "runner_id", "project_key", "port", "token_file", "timeout_seconds"})
-# <project>:<task>: a user's or a project's main inbox would put ordinary work on the pilot route.
-_TASK_INBOX_RE = re.compile(r"(?!user:|proj:)[^\s:]+:[^\s:]+")
-
-
-def parse_runner_pilot(raw: Any, *, base_dir: Path | None = None) -> RunnerPilotConfig:
-    defaults = RunnerPilotConfig()
-    if raw is None:
-        return defaults
-    if not isinstance(raw, dict):
-        raise ValueError("[runner_pilot] must be a table")
-    section = cast(dict[str, Any], raw)
-    unknown = sorted(set(section) - _PILOT_KEYS)
-    if unknown:
-        raise ValueError(f"[runner_pilot] has unknown keys: {', '.join(unknown)}")
-    enabled = section.get("enabled", False)
-    if not isinstance(enabled, bool):
-        raise ValueError("runner_pilot.enabled must be true or false")
-    texts: dict[str, str] = {}
-    for key in ("inbox_id", "runner_id", "project_key", "token_file"):
-        value = section.get(key, "")
-        if not isinstance(value, str) or value != value.strip() or (enabled and not value):
-            raise ValueError(f"runner_pilot.{key} must be a non-empty string when the route is enabled")
-        texts[key] = value
-    port = section.get("port", defaults.port)
-    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
-        raise ValueError("runner_pilot.port must be a port number")
-    timeout = section.get("timeout_seconds", defaults.timeout_seconds)
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= 600:
-        raise ValueError("runner_pilot.timeout_seconds must be a number above 0 and at most 600")
-    if enabled and _TASK_INBOX_RE.fullmatch(texts["inbox_id"]) is None:
-        raise ValueError('runner_pilot.inbox_id must be one task inbox ("<project>:<task>", not "proj:" or "user:")')
-    return RunnerPilotConfig(
-        enabled=enabled,
-        inbox_id=texts["inbox_id"],
-        runner_id=texts["runner_id"],
-        project_key=texts["project_key"],
-        port=port,
-        token_file=_resolve_path(texts["token_file"], base_dir) if texts["token_file"] else "",
-        timeout_seconds=float(timeout),
-    )
-
-
 _OWNER_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 
 
@@ -1086,30 +1044,6 @@ def parse_ops_tools(raw: Any, runtime: RuntimeConfig, base_dir: Path | None) -> 
     return OpsToolsConfig(dokploy_script=script, staging_environments=tuple(dict.fromkeys(staging)),
                           timeout_seconds=float(timeout), dokploy_proxy_url=proxy_url,
                           dokploy_proxy_token_file=token_file)
-
-
-def _validate_runner_pilot(config: HibernautConfig) -> None:
-    pilot = config.runner_pilot
-    if not pilot.enabled:
-        return
-    if pilot.inbox_id == config.gdrive.default_inbox_id:
-        raise ValueError("runner_pilot.inbox_id is gdrive.default_inbox_id; use a task inbox of its own")
-    for project in config.projects.values():
-        if project.inbox_id == pilot.inbox_id:
-            raise ValueError(
-                f"runner_pilot.inbox_id is the primary inbox of projects.{project.name}; use a task inbox of its own"
-            )
-    if config.runtime.default_agent not in config.agents:
-        raise ValueError("runner_pilot.enabled needs runtime.default_agent to be a declared agent (no run starts without it)")
-    if pilot.port == config.channels.port:
-        raise ValueError("runner_pilot.port is channels.port")
-    if config.runner.enabled and config.runner.mode == "relay" and pilot.port == config.runner.listen_port:
-        raise ValueError("runner_pilot.port is runner.listen_port; each relay needs its own port")
-    runner_tokens = {config.runner.token_file, *(n.token_file for n in config.runner.nodes)}
-    if config.runner.enabled and config.runner.mode == "relay" and pilot.token_file in runner_tokens:
-        raise ValueError("runner_pilot.token_file is a [runner] token file; each relay needs its own token")
-    if config.memory_hub.http.enabled and pilot.port == config.memory_hub.http.listen_port:
-        raise ValueError("runner_pilot.port is memory_hub.http.listen_port")
 
 
 def tool_hook_style(agent: AgentConfig, template: CLITemplate) -> ToolHookStyle | None:
@@ -1472,6 +1406,47 @@ _MEMORY_HUB_KEYS = frozenset({
 _MEMORY_ROLES: tuple[AccessRole, ...] = ("readonly", "propose", "admin")
 
 
+def _permission_tiers(where: str, item: Mapping[str, Any]) -> dict[str, PermissionTier]:
+    tiers: dict[str, PermissionTier] = {}
+    for tier in PERMISSION_TIERS:
+        raw = item.get(tier, [])
+        if not isinstance(raw, list) or not all(isinstance(v, str) and v.strip() for v in cast(list[object], raw)):
+            raise ValueError(f"{where}.{tier} must be an array of tool names")
+        for value in cast(list[str], raw):
+            tool = value.strip()
+            if tool in tiers:
+                raise ValueError(f"{where}: '{tool}' is in both {tiers[tool]} and {tier}")
+            tiers[tool] = tier
+    return tiers
+
+
+def _parse_permissions(where: str, raw: object, roles: Iterable[str]) -> PermissionTable:
+    table = _Table(raw, where, frozenset({*PERMISSION_TIERS, "roles"}))
+    by_role: dict[str, PermissionTable] = {}
+    for role, entry in table.table("roles", frozenset(roles)).tables(frozenset(PERMISSION_TIERS)).items():
+        by_role[role] = PermissionTable(_permission_tiers(f"{where}.roles.{role}", entry.raw))
+    return PermissionTable(_permission_tiers(where, table.raw), by_role)
+
+
+def _validate_permissions(projects: Mapping[str, ProjectConfig], runner: RunnerLinkConfig) -> None:
+    # A project table decides between doing, asking and waiting; it never lifts a block of the code or [runner].
+    blocked = AutoModePermissionAdapter.DEFAULT_BLOCK_TOOLS | (runner.block_tools if runner.enabled else frozenset[str]())
+    for name, project in projects.items():
+        table = project.permissions
+        if table is None:
+            continue
+        for where, tiers in ((f"projects.{name}.permissions", table.tiers),
+                             *((f"projects.{name}.permissions.roles.{r}", t.tiers) for r, t in table.roles.items())):
+            lifted = sorted(t for t, tier in tiers.items() if tier != "block" and t in blocked)
+            if lifted:
+                raise ValueError(f"{where}: {', '.join(lifted)} is blocked for every project and stays blocked")
+            waitless = sorted(t for t, tier in tiers.items()
+                              if tier in ("steward", "person") and t in AutoModePermissionAdapter.WAITLESS_TOOLS)
+            if waitless:
+                raise ValueError(f"{where}: {', '.join(waitless)} can only be allowed or blocked; its caller never "
+                                 "waits for an answer")
+
+
 class _Table:
     # One table of a section: typed reads that name the offending key.
     def __init__(self, raw: Any, where: str, keys: frozenset[str] | None = None) -> None:
@@ -1752,10 +1727,9 @@ def _validate_collaboration(config: HibernautConfig) -> None:
                              f"'{plan.project_key}'")
     if not link.hub.enabled or not link.hub.listen_port:
         return
-    http, pilot = config.memory_hub.http, config.runner_pilot
+    http = config.memory_hub.http
     for used, port, where in (
         (http.enabled, http.listen_port, "memory_hub.http.listen_port"),
-        (pilot.enabled, pilot.port, "runner_pilot.port"),
         (True, config.channels.port, "channels.port"),
     ):
         if used and port == link.hub.listen_port:
@@ -1840,12 +1814,22 @@ async def config_changes(
             previous = None
 
 
+def parse_role_specs(table: _Table, base_dir: Path | None) -> dict[str, RoleSpec]:
+    # [roles.<name>]: a role written as data, run by the generic role executor; built-in names stay built in.
+    specs = dict(BUILTIN_ROLE_SPECS)
+    for name, entry in table.tables().items():
+        if name in specs:
+            raise ValueError(f"roles.{name}: '{name}' is a built-in role; give the new role another name")
+        specs[name] = parse_role_spec(name, entry.raw, base_dir=base_dir or Path.cwd(), where=f"roles.{name}")
+    return specs
+
+
 def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> HibernautConfig:
     # base_dir anchors relative paths such as role skills; load_config passes the config file's directory.
     root = _Table(raw, "hibernaut", frozenset({
         "runtime", "channels", "credential_proxy", "launchers", "executors", "agents", "projects", "gdrive",
         "timers", "feishu_groups", "switchboard", "peer", "runner", "memory_hub", "collaboration", "experts",
-        "runner_pilot", "onboarding", "repo_tools", "ops_tools", "availability",
+        "onboarding", "repo_tools", "ops_tools", "availability", "roles",
     }))
     rt = root.table("runtime", frozenset(f.name for f in dataclasses.fields(RuntimeConfig)) |
                     {"poll_mode", "poll_interval_seconds"})
@@ -1913,9 +1897,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     # Launchers come only from this trusted deployment file; events cannot name a command.
     launchers = parse_launchers(root.table("launchers").raw)
 
-    for table in ("executors", "agents"):
-        if PROTOCOL_CHECK_EXECUTOR_ID in root.table(table).raw:
-            raise ValueError(f"{table}.{PROTOCOL_CHECK_EXECUTOR_ID}: the name is reserved for [runner_pilot]")
+    role_specs = parse_role_specs(root.table("roles"), base_dir)
 
     executors: dict[str, CLITemplate] = {}
     factories: dict[str, str] = {}
@@ -1937,8 +1919,8 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
                 free.add(name)
             continue
         if item.get("role") is not None:
-            roles[str(name)] = _parse_role(str(name), item, launchers=launchers, anthropic_url=anthropic_url,
-                                           base_dir=base_dir, extra_keys=EXECUTOR_LIMIT_KEYS)
+            roles[str(name)] = _parse_role(str(name), item, specs=role_specs, launchers=launchers,
+                                           anthropic_url=anthropic_url, base_dir=base_dir, extra_keys=EXECUTOR_LIMIT_KEYS)
             continue
         if "command" not in item:
             unknown = sorted(set(item) - EXECUTOR_KEYS - EXECUTOR_LIMIT_KEYS)
@@ -2011,8 +1993,8 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
         if agent_id in legacy and entry.get("executor") != agent_id:
             raise ValueError(f"agents.{agent_id}: [executors.{agent_id}] already declares an agent of that name")
         try:
-            built = _parse_agent(agent_id, entry, bases=bases, templates=templates, launchers=launchers,
-                                 anthropic_url=anthropic_url, base_dir=base_dir)
+            built = _parse_agent(agent_id, entry, bases=bases, templates=templates, specs=role_specs,
+                                 launchers=launchers, anthropic_url=anthropic_url, base_dir=base_dir)
         except ValueError as exc:
             raise _as_agent_error(agent_id, exc) from exc
         description = str(entry.get("description", "")).strip()
@@ -2034,10 +2016,8 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     for name, role_cfg in list(roles.items()):
         if role_cfg.sde is None:
             continue
-        source = raw["executors"][name] if name in legacy else raw["agents"][name]
         try:
-            options = _resolve_reviewer(name, role_cfg.sde, explicit="reviewer" in source, roles=roles,
-                                        executors=executors)
+            options = _resolve_reviewer(name, role_cfg.sde, roles=roles, executors=executors)
         except ValueError as exc:
             raise (exc if name in legacy else _as_agent_error(name, exc)) from exc
         roles[name] = dataclasses.replace(role_cfg, sde=options)
@@ -2051,9 +2031,9 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
 
     projects: dict[str, ProjectConfig] = {}
     project_keys = frozenset({
-        "repo", "checkout", "inbox_id", "inbox_bindings", "default_agent", "executor", "description", "max_concurrency",
+        "repo", "checkout", "inbox_id", "inbox_bindings", "default_agent", "description", "max_concurrency",
         "worktree_backend", "terminal_backend", "orca_create_terminal", "handoff", "delivery", "experts",
-        "expert_readonly_projects", "github_poll", "poll_labels", "feishu_chat_id", "release",
+        "expert_readonly_projects", "github_poll", "poll_labels", "feishu_chat_id", "release", "permissions",
     })
     for name, table_entry in root.table("projects").tables(project_keys).items():
         item = table_entry.raw
@@ -2070,8 +2050,10 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
         handoff = item.get("handoff", "mcp")
         if handoff not in HANDOFFS:
             raise ValueError(f"Unsupported handoff for '{name}': {handoff!r} (supported: {', '.join(HANDOFFS)})")
-        default_agent = _default_agent(f"projects.{name}", item, "executor")
-        if "default_agent" in item and default_agent not in agents:
+        default_agent = str(item["default_agent"]).strip() if "default_agent" in item else None
+        if default_agent == "":
+            raise ValueError(f"projects.{name}.default_agent must name an agent")
+        if default_agent is not None and default_agent not in agents:
             raise ValueError(f"projects.{name}.default_agent '{default_agent}' is not declared in [agents]")
         repo = table_entry.text("repo")
         # Authorization to publish comes only from this deployment file, never from the repository under change.
@@ -2102,6 +2084,8 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
             agents=tuple(agents.values()),
             max_concurrency=_max_concurrency(f"projects.{name}", item),
             description=_optional_text(f"projects.{name}", item, "description"),
+            permissions=_parse_permissions(f"projects.{name}.permissions", item["permissions"], role_specs)
+            if "permissions" in item else None,
         )
     pool = ExpertPoolRegistry(collaboration.experts)
     memory_keys = {name: project_memory_key(project.inbox_id) for name, project in projects.items()}
@@ -2121,12 +2105,19 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     _validate_pretest_inboxes(runtime, projects)
 
     runner = parse_runner_link(raw.get("runner"), agents=agents, templates=executors, base_dir=base_dir)
+    _validate_permissions(projects, runner)
     _validate_runner_sde(runner, roles)
     _validate_runner_autonomous(runner, roles)
     for name in runner.autonomous.executors:
         validate_node_executor(name, agents)
+    for name in (*runner.executors, *runner.autonomous.executors):
+        role = agents[name].role if name in agents else None
+        if role is not None and not role_specs[role].builtin:
+            raise ValueError(f"runner: '{name}' has role '{role}' from [roles], which runs only on this host")
     free.update(name for name, template in executors.items() if template.workspace != "managed")
     free.update(name for name, role in roles.items() if role.role == CODE_REVIEWER_ROLE)
+    # A [roles] role reads the project's checkout and never takes a worktree.
+    free.update(name for name, role in roles.items() if not role_specs[role.role].builtin)
     for name in remote_executors(runner):
         # The pool cannot know the nodes' free slots when it admits a Run: this bounds how many wait for a node or a
         # fallback to this host.
@@ -2211,6 +2202,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
         launchers=launchers,
         credential_proxy=credential_proxy,
         roles=roles,
+        role_specs=role_specs,
         agents=agents,
         driver_limits=base_limits,
         projects=projects,
@@ -2220,14 +2212,12 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
         runner=runner,
         memory_hub=memory_hub,
         collaboration=collaboration,
-        runner_pilot=parse_runner_pilot(raw.get("runner_pilot"), base_dir=base_dir),
         onboarding=parse_onboarding(raw.get("onboarding")),
         repo_tools=parse_repo_tools(raw.get("repo_tools"), runtime, gdrive),
         ops_tools=parse_ops_tools(raw.get("ops_tools"), runtime, base_dir),
         availability=parse_availability(raw.get("availability"), base_dir=base_dir),
         config_dir=str(base_dir) if base_dir is not None else "",
     )
-    _validate_runner_pilot(config)
     _validate_collaboration(config)
     for timer in config.timers:
         if timer.name == LOOK_AROUND and timer.enabled:

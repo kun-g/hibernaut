@@ -15,7 +15,7 @@ from tests.support.visible_roles import build_terminal_daemon
 
 
 MAIN = "proj:x"
-SDE = "proj:x:sde"
+SDE = "proj:x:sde:task-1"  # one task, one inbox
 
 
 def arg(call: dict[str, Any], flag: str) -> str:

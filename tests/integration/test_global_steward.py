@@ -23,6 +23,7 @@ from agent_runtime.app.config import load_config, parse_config
 from agent_runtime.app.main import build_daemon_from_config, serve_configured
 from agent_runtime.core.models import FORWARD_SOURCE, RETURN_SOURCE, Event, PermissionDecision, SessionRef
 from agent_runtime.engine import OutboxDispatcher
+from tests.support.direct_queue import queue_into
 from tests.support.input_decision import DECISION
 from tests.support.fakes import RecordingChannel
 from tests.support.steward_terminal import steward_cli_terminal
@@ -466,15 +467,18 @@ class EndToEndTests(ChatCase):
         self.assertEqual(len(self.replies()), 2)
 
     async def test_the_two_stay_two_behind_a_project_steward(self) -> None:
-        self.set_plan([{"calls": [forward("proj:b", "first thing")]}, {"calls": [forward("proj:b:sde", "first")]},
-                       {"calls": [forward("proj:b", "second thing")]}, {"calls": [forward("proj:b:sde", "second")]}],
+        self.set_plan([{"calls": [forward("proj:b", "first thing")]}, {"calls": [forward("proj:b:sde:first", "first")]},
+                       {"calls": [forward("proj:b", "second thing")]},
+                       {"calls": [forward("proj:b:sde:second", "second")]}],
                       [WORK, WORK])
         await self.chat("first")
         await self.chat("second")
         self.assertEqual([c["role"] for c in self.launches()], ["steward", "steward", "sde"] * 2)
         dirs = {c["cwd"] for c in self.launches() if c["role"] == "sde"}
         self.assertEqual(len(dirs), 2)
-        self.assertEqual(len(self.daemon.sessions.list_sessions(inbox_id="proj:b:sde")), 2)
+        # One task, one inbox.
+        for inbox_id in ("proj:b:sde:first", "proj:b:sde:second"):
+            self.assertEqual(len(self.daemon.sessions.list_sessions(inbox_id=inbox_id)), 1)
         self.assertEqual(len(self.replies()), 2)
 
     async def test_an_addition_goes_to_the_thing_it_belongs_to(self) -> None:
@@ -501,7 +505,7 @@ class EndToEndTests(ChatCase):
         question = {"output": {"status": "needs_input", "decision": DECISION, "summary": "", "test_evidence": "",
                                "question": "按已有约定处理吗？", "change_kind": "fix", "change_rationale": "x"}}
         self.set_plan([{"calls": [forward("proj:b", "实现文件读取")]},
-                       {"calls": [forward("proj:b:sde", "实现文件读取")]},
+                       {"calls": [forward("proj:b:sde:file-read", "实现文件读取")]},
                        {"output": {"action": "upstream", "category": "派单范围内", "message": "需要派单时约定的目录。"}},
                        {"output": {"action": "answer", "category": "派单范围内", "message": "沿用已授权的目录。"}}],
                       [question, WORK])
@@ -521,6 +525,34 @@ class EndToEndTests(ChatCase):
         await self.drain()
         self.assertEqual([e.inbox_id for e in self.events("agent:development_question")], [ASH])
         self.assertIn("沿用现有目录", self.launches()[-1]["prompt"])
+
+    async def test_an_operator_task_without_a_dispatcher_asks_the_project_steward_first(self) -> None:
+        # Queued straight into a task inbox: no forward chain, no question_to.
+        daemon = self.open()
+        self.set_plan([{"output": {"action": "answer", "category": "派单范围内", "message": "沿用现有目录。"}}],
+                      [{"output": {"status": "needs_input", "decision": DECISION, "question": "沿用现有目录吗？",
+                                   "summary": "", "test_evidence": "", "change_kind": "fix", "change_rationale": "x"}}, WORK])
+        queue_into(daemon.handler, inbox_id="proj:b:sde", source="webhook", external_id="direct-task",
+                   correlation_key="direct-task", payload={"text": "读取文件"})
+        await self.drain()
+        self.assertEqual([e.inbox_id for e in self.events("agent:development_question")], ["proj:b"])
+        self.assertIn("沿用现有目录", self.launches()[-1]["prompt"])
+        self.assertEqual(self.messages("approval_request"), [])
+
+    async def test_dispatcher_executes_a_safe_negative_recommendation(self) -> None:
+        task = "保留已有改动，停止额外工作"
+        self.set_plan([{"calls": [forward("proj:a", task)]}, {"output": {
+            "action": "escalate", "category": "改需求", "impact": "仅结束任务并保留改动",
+            "message": "拒绝仅结束任务，已有提交留在分支。", "recommendation": "拒绝"}}],
+            [{"output": {"status": "needs_input", "decision": dict(DECISION, background="现有实现已保存在分支。",
+                             reason="额外的本地测试失败。", approve="重试本地测试", reject="保留提交，结束任务"),
+                         "question": "是否重试？", "summary": "", "test_evidence": "", "change_kind": "fix",
+                         "change_rationale": "x"}}])
+        await self.chat(task)
+        self.assertEqual(self.cards(), [])
+        [rejection] = self.events("agent:development_rejection")
+        self.assertEqual((rejection.status, rejection.payload["approved"]), ("done", False))
+        self.assertIsNone(self.daemon.sessions.find_by_request_id(rejection.payload["approval_request_id"]))
 
     async def test_an_approval_of_the_project_goes_where_approvals_go(self) -> None:
         task = "升级文件读取权限"

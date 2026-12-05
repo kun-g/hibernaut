@@ -497,11 +497,10 @@ class TestPartitionedMemoryContract(MemoryContractMixin, unittest.TestCase):
         return self._registry.memory_for("proj:contract-test")
 
     def write_instructions(self, memory: Any, content: str) -> None:
-        # Memory Hub holds a project's instructions back until a person approves them.
-        memory.write("instructions.md", content)
-        self.assertEqual(memory.load_baseline()["instructions.md"], "")
-        (pending,) = self._registry.hub.list_proposals()
-        self._registry.hub.approve_proposal(pending["proposal_id"], actor="human")
+        # A project keeps no instructions of its own (its rules live in its repository); instructions.md is the global one.
+        with self.assertRaises(PermissionError):
+            memory.write("instructions.md", content)
+        self._registry.set_global_instructions(content)
 
 
 if __name__ == "__main__":

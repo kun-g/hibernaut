@@ -44,8 +44,10 @@ function statusPill(st) {
     pending: "amber", suspended: "amber", suspend: "amber", pr_open: "blue", backlog: "gray", warn: "amber", warning: "amber",
     review: "purple", review_pending: "purple", no_reviewer: "purple", needs_input: "amber", user: "blue",
     failed: "red", error: "red", critical: "red", cancelled: "gray", dropped: "gray", closed: "gray",
+    needs_person: "amber",
   };
-  return `<span class="pill ${map[st] || "gray"}">${esc(st || "-")}</span>`;
+  const labels = { needs_person: "需要人" };
+  return `<span class="pill ${map[st] || "gray"}">${esc(labels[st] || st || "-")}</span>`;
 }
 
 function openDrawer(title, html) {

@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import ast
 import dataclasses
 import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import tempfile
 import threading
 import time
+import warnings
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -27,13 +30,157 @@ MergeMethod = Literal["squash", "merge", "rebase"]
 MERGE_METHODS: tuple[MergeMethod, ...] = ("squash", "merge", "rebase")
 IssueLink = Literal["closes", "refs", "none"]
 ISSUE_LINKS: tuple[IssueLink, ...] = ("closes", "refs", "none")
+# Who calls the delivery tools: Hibernaut's code in its fixed order, or the developer session itself ("" = the sde
+# role's default, role.toml delivery).
+Driver = Literal["code", "agent"]
+DRIVERS: tuple[Driver, ...] = ("code", "agent")
+DELIVERY_TOOLS = ("open_pr", "wait_ci", "merge")
+ToolStatus = Literal["done", "held", "waiting", "passed", "stale", "moved", "merged", "problem"]
 _ISSUE_SOURCES = frozenset({"github:issue_poll", "github:issues", "github:issue_comment"})
 _REPO = r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+"
 _ISSUE_KEY = re.compile(rf"github:(?P<repo>{_REPO})#(?P<number>[1-9][0-9]*)")
 _ISSUE_REF = re.compile(rf"(?P<repo>{_REPO})#(?P<number>[1-9][0-9]*)")
 OPEN_PR_TOOL = "delivery.open_pr"
 MERGE_TOOL = "delivery.merge"
-DEFAULT_VERSION_PATTERN = r"""__version__\s*=\s*["'](?P<version>[0-9]+\.[0-9]+\.[0-9]+)["']"""
+# The version declaration of a version file, a whole line each. `quoted` is the string as written, `version` the X.Y.Z
+# alone, so a bump keeps whatever surrounds it.
+_PY_VERSION = re.compile(r"""^__version__[ \t]*=[ \t]*(?P<q>["'])(?P<quoted>v?(?P<version>[0-9]+\.[0-9]+\.[0-9]+))(?P=q)"""
+                         r"""[ \t]*(?:#.*)?$""", re.MULTILINE)
+_GO_VERSION = re.compile(r"""^[ \t]*(?P<const>const[ \t]+)?Version(?:[ \t]+string)?[ \t]*=[ \t]*"""
+                         r'"(?P<quoted>v?(?P<version>[0-9]+\.[0-9]+\.[0-9]+))"[ \t]*$', re.MULTILINE)
+_GO_NAME = re.compile(r"(?<![\w.])Version(?!\w)")
+_GO_CONST_GROUP = re.compile(r"(?<!\w)const[ \t\n]*\(")
+
+
+def check_version_file(where: str, value: str) -> str:
+    # A path inside the repository. Its kind is not checked here, so a config naming another kind still loads; such a
+    # file has no version declarations (see below), and the delivery or release that needs one stops there.
+    posix = PurePosixPath(value)
+    if posix.is_absolute() or ".." in posix.parts or "\\" in value:
+        raise ValueError(f"{where}: version_file must be a path inside the repository, got {value!r}")
+    return str(posix)
+
+
+def version_declarations(text: str, path: str) -> list[re.Match[str]]:
+    # The version declarations of a version file, read the way its language reads it; callers take anything but
+    # exactly one as unreadable, and none is what an ambiguous file gives. Python (.py, .pyw): `__version__ = "X.Y.Z"`
+    # in a module of literals only (see _python_version_line). Go: a package-level `const Version = "X.Y.Z"` (a const
+    # cannot be changed by init() or -ldflags), and only when the identifier `Version` appears nowhere else outside
+    # strings and function bodies. Any other file: none.
+    # A match's positions index `text` itself.
+    if path.endswith((".py", ".pyw")):
+        line = _python_version_line(text)
+        return [m for m in _PY_VERSION.finditer(text) if text.count("\n", 0, m.start()) + 1 == line]
+    if path.endswith(".go"):
+        code, tokens = _go_package_level(text)
+        groups = [(m.end(), _closing_paren(tokens, m.end())) for m in _GO_CONST_GROUP.finditer(tokens)]
+        found = [m for m in _GO_VERSION.finditer(code)
+                 if m.group("const") or any(a <= m.start() < b for a, b in groups)]
+        return found if len(_GO_NAME.findall(tokens)) == len(found) else []
+    return []
+
+
+def _python_version_line(text: str) -> int:
+    # The line of the one `__version__ = "<str>"`, read only from a module that is nothing but literals: a docstring,
+    # `name = <literal or a name set above>` / `name: <name> = ...`, `from __future__ import ...`. Nothing in such a
+    # module runs code, so the value written is the value it has. Any other statement (an import, a call, if, def,
+    # try), a second `__version__`, or a file that does not compile: 0.
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            module = ast.parse(text)
+            compile(text, "<version file>", "exec", dont_inherit=True)  # compiled, never run: __future__ placement
+    except (SyntaxError, ValueError):
+        return 0
+    lines: list[int] = []
+    assigned: set[str] = set()
+    for stmt in module.body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            continue
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__" and stmt.level == 0:
+            continue
+        if isinstance(stmt, ast.Assign) and all(isinstance(t, ast.Name) for t in stmt.targets):
+            names, value = [cast(ast.Name, t).id for t in stmt.targets], stmt.value
+        elif (isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None
+              and isinstance(stmt.annotation, (ast.Name, ast.Constant))):
+            names, value = [stmt.target.id], stmt.value
+        else:
+            return 0
+        if not (_literal(value) or (isinstance(value, ast.Name) and value.id in assigned)):
+            return 0
+        assigned.update(names)
+        if "__version__" in names:
+            if not (names == ["__version__"] and isinstance(stmt, ast.Assign) and isinstance(value, ast.Constant)
+                    and isinstance(value.value, str)):
+                return 0
+            lines.append(stmt.lineno)
+    return lines[0] if len(lines) == 1 else 0
+
+
+def _literal(node: ast.expr) -> bool:
+    try:
+        ast.literal_eval(node)
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        return False
+    return True
+
+
+def _closing_paren(code: str, i: int) -> int:
+    depth = 1
+    while i < len(code) and depth:
+        depth += {"(": 1, ")": -1}.get(code[i], 0)
+        i += 1
+    return i
+
+
+def _go_package_level(text: str) -> tuple[str, str]:
+    # Two views of `text`, newlines kept so offsets hold: `code` with comments, raw-string contents and everything
+    # inside braces blanked; `tokens` with the contents of every string and rune blanked as well, so a parenthesis or
+    # a name inside one is not taken for code. Strings and runes are stepped over whole, so a comment marker inside
+    # one is not one.
+    out = list(text)
+    n, i, depth = len(text), 0, 0
+    literals: list[tuple[int, int]] = []
+
+    def blank(a: int, b: int, view: list[str] | None = None) -> None:
+        into = out if view is None else view
+        for k in range(a, min(b, n)):
+            if into[k] != "\n":
+                into[k] = " "
+
+    while i < n:
+        start, c = i, text[i]
+        if text.startswith("//", i):
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+            blank(start, i)
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            blank(start, i)
+        elif c == "`":
+            end = text.find("`", i + 1)
+            i = n if end < 0 else end + 1
+            blank(start + 1, i - 1 if end >= 0 else n)
+            if depth:
+                blank(start, i)
+        elif c in "\"'":
+            i += 1
+            while i < n and text[i] not in (c, "\n"):
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+            literals.append((start + 1, i - 1))
+            if depth:
+                blank(start, i)
+        else:
+            depth = depth + 1 if c == "{" else max(depth - 1, 0) if c == "}" else depth
+            if depth or c == "}":
+                blank(i, i + 1)
+            i += 1
+    tokens = out.copy()
+    for a, b in literals:
+        blank(a, b, tokens)
+    return "".join(out), "".join(tokens)
 # Tokens in the daemon environment never reach git, gh or the checks: remote calls authenticate through the host's
 # own credential store (gh auth login, a git credential helper, an SSH agent) or a trusted wrapper in
 # gh_command / git_command, outside this process.
@@ -50,7 +197,10 @@ _MIN_FOLLOWUPS = 2_000
 _SHRINKABLE = (("evidence", 500), ("summary", 1_000), ("review", 1_000), ("rationale", 500))
 # No CI result for this long while the base has moved past the PR: GitHub may never run CI for it.
 _EMPTY_CHECKS_GRACE = 300.0
+# How often a running repository check looks whether the delivery was stopped.
+_CHECK_POLL_SECONDS = 1.0
 CIResult = Literal["passed", "stale"]
+MergeStep = Literal["merged", "moved", "held"]
 _RUN_ID = re.compile(r"/actions/runs/([0-9]+)")
 # gh run view --log-failed prefixes each line with the job, the step and a timestamp.
 _LOG_PREFIX = re.compile(r"^[^\t\n]*\t[^\t\n]*\t[0-9TZ:.-]+ ?", re.M)
@@ -86,8 +236,6 @@ class DeliveryConfig:
     base_branch: str = "main"
     remote: str = "origin"
     version_file: str = ""
-    version_pattern: str = DEFAULT_VERSION_PATTERN
-    title_template: str = "{title}"
     checks: tuple[tuple[str, ...], ...] = ()
     check_timeout_seconds: float = 1800.0
     require_review: bool = True
@@ -105,9 +253,16 @@ class DeliveryConfig:
     delete_branch: bool = True
     # How a PR for a task from a GitHub Issue names that issue: closes it on merge, only refers to it, or neither.
     issue_link: IssueLink = "refs"
+    # Who calls open_pr, wait_ci and merge; "" leaves it to the sde role (role.toml delivery).
+    driver: Driver | Literal[""] = ""
 
 
 _DELIVERY_KEYS = frozenset(f.name for f in dataclasses.fields(DeliveryConfig)) - {"repo"}
+# Keys that are gone, and what replaced them.
+_REMOVED = {
+    "version_pattern": "version_pattern: the version line is Python __version__ = \"X.Y.Z\" or Go Version = \"X.Y.Z\"",
+    "title_template": "title_template: the PR title is the task title",
+}
 
 
 def _flag(where: str, raw: Mapping[str, Any], key: str, default: bool) -> bool:
@@ -144,7 +299,8 @@ def parse_delivery(where: str, raw: object, *, repo: str) -> DeliveryConfig:
     item = cast(dict[str, Any], raw)
     unknown = sorted(set(item) - _DELIVERY_KEYS)
     if unknown:
-        raise ValueError(f"{where}: unknown key(s) {', '.join(unknown)}")
+        moved = "; ".join(_REMOVED[k] for k in unknown if k in _REMOVED)
+        raise ValueError(f"{where}: unknown key(s) {', '.join(unknown)}" + (f" ({moved})" if moved else ""))
     d = DeliveryConfig()
     open_pr = _flag(where, item, "open_pr", d.open_pr)
     auto_merge = _flag(where, item, "auto_merge", d.auto_merge)
@@ -152,22 +308,7 @@ def parse_delivery(where: str, raw: object, *, repo: str) -> DeliveryConfig:
         raise ValueError(f"{where}: auto_merge needs open_pr = true")
     version_file = str(item.get("version_file", "")).strip()
     if version_file:
-        posix = PurePosixPath(version_file)
-        if posix.is_absolute() or ".." in posix.parts or "\\" in version_file:
-            raise ValueError(f"{where}: version_file must be a path inside the repository, got {version_file!r}")
-        version_file = str(posix)
-    pattern = _text(where, item, "version_pattern", d.version_pattern)
-    try:
-        compiled = re.compile(pattern)
-    except re.error as exc:
-        raise ValueError(f"{where}: version_pattern is not a valid regular expression ({exc})") from None
-    if "version" not in compiled.groupindex:
-        raise ValueError(f"{where}: version_pattern needs a named group (?P<version>...)")
-    title_template = _text(where, item, "title_template", d.title_template)
-    try:
-        title_template.format(title="t", version="0.0.0")
-    except (KeyError, IndexError, ValueError) as exc:
-        raise ValueError(f"{where}: title_template may use only {{title}} and {{version}} ({exc})") from None
+        version_file = check_version_file(where, version_file)
     checks_raw = item.get("checks", [])
     if not isinstance(checks_raw, list):
         raise ValueError(f"{where}: checks must be a list of commands, each a list of strings")
@@ -183,6 +324,9 @@ def parse_delivery(where: str, raw: object, *, repo: str) -> DeliveryConfig:
     issue_link = item.get("issue_link", d.issue_link)
     if not isinstance(issue_link, str) or issue_link not in ISSUE_LINKS:
         raise ValueError(f"{where}: issue_link must be one of {', '.join(ISSUE_LINKS)}, got {issue_link!r}")
+    driver = item.get("driver", d.driver)
+    if driver != d.driver and driver not in DRIVERS:
+        raise ValueError(f"{where}: driver must be one of {', '.join(DRIVERS)}, got {driver!r}")
     return DeliveryConfig(
         repo=repo,
         open_pr=open_pr,
@@ -190,8 +334,6 @@ def parse_delivery(where: str, raw: object, *, repo: str) -> DeliveryConfig:
         base_branch=_text(where, item, "base_branch", d.base_branch),
         remote=_text(where, item, "remote", d.remote),
         version_file=version_file,
-        version_pattern=pattern,
-        title_template=title_template,
         checks=tuple(checks),
         check_timeout_seconds=_seconds(where, item, "check_timeout_seconds", d.check_timeout_seconds),
         require_review=_flag(where, item, "require_review", d.require_review),
@@ -205,7 +347,40 @@ def parse_delivery(where: str, raw: object, *, repo: str) -> DeliveryConfig:
         max_handbacks=_count(where, item, "max_handbacks", d.max_handbacks),
         delete_branch=_flag(where, item, "delete_branch", d.delete_branch),
         issue_link=issue_link,
+        driver=driver,
     )
+
+
+# What a runner node keeps from its own [projects.<p>.delivery]: the remote of its checkout and the programs it runs.
+# The rest of a project's delivery is the control host's: it travels with every Run (autonomous_envelope.delivery).
+NODE_DELIVERY_KEYS = ("remote", "git_command", "gh_command")
+
+
+def delivery_settings(config: DeliveryConfig) -> dict[str, Any]:
+    out = {f.name: getattr(config, f.name) for f in dataclasses.fields(config) if f.name not in NODE_DELIVERY_KEYS}
+    out["checks"] = [list(argv) for argv in config.checks]
+    return out
+
+
+def node_delivery(where: str, settings: Mapping[str, Any], local: DeliveryConfig | None) -> DeliveryConfig:
+    # The host's settings with this node's NODE_DELIVERY_KEYS; validated like the host's table, so a key this node does
+    # not know (a newer host) refuses the Run instead of being dropped.
+    item = {k: v for k, v in settings.items() if k != "repo"}
+    if moved := sorted(set(item) & set(NODE_DELIVERY_KEYS)):
+        raise ValueError(f"{where} sends {', '.join(moved)}, which each node sets for itself")
+    base = local or DeliveryConfig()
+    item.update({k: getattr(base, k) for k in NODE_DELIVERY_KEYS})
+    repo = settings.get("repo", "")
+    if not isinstance(repo, str):
+        raise ValueError(f"{where}: repo must be a string")
+    return parse_delivery(where, item, repo=repo)
+
+
+def policy_keys_set(local: DeliveryConfig) -> list[str]:
+    # Policy keys a node's own table sets that the host's settings replace (logged at node start).
+    d = DeliveryConfig(repo=local.repo)
+    return [f.name for f in dataclasses.fields(local)
+            if f.name not in (*NODE_DELIVERY_KEYS, "repo") and getattr(local, f.name) != getattr(d, f.name)]
 
 
 def _issue_number(raw: object) -> int | None:
@@ -331,6 +506,8 @@ class DeliveryRecord:
     # When the wait for CI on ci_head began (epoch seconds), so a wait resumed after a restart keeps its deadline.
     ci_head: str = ""
     ci_since: float = 0.0
+    # The head whose CI passed; merge refuses any other head.
+    ci_passed_sha: str = ""
     # The one re-run of failed CI jobs a head gets: which head, the failed links it replaced, and what happened.
     ci_rerun_head: str = ""
     ci_rerun_links: list[str] = field(default_factory=_strs)
@@ -351,6 +528,8 @@ class DeliveryRecord:
     transient: bool = False
     # The permission tool that deferred to a person in this attempt.
     approval: str = ""
+    # Who that tool goes to first ("steward" or "person"), from the permission table.
+    approval_ask: str = ""
     # Set with problem when the developer can fix it (a base merge conflict, failing checks): what went wrong.
     handback: dict[str, Any] = field(default_factory=_detail)
     history: list[str] = field(default_factory=_strs)
@@ -538,6 +717,13 @@ def _followup_list(notes: Sequence[str], room: int) -> str:
     return "\n".join([*shown, ending(len(lines) - len(shown))])
 
 
+def _kill_group(proc: subprocess.Popen[str]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        proc.kill()
+
+
 def _tail(text: str, limit: int = _TAIL) -> str:
     text = text.strip()
     return text if len(text) <= limit else "..." + text[-limit:]
@@ -588,7 +774,6 @@ class PRDelivery:
         self._sleep = sleep
         # Wall clock: a CI deadline outlives the process that started the wait.
         self._clock = clock
-        self._pattern = re.compile(config.version_pattern)
 
     @property
     def config(self) -> DeliveryConfig:
@@ -596,6 +781,29 @@ class PRDelivery:
 
     def record(self, work_key: str) -> DeliveryRecord:
         return DeliveryRecord.from_dict(self._store.get(work_key))
+
+    def continue_pr(self, work_key: str, *, branch: str, pr_url: str) -> None:
+        # A task that moved here with its PR open starts its record with that PR, unless it has one already.
+        rec = self.record(work_key)
+        number = pr_url.rstrip("/").rsplit("/", 1)[-1]
+        if rec.pr_number or not number.isdigit():
+            return
+        # Only the PR's identity: nothing has been pushed from here yet, so the state stays as it is.
+        rec.branch, rec.pr_number, rec.pr_url = branch, int(number), pr_url
+        rec.history.append(f"continues PR #{number} of {branch}")
+        self._store.save(work_key, rec.to_dict())
+
+    def open_pr_of(self, work_key: str) -> tuple[str, str] | None:
+        # (branch, URL) of the PR this delivery goes on with: recorded, neither merged nor abandoned.
+        rec = self.record(work_key)
+        if rec.pr_number and rec.pr_url and rec.branch and rec.state not in ("merged", "abandoned"):
+            return rec.branch, rec.pr_url
+        return None
+
+    def add_history(self, work_key: str, line: str) -> None:
+        rec = self.record(work_key)
+        rec.history.append(line)
+        self._store.save(work_key, rec.to_dict())
 
     def record_session(self, work_key: str, *, session_id: str, native_session_id: str, terminal: str) -> None:
         rec = self.record(work_key)
@@ -622,7 +830,8 @@ class PRDelivery:
             gaps.append("the required checks have not passed on the pushed commit")
         return gaps
 
-    def instructions(self) -> str:
+    def instructions(self, *, agent: bool = False) -> str:
+        # agent: the developer session calls the delivery tools itself (driver "agent").
         cfg = self._config
         version = (
             f" and sets the version in {cfg.version_file} from your change_kind; do not edit the version yourself"
@@ -633,10 +842,26 @@ class PRDelivery:
                     "a pull request. Report change_kind and change_rationale for the whole change.")
         merge = ("merges it after the independent review and CI pass" if cfg.auto_merge
                  else "leaves merging to a person")
+        if agent:
+            merging = ("wait_ci waits for CI on the PR head and merge merges it" if cfg.auto_merge
+                       else "this project leaves merging to a person, so you only open the PR")
+            how = (
+                f"## Delivery\nAfter you report done and the review passes, Hibernaut gives you a delivery turn with "
+                f"the hibernaut_delivery tools: open_pr merges the latest {cfg.remote}/{cfg.base_branch} into this "
+                f"branch{version}, runs the repository checks, pushes the branch and opens the pull request; "
+                f"{merging}. Each tool holds its own gates (the passed review, CI on the current head, the "
+                "permission table) and says what stopped it. Until then commit your work; never push, open or merge "
+                "a pull request another way.\n"
+            )
+        else:
+            how = (
+                f"## Delivery\nAfter you report done (and the review passes), Hibernaut merges the latest "
+                f"{cfg.remote}/{cfg.base_branch} into this branch{version}, runs the repository checks, pushes the "
+                f"branch, opens the pull request and {merge}. Commit your work; do not push, open a pull request or "
+                "merge.\n"
+            )
         return (
-            f"## Delivery\nAfter you report done (and the review passes), Hibernaut merges the latest "
-            f"{cfg.remote}/{cfg.base_branch} into this branch{version}, runs the repository checks, pushes the branch, "
-            f"opens the pull request and {merge}. Commit your work; do not push, open a pull request or merge.\n"
+            how +
             "When the task asks you to report back on the pull request (for example the new head and the result), "
             "put that comment in pr_comment instead of the summary: Hibernaut posts it on the pull request once "
             "for each pushed head, after pushing, with the delivery's gh account, replacing {head_sha}, {pr_url}, "
@@ -699,11 +924,33 @@ class PRDelivery:
     ) -> bool:
         # True once this attempt passed the open_pr gate; rec.state then says whether a PR is open or merged.
         cfg = self._config
+        if not self.open_pr(req, rec, permissions=permissions, approved=approved, is_interrupted=is_interrupted):
+            return False
+        if rec.state != "pr_open":
+            return True
+        if not cfg.auto_merge:
+            rec.notes.append("not merged: this project does not authorize merging (delivery.auto_merge = false)")
+            return True
+        self._merge(req, rec, permissions, approved, is_interrupted)
+        return True
+
+    # --- delivery tools: each step holds its own gates, so it is safe whoever calls it and in whatever order ---
+
+    def open_pr(
+        self, req: DeliveryRequest, rec: DeliveryRecord, *, permissions: PermissionPort,
+        approved: frozenset[str] = frozenset(), is_interrupted: Callable[[], bool] = _never, exact: bool = False,
+        vet: Callable[[str, str], str] | None = None,
+    ) -> bool:
+        # Merges the latest base in, sets the version, runs the checks, pushes without force, opens or reuses the PR
+        # and confirms GitHub reports the pushed head. Gate: the permission table's tier for delivery.open_pr. False
+        # when the gate stops it; rec says why. exact: push the commit the checks ran on, refusing when the branch
+        # moved meanwhile (a developer session can commit while the checks run). vet(base_sha, commit): what it has
+        # beyond the passed review, "" when nothing; anything stops the push.
         if req.change_kind not in BUMP_FOR_KIND:
             raise _Problem(f"unknown change kind {req.change_kind!r} (expected {', '.join(CHANGE_KINDS)})",
                            "准备交付时无法识别改动类型")
         rec.change_kind, rec.bump = req.change_kind, BUMP_FOR_KIND[req.change_kind]
-        if not cfg.open_pr:
+        if not self._config.open_pr:
             rec.notes.append("not pushed: this project does not authorize opening pull requests "
                              "(delivery.open_pr = false)")
             return False
@@ -717,16 +964,186 @@ class PRDelivery:
                 raise _Problem("worktree HEAD changed while waiting for the PR", "等待 PR 时工作区提交已变化")
         else:
             rec.wait_id, rec.base_moves = "", 0
+            self._refuse_closed(req, rec)
             self._prepare(req, rec, is_interrupted)
-            self._push(req, rec)
+            self._push(req, rec, is_interrupted, exact=exact, vet=vet)
             self._open_pr(req, rec)
         self._confirm(req, rec)
-        if rec.state != "pr_open":
-            return True
+        return True
+
+    def wait_ci(
+        self, req: DeliveryRequest, rec: DeliveryRecord, *, is_interrupted: Callable[[], bool] = _never
+    ) -> CIResult:
+        # Waits for the CI of the PR's head: "passed" (recorded in ci_passed_sha, which merge requires) or "stale"
+        # (the PR must be brought up to its base first). A failure goes back to the developer, a wait that needs a
+        # GitHub event raises DeliveryWaiting, a timeout is a problem to approve.
+        # A pass counts only for the head GitHub was confirmed to show (open_pr's last step).
+        if not rec.head_sha or rec.verified_sha != rec.head_sha:
+            rec.ci_passed_sha = ""
+            raise _Problem(f"PR #{rec.pr_number} is not confirmed at {rec.head_sha[:12] or '(no head)'}; open_pr first",
+                           "等待 CI 前，PR 的提交还没有核对")
+        return self._ci(req, rec, is_interrupted)
+
+    def _ci(self, req: DeliveryRequest, rec: DeliveryRecord, is_interrupted: Callable[[], bool]) -> CIResult:
+        # wait_ci without its precondition, for the delivery's own loop, which confirms the head right before. A pass
+        # counts only until the next wait: a later failure on the same head withdraws it.
+        rec.ci_passed_sha = ""
+        ci = self._wait_for_ci(req, rec, req.workdir, is_interrupted)
+        if ci == "passed":
+            rec.ci_passed_sha = rec.head_sha
+        return ci
+
+    def merge(
+        self, req: DeliveryRequest, rec: DeliveryRecord, *, permissions: PermissionPort,
+        approved: frozenset[str] = frozenset(),
+    ) -> MergeStep:
+        # Merges the PR at its recorded head. Gates, all checked here: a passing independent review (require_review),
+        # the permission table's tier for delivery.merge, CI passed on this very head, and GitHub's own review
+        # decision. "held": a gate stopped it (rec says which); "moved": the base moved or conflicts, so the PR must
+        # be brought up to date (open_pr) and its CI waited for again.
+        cfg, cwd = self._config, req.workdir
         if not cfg.auto_merge:
-            rec.notes.append("not merged: this project does not authorize merging (delivery.auto_merge = false)")
-            return True
-        self._merge(req, rec, permissions, approved, is_interrupted)
+            self._hold(rec, "other", "this project does not authorize merging (delivery.auto_merge = false)")
+            return "held"
+        if not self._merge_gates(req, rec, permissions, approved):
+            return "held"
+        if not rec.head_sha or rec.ci_passed_sha != rec.head_sha or rec.verified_sha != rec.head_sha:
+            self._hold(rec, "ci", f"merging needs CI passed on the PR head {rec.head_sha[:12] or '(none)'}")
+            return "held"
+        if rec.review_decision in ("REVIEW_REQUIRED", "CHANGES_REQUESTED"):
+            if not rec.wait_id:
+                # Nothing would wake a wait for GitHub's review: stop here instead of asking GitHub to merge.
+                self._hold(rec, "other", f"PR #{rec.pr_number} review: {rec.review_decision}")
+                return "held"
+            remaining = self._deadline(req, rec) - self._clock()
+            reason = f"PR #{rec.pr_number} review: {rec.review_decision}"
+            if remaining <= 0:
+                rec.ci_since = 0.0
+                raise _Problem(reason, "等待合并时，GitHub 评审未在规定时间内通过")
+            raise DeliveryWaiting(rec.wait_id, remaining, reason)
+        with self._repo_lock(cwd):
+            base_sha = self._fetch_base(cwd)
+            if base_sha != rec.base_sha and bool(cfg.version_file) and self._version_at(cwd, base_sha) != rec.base_version:
+                return "moved"
+            method = f"--{cfg.merge_method}"
+            merged = self._gh(cwd, "pr", "merge", str(rec.pr_number), method, "--match-head-commit",
+                              rec.head_sha, check=False)
+            refusal = merged.stderr or merged.stdout
+            if merged.returncode != 0 and (_CONFLICT_REFUSAL.search(refusal) or (
+                    _NOT_MERGEABLE.search(refusal) and self._conflicting(cwd, rec.pr_number))):
+                # The base moved into a conflict after CI passed; GitHub's mergeability was not known yet.
+                rec.history.append(f"PR #{rec.pr_number} could not be merged into {cfg.remote}/"
+                                   f"{cfg.base_branch}; merging {cfg.remote}/{cfg.base_branch} again")
+                return "moved"
+            if merged.returncode != 0:
+                raise _remote_problem("gh pr merge failed", merged)
+            view = self._gh(cwd, "pr", "view", str(rec.pr_number), "--json", "state,mergeCommit")
+            try:
+                data = cast(dict[str, Any], json.loads(view.stdout))
+            except (json.JSONDecodeError, TypeError):
+                raise _Problem(f"gh pr view returned no JSON: {_tail(view.stdout, 300)}",
+                               "核对 PR 时无法读取 GitHub 返回的状态") from None
+            if data.get("state") != "MERGED":
+                raise _Problem(f"PR #{rec.pr_number} is {data.get('state')} after merging",
+                               "请求合并后，GitHub 尚未确认 PR 已合并")
+            rec.state, rec.merge_sha = "merged", self._merge_oid(data)
+            rec.verified_sha = rec.pushed_sha
+            rec.history.append(f"PR #{rec.pr_number} merged as {rec.merge_sha[:12]}")
+            return "merged"
+
+    def run_tool(
+        self,
+        name: str,
+        req: DeliveryRequest,
+        *,
+        permissions: PermissionPort,
+        approved: frozenset[str] = frozenset(),
+        is_interrupted: Callable[[], bool] = _never,
+        should_detach: Callable[[], bool] = _never,
+        vet: Callable[[str, str], str] | None = None,
+    ) -> tuple[ToolStatus, DeliveryWaiting | None]:
+        # One delivery tool called by the developer session (driver "agent"), with deliver()'s bookkeeping: the record
+        # is loaded and saved around the call, a problem is recorded on it, and a wait comes back instead of blocking.
+        # The gates are the tools' own; wait_ci also passes the merge gates first, as the code order asks for the
+        # merge approval before waiting for CI.
+        if name not in DELIVERY_TOOLS:
+            raise ValueError(f"unknown delivery tool {name!r} (expected {', '.join(DELIVERY_TOOLS)})")
+        rec = self.record(req.work_key)
+        if rec.state == "abandoned":
+            rec = DeliveryRecord(history=rec.history)
+
+        def stop() -> bool:
+            if should_detach():
+                raise DeliveryDetached("delivery stopped at a checkpoint: the process is stopping")
+            return is_interrupted()
+
+        rec.notes, rec.problem, rec.approval, rec.handback = [], "", "", {}
+        rec.merge_hold, rec.merge_hold_detail = "", ""
+        rec.problem_summary, rec.transient = "", False
+        status: ToolStatus = "done"
+        already = rec.state == "merged"
+        try:
+            # A stop that came before the call holds even for a step (merge) that never looks at it.
+            self._checkpoint(stop)
+            if already:
+                rec.notes.append("already merged; nothing to do")
+                status = "merged"
+            elif name == "open_pr":
+                rec.comment = ""
+                rec.attempts += 1
+                if not self.open_pr(req, rec, permissions=permissions, approved=approved, is_interrupted=stop,
+                                    exact=True, vet=vet):
+                    status = "held"
+                else:
+                    self._post_comment(req, rec, should_detach)
+                    status = "merged" if rec.state == "merged" else "done"
+            elif name == "wait_ci":
+                if not self._config.auto_merge:
+                    self._hold(rec, "other", "this project does not authorize merging (delivery.auto_merge = false), "
+                                             "so there is no CI to wait for")
+                    status = "held"
+                elif not self._merge_gates(req, rec, permissions, approved):
+                    status = "held"
+                elif self._ahead_of_pr(req, rec):
+                    status = "moved"
+                else:
+                    if rec.state == "pr_open" and rec.head_sha and rec.verified_sha == rec.head_sha:
+                        # GitHub must still show the head, and the wait be registered for this session.
+                        self._confirm(req, rec)
+                    status = self.wait_ci(req, rec, is_interrupted=stop)
+            elif self._ahead_of_pr(req, rec):
+                status = "moved"
+            else:
+                status = self.merge(req, rec, permissions=permissions, approved=approved)
+            if status == "merged" and not already:
+                self._delete_remote_branch(req, rec)
+            if status in ("merged", "held"):
+                # Nothing waits any more: a later PR event must not wake this session.
+                rec.wait_id = ""
+        except DeliveryWaiting as wait:
+            return "waiting", wait
+        except _Problem as exc:
+            rec.wait_id = ""
+            rec.problem, rec.problem_summary = str(exc), exc.summary
+            rec.transient = isinstance(exc, _TransientRemoteError)
+            if isinstance(exc, _Handback):
+                rec.handback = exc.detail
+            status = "problem"
+        finally:
+            self._store.save(req.work_key, rec.to_dict())
+        return status, None
+
+    def _local_head(self, req: DeliveryRequest) -> str:
+        return self._git(req.workdir, "rev-parse", "HEAD").stdout.strip()
+
+    def _ahead_of_pr(self, req: DeliveryRequest, rec: DeliveryRecord) -> bool:
+        # The branch gained commits after the PR was pushed: CI and a merge of the PR would be for the older head.
+        if rec.state != "pr_open" or not rec.head_sha:
+            return False
+        head = self._local_head(req)
+        if head == rec.head_sha:
+            return False
+        rec.notes.append(f"the branch is at {head[:12]}, past the PR head {rec.head_sha[:12]}; open_pr publishes it")
         return True
 
     def outcome(self, rec: DeliveryRecord) -> DeliveryOutcome:
@@ -752,17 +1169,16 @@ class PRDelivery:
         self, tool: str, req: DeliveryRequest, rec: DeliveryRecord, permissions: PermissionPort,
         approved: frozenset[str],
     ) -> bool:
-        if tool in approved:
-            return True
         cfg = self._config
         decision = permissions.check(tool, {
             "repo": cfg.repo, "remote": cfg.remote, "base": cfg.base_branch, "work_key": req.work_key,
             "workdir": str(req.workdir), "branch": rec.branch, "pr": rec.pr_url, "review": req.review,
         })
-        if decision.action == "allow":
+        # An approval answers a wait, never a block: a gate tightened since then still holds.
+        if decision.action == "allow" or (decision.action == "defer" and tool in approved):
             return True
         if decision.action == "defer":
-            rec.approval = tool
+            rec.approval, rec.approval_ask = tool, decision.ask
             rec.problem_summary = "合并 PR 需要你的授权" if tool == MERGE_TOOL else "推送分支并创建 PR 需要你的授权"
             rec.problem = f"{tool} needs approval: {decision.reason}"
             return False
@@ -833,8 +1249,8 @@ class PRDelivery:
     def same_but_version(self, before: str, after: str) -> bool:
         # Whether a version file's two texts differ in the version alone, as the delivery step leaves it.
         def rest(text: str) -> tuple[str, str] | None:
-            m = self._pattern.search(text)
-            return (text[:m.start("version")], text[m.end("version"):]) if m is not None else None
+            found = version_declarations(text, self._config.version_file)
+            return (text[:found[0].start("version")], text[found[0].end("version"):]) if len(found) == 1 else None
 
         return rest(before) is not None and rest(before) == rest(after)
 
@@ -895,6 +1311,29 @@ class PRDelivery:
              "commits": commits},
         )
 
+    def _version_path(self, cwd: Path) -> Path:
+        # The task's worktree is the agent's to shape: a version file that is a link, or leads out of the worktree,
+        # would have the bump write somewhere else.
+        vf = self._config.version_file
+        path = cwd / vf
+        if path.is_symlink() or not path.resolve().is_relative_to(cwd.resolve()):
+            raise _Problem(f"{vf} in the worktree is a link or lies outside it; the version is not set through it",
+                           "设置交付版本时版本文件不是工作区里的普通文件")
+        return path
+
+    def _write_version_file(self, cwd: Path, text: str) -> None:
+        # A new file renamed over the old one: a hard link to the old one, elsewhere, keeps its content.
+        path = self._version_path(cwd)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.chmod(tmp, path.stat().st_mode & 0o7777)
+            os.replace(tmp, path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+
     def _resolve_version_conflict(self, cwd: Path) -> bool:
         # Only the version line conflicts (another PR set it first): keep the base's side of the conflicting hunks
         # and every other edit; the bump below is recomputed from the base's version.
@@ -911,15 +1350,19 @@ class PRDelivery:
             merged = self._git(cwd, "merge-file", "-p", "--theirs", *stages, check=False)
             if merged.returncode != 0:
                 return False
-        (cwd / vf).write_text(merged.stdout, encoding="utf-8")
+        self._write_version_file(cwd, merged.stdout)
         self._git(cwd, "add", "--", vf)
         self._git(cwd, "commit", "--no-edit", "--quiet")
         return True
 
     def _read_version(self, text: str, where: str) -> tuple[str, re.Match[str]]:
-        m = self._pattern.search(text)
+        found = version_declarations(text, self._config.version_file)
+        if len(found) > 1:
+            raise _Problem(f"more than one version line in {where}: {', '.join(m.group('quoted') for m in found)}",
+                           "设置交付版本时发现不止一个版本号")
+        m = found[0] if found else None
         if m is None:
-            raise _Problem(f"no version matching version_pattern in {where}",
+            raise _Problem(f"no version line (__version__ = \"X.Y.Z\" or Version = \"X.Y.Z\") in {where}",
                            "设置交付版本时找不到匹配的版本号")
         version = m.group("version")
         if _SEMVER.fullmatch(version) is None:
@@ -943,7 +1386,7 @@ class PRDelivery:
         bump = BUMP_FOR_KIND[req.change_kind]
         base_version = self._version_at(cwd, base_sha)
         target = bump_version(base_version, bump)
-        path = cwd / cfg.version_file
+        path = self._version_path(cwd)
         try:
             text = path.read_text(encoding="utf-8")
         except OSError as exc:
@@ -951,7 +1394,7 @@ class PRDelivery:
                            "设置交付版本时无法读取工作区的版本文件") from None
         current, m = self._read_version(text, f"{cfg.version_file} on {rec.branch}")
         if current != target:
-            path.write_text(text[: m.start("version")] + target + text[m.end("version"):], encoding="utf-8")
+            self._write_version_file(cwd, text[: m.start("version")] + target + text[m.end("version"):])
             self._git(cwd, "add", "--", cfg.version_file)
             self._git(cwd, "commit", "--quiet", "-m",
                       f"Set version {target} ({bump} for {req.change_kind}, from {base_version})")
@@ -968,14 +1411,12 @@ class PRDelivery:
         for argv in cfg.checks:
             self._checkpoint(is_interrupted)
             try:
-                proc = subprocess.run(list(argv), cwd=cwd, env=self._env, capture_output=True, text=True,
-                                      timeout=cfg.check_timeout_seconds, check=False)
-                code, output = proc.returncode, proc.stdout + proc.stderr
+                code, output = self._check(list(argv), cwd, is_interrupted)
             except FileNotFoundError:
                 code, output = 127, f"{argv[0]}: command not found"
-            except subprocess.TimeoutExpired:
-                code, output = 124, f"timed out after {cfg.check_timeout_seconds:g}s"
             results.append({"command": shlex.join(argv), "exit_code": code, "output": _tail(output)})
+        # A stop that came while the last check ran ends the delivery here, not after a push.
+        self._checkpoint(is_interrupted)
         rec.checks, rec.checked_sha = results, rec.head_sha
         failed = [r for r in results if r["exit_code"] != 0]
         if failed:
@@ -987,24 +1428,57 @@ class PRDelivery:
             raise _Handback(message, {"kind": "checks", "base": label, "base_sha": rec.base_sha,
                                       "branch": rec.branch, "head": rec.head_sha, "failed": detail})
 
+    def _check(self, argv: list[str], cwd: Path, is_interrupted: Callable[[], bool]) -> tuple[int, str]:
+        # A check is stopped as soon as the delivery is (a new event, the Run's time limit), not after it finishes:
+        # a full test run can take many minutes. Its own process group, so test workers it started go with it.
+        limit = self._config.check_timeout_seconds
+        deadline = time.monotonic() + limit
+        with subprocess.Popen(argv, cwd=cwd, env=self._env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, errors="replace", start_new_session=True) as proc:
+            finished = False
+            try:
+                while True:
+                    try:
+                        out, err = proc.communicate(timeout=max(0.0, min(_CHECK_POLL_SECONDS,
+                                                                        deadline - time.monotonic())))
+                        finished = True
+                        return proc.returncode, out + err
+                    except subprocess.TimeoutExpired:
+                        self._checkpoint(is_interrupted)
+                        if time.monotonic() >= deadline:
+                            return 124, f"timed out after {limit:g}s"
+            finally:
+                if not finished:
+                    _kill_group(proc)
+
     # --- push and PR ---
 
-    def _push(self, req: DeliveryRequest, rec: DeliveryRecord) -> None:
+    def _push(
+        self, req: DeliveryRequest, rec: DeliveryRecord, is_interrupted: Callable[[], bool] = _never, *,
+        exact: bool = False, vet: Callable[[str, str], str] | None = None,
+    ) -> None:
         cfg, cwd = self._config, req.workdir
+        if exact and self._local_head(req) != rec.head_sha:
+            raise _Problem(f"the branch moved from {rec.head_sha[:12]} while the checks ran; nothing was pushed",
+                           "检查运行期间分支有了新提交，未推送")
+        unseen = vet(rec.base_sha, rec.head_sha) if vet is not None else ""
+        if unseen:
+            raise _Problem(f"the branch has changes the passed review has not seen ({unseen}); nothing was pushed",
+                           "分支上有评审没看过的改动，未推送")
         listed = self._git(cwd, "ls-remote", cfg.remote, f"refs/heads/{rec.branch}").stdout.split()
+        # The last moment a stop can still keep the branch off the remote, or a PR from being opened for it.
+        self._checkpoint(is_interrupted)
         if (listed[0] if listed else "") != rec.head_sha:
             # Never forced: a branch that gained commits elsewhere is reported instead of overwritten.
-            proc = self._git(cwd, "push", "--quiet", cfg.remote, f"HEAD:refs/heads/{rec.branch}", check=False)
+            source = rec.head_sha if exact else "HEAD"
+            proc = self._git(cwd, "push", "--quiet", cfg.remote, f"{source}:refs/heads/{rec.branch}", check=False)
             if proc.returncode != 0:
                 raise _remote_problem(f"push of {rec.branch} to {cfg.remote} was rejected", proc)
         rec.pushed_sha = rec.head_sha
         self._store.save(req.work_key, rec.to_dict())
 
-    def _title(self, req: DeliveryRequest, rec: DeliveryRecord) -> str:
-        title = " ".join(req.title.split())[:120] or f"Task {req.work_key}"
-        if rec.version and rec.version != rec.base_version:
-            return self._config.title_template.format(title=title, version=rec.version)
-        return title
+    def _title(self, req: DeliveryRequest) -> str:
+        return " ".join(req.title.split())[:120] or f"Task {req.work_key}"
 
     def _issue_line(self, issue: str) -> str:
         # GitHub closes the issue on merge for "Closes", and only links it for "Refs".
@@ -1089,6 +1563,25 @@ class PRDelivery:
         # Checked before preparing: once the pushed head is merged, merging the base back in would bump again.
         return self._adopt_merged(rec, self._list_prs(req.workdir, rec.branch), rec.pushed_sha)
 
+    def _refuse_closed(self, req: DeliveryRequest, rec: DeliveryRecord) -> None:
+        # Before anything is pushed: the branch may carry another PR too, which a push would change.
+        if not rec.pr_number or rec.state == "merged":
+            return
+        view = self._gh(req.workdir, "pr", "view", str(rec.pr_number), "--json", "state")
+        try:
+            state = cast(dict[str, Any], json.loads(view.stdout)).get("state")
+        except (json.JSONDecodeError, TypeError, AttributeError):
+            state = None
+        if state == "CLOSED":
+            raise self._closed(rec)
+
+    @staticmethod
+    def _closed(rec: DeliveryRecord) -> _Problem:
+        # A person closed this delivery's PR without merging it; another one on the branch is not ours to change.
+        return _Problem(f"PR #{rec.pr_number} of {rec.branch} was closed without merging, so no new PR was opened; "
+                        "reopen it and approve to retry, or abandon the delivery",
+                        f"本任务的 PR #{rec.pr_number} 已被关闭，没有再开新 PR")
+
     def _open_pr(self, req: DeliveryRequest, rec: DeliveryRecord) -> None:
         cwd = req.workdir
         if req.session_id and self._config.auto_merge:
@@ -1102,14 +1595,22 @@ class PRDelivery:
         prs = self._list_prs(cwd, rec.branch)
         if self._adopt_merged(rec, prs, rec.head_sha):
             return
-        title, body = self._title(req, rec), self._body(req, rec)
+        body = self._body(req, rec)
+        recorded = next((p for p in prs if rec.pr_number and int(p["number"]) == rec.pr_number), None)
+        if recorded is not None and recorded.get("state") == "CLOSED":
+            raise self._closed(rec)
         existing = next((p for p in prs if p.get("state") == "OPEN"), None)
         if existing is not None:
+            found = rec.pr_number != int(existing["number"])
             rec.pr_number, rec.pr_url = int(existing["number"]), str(existing["url"])
             rec.state = "pr_open"
             self._store.save(req.work_key, rec.to_dict())
-            self._gh(cwd, "pr", "edit", str(rec.pr_number), "--title", title, "--body", body)
+            # The PR keeps its title: a later task on its branch (the next message of the same work) is not its name.
+            self._gh(cwd, "pr", "edit", str(rec.pr_number), "--body", body)
+            if found:
+                rec.history.append(f"PR #{rec.pr_number} updated")
             return
+        title = self._title(req)
         proc = self._gh(cwd, "pr", "create", "--base", self._config.base_branch, "--head", rec.branch,
                         "--title", title, "--body", body)
         url = next((line.strip() for line in reversed(proc.stdout.splitlines()) if line.strip()), "")
@@ -1157,64 +1658,36 @@ class PRDelivery:
 
     # --- merge ---
 
+    def _merge_gates(
+        self, req: DeliveryRequest, rec: DeliveryRecord, permissions: PermissionPort, approved: frozenset[str]
+    ) -> bool:
+        if self._config.require_review and req.review != "pass":
+            self._hold(rec, "review", f"merging needs a passing independent review (review={req.review})")
+            return False
+        return self._gate(MERGE_TOOL, req, rec, permissions, approved)
+
     def _merge(
         self, req: DeliveryRequest, rec: DeliveryRecord, permissions: PermissionPort, approved: frozenset[str],
         is_interrupted: Callable[[], bool],
     ) -> None:
+        # The delivery step's own order of the tools: the merge gates before any wait (an approval is asked for
+        # first), then CI and merge until the PR is merged or the base keeps moving.
         cfg, cwd = self._config, req.workdir
-        if cfg.require_review and req.review != "pass":
-            self._hold(rec, "review", f"merging needs a passing independent review (review={req.review})")
-            return
-        if not self._gate(MERGE_TOOL, req, rec, permissions, approved):
+        if not self._merge_gates(req, rec, permissions, approved):
             return
         while rec.base_moves < _MAX_MAIN_MOVES:
-            ci = self._wait_for_ci(req, rec, cwd, is_interrupted)
-            if rec.wait_id and ci == "passed" and rec.review_decision in ("REVIEW_REQUIRED", "CHANGES_REQUESTED"):
-                remaining = self._deadline(req, rec) - self._clock()
-                reason = f"PR #{rec.pr_number} review: {rec.review_decision}"
-                if remaining <= 0:
-                    rec.ci_since = 0.0
-                    raise _Problem(reason, "等待合并时，GitHub 评审未在规定时间内通过")
-                raise DeliveryWaiting(rec.wait_id, remaining, reason)
-            with self._repo_lock(cwd):
-                base_sha = self._fetch_base(cwd)
-                moved = ci == "stale" or (
-                    base_sha != rec.base_sha and bool(cfg.version_file)
-                    and self._version_at(cwd, base_sha) != rec.base_version
-                )
-                if not moved:
-                    method = f"--{cfg.merge_method}"
-                    merged = self._gh(cwd, "pr", "merge", str(rec.pr_number), method, "--match-head-commit",
-                                      rec.head_sha, check=False)
-                    refusal = merged.stderr or merged.stdout
-                    if merged.returncode != 0 and (_CONFLICT_REFUSAL.search(refusal) or (
-                            _NOT_MERGEABLE.search(refusal) and self._conflicting(cwd, rec.pr_number))):
-                        # The base moved into a conflict after CI passed; GitHub's mergeability was not known yet.
-                        moved = True
-                        rec.history.append(f"PR #{rec.pr_number} could not be merged into {cfg.remote}/"
-                                           f"{cfg.base_branch}; merging {cfg.remote}/{cfg.base_branch} again")
-                    elif merged.returncode != 0:
-                        raise _remote_problem("gh pr merge failed", merged)
-                if not moved:
-                    view = self._gh(cwd, "pr", "view", str(rec.pr_number), "--json", "state,mergeCommit")
-                    try:
-                        data = cast(dict[str, Any], json.loads(view.stdout))
-                    except (json.JSONDecodeError, TypeError):
-                        raise _Problem(f"gh pr view returned no JSON: {_tail(view.stdout, 300)}",
-                                       "核对 PR 时无法读取 GitHub 返回的状态") from None
-                    if data.get("state") != "MERGED":
-                        raise _Problem(f"PR #{rec.pr_number} is {data.get('state')} after merging",
-                                       "请求合并后，GitHub 尚未确认 PR 已合并")
-                    rec.state, rec.merge_sha = "merged", self._merge_oid(data)
-                    rec.verified_sha = rec.pushed_sha
-                    rec.history.append(f"PR #{rec.pr_number} merged as {rec.merge_sha[:12]}")
+            if self._ci(req, rec, is_interrupted) == "passed":
+                if self.merge(req, rec, permissions=permissions, approved=approved) != "moved":
                     return
+            else:
+                with self._repo_lock(cwd):
+                    self._fetch_base(cwd)
             # The base's version changed after this PR computed its own (a concurrent PR merged first), or the PR
             # conflicts with the base: GitHub will not run CI for it or refused the merge. A conflict that git cannot
             # resolve here goes back to the developer as a hand-back.
             rec.base_moves += 1
             self._prepare(req, rec, is_interrupted)
-            self._push(req, rec)
+            self._push(req, rec, is_interrupted)
             self._open_pr(req, rec)
             self._confirm(req, rec)
             if rec.state == "merged":

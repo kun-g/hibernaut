@@ -43,6 +43,8 @@ def write_log(**extra):
         "launcher": os.environ.get("FAKE_LAUNCHER"),
         "config_dir": os.environ.get("CLAUDE_CONFIG_DIR"),
         "mark": os.environ.get("FAKE_MARK"),
+        # What Claude Code would load as the project's instructions from the directory it starts in.
+        "agents_md": Path("AGENTS.md").read_text(encoding="utf-8") if Path("AGENTS.md").is_file() else None,
         **extra,
     }
     # One write on an O_APPEND descriptor: fakes running side by side never interleave inside a record.
@@ -126,6 +128,23 @@ def call_memory(step, server=None):
     return server
 
 
+def call_delivery(step, key="delivery"):
+    # A step's "delivery" calls (before its work) and "delivery_after" calls (after it) go to the SDE's delivery
+    # server, as the developer of a delivery turn calls open_pr, wait_ci and merge; the answers go to the log.
+    if not isinstance(step, dict) or key not in step:
+        return
+    permitted = [t for t in allowed.split(",") if t.startswith("mcp__hibernaut_delivery__")]
+    config = json.loads(argv[argv.index("--mcp-config") + 1]) if "--mcp-config" in argv else {"mcpServers": {}}
+    if "hibernaut_delivery" not in config["mcpServers"]:
+        write_log(delivery=None, delivery_permitted=permitted)
+        return
+    server = Handoff("hibernaut_delivery")
+    answers = [server.call(tool, {}) for tool in step[key]]
+    server.proc.stdin.close()
+    server.proc.wait()
+    write_log(delivery=answers, delivery_tools=sorted(server.tools), delivery_permitted=permitted)
+
+
 class Handoff:
     # Talks to the stdio MCP server named in --mcp-config the way Claude Code does: one JSON-RPC message per line.
     def __init__(self, name="hibernaut_handoff"):
@@ -203,6 +222,7 @@ def run_interactive():
         write_log(session_id=sid, turn=turns, instruction=instruction, handoff_tools=sorted(handoff.tools))
         # One server for the life of the session, as in Claude Code.
         memory = call_memory(step, memory)
+        call_delivery(step)
         if isinstance(step, dict) and (step.get("exit") or step.get("error")):
             sys.exit(3)
         if isinstance(step, dict) and step.get("hang"):
@@ -216,6 +236,7 @@ def run_interactive():
         else:
             step = step or {}
             apply_work(step)
+            call_delivery(step, "delivery_after")
             output = step.get("output", {"status": "done", "summary": "implemented", "test_evidence": "red: 1 failed; green: 1 passed", "change_kind": "fix", "change_rationale": "corrects the behaviour under test"})
         if HANDOFF_TOOLS[1] in permitted:
             failed, text = handoff.call("submit_result", {"turn": turn, **output})
@@ -292,7 +313,9 @@ elif role == "steward":
 else:
     step = step or {}
     call_memory(step)
+    call_delivery(step)
     apply_work(step)
+    call_delivery(step, "delivery_after")
     output = step.get("output", {"status": "done", "summary": "implemented", "test_evidence": "red: 1 failed; green: 1 passed", "change_kind": "fix", "change_rationale": "corrects the behaviour under test"})
 if isinstance(step, dict) and step.get("error"):
     emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": step["error"], "session_id": session_id})

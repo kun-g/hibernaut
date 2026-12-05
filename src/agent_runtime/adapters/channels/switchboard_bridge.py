@@ -23,7 +23,7 @@ from agent_runtime.core.models import (
     delivery_chat_reply,
 )
 from agent_runtime.core.ports import ChannelPort
-from agent_runtime.engine.handler import ApprovalRefused
+from agent_runtime.engine.handler import ApprovalRefused, IntakeRefused
 
 SWITCHBOARD_SOURCE_PREFIX = "sb:"
 
@@ -79,7 +79,7 @@ _BLOCKER_REPLIES = {
     "return_withheld": "任务结果未能返回，请在 hb 查看这次转交。",
     "forward_refused": "任务转交被拒绝，请在 hb 查看转交权限。",
 }
-_BLOCKED_STATUSES = frozenset({"failed", "stopped", "refused"})
+_BLOCKED_STATUSES = frozenset({"failed", "stopped", "refused", "needs_person"})
 
 
 class IngestSink(Protocol):
@@ -212,8 +212,8 @@ class SwitchboardInboundBridge:
                 correlation_key=event.correlation_key,
                 decided_by=decided_by(event),
             )
-        except ApprovalRefused as exc:
-            # Acked, like a stranger's message: delivering it again decides nothing either.
+        except (ApprovalRefused, IntakeRefused) as exc:
+            # Acked, like a stranger's message: delivering it again decides or places nothing either.
             print(f"[hibernaut] [switchboard] {event.event_id} ({event.event_type}) from {event.actor or 'nobody'} "
                   f"dropped: {exc}", file=sys.stderr, flush=True)
             return "acked"

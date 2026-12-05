@@ -336,7 +336,7 @@ function renderActiveRuns(snap) {
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
         <div class="run-title">${esc(r.title)}</div>
         <div class="pill-row" style="flex-shrink:0;">
-          ${statusPill(r.phase)}
+          ${r.login_blocked ? '<span class="pill red">Claude 登录受阻</span>' : statusPill(r.phase)}
           ${r.stage ? statusPill(r.stage) : ""}
         </div>
       </div>
@@ -361,8 +361,9 @@ function renderActiveRuns(snap) {
 function renderAttention(snap) {
   const suspended = (snap.hb.suspended_sessions || []).filter(s => !s.also_open_run);
   const failedEvents = (snap.hb.events || []).filter(e => e.status === "failed");
+  const blockedRuns = (snap.hb.active_runs || []).filter(r => r.login_blocked);
   const pendingEvents = (snap.hb.events || []).filter(e => e.status === "pending");
-  const total = suspended.length + failedEvents.length + pendingEvents.length;
+  const total = suspended.length + failedEvents.length + pendingEvents.length + blockedRuns.length;
 
   const sec = document.getElementById("attentionSection");
   if (!total) {
@@ -373,11 +374,16 @@ function renderAttention(snap) {
   document.getElementById("attentionCount").textContent = total;
 
   const cards = [];
+  for (const r of blockedRuns) {
+    cards.push(`<div class="attn-card"><b>Claude 登录受阻</b>
+      <div>${esc(r.title)}</div><div class="mono">${esc(r.inbox_id)} · ${esc(r.branch || r.session_id)}</div>
+      <div>请重新登录后继续，或由获准的开发角色接续。</div></div>`);
+  }
   for (const s of suspended) {
     cards.push(`
       <div class="attn-card">
         <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;">
-          <b style="color:#fde68a;">⏸ 挂起等待审批 / 回复</b>
+          <b style="color:#fde68a;">⏸ ${esc(s.wait_label || "挂起等待审批 / 回复")}</b>
           <span class="mono" style="font-size:11px;color:var(--text-dim);">${fmtAgo(s.updated_at)}</span>
         </div>
         <div style="font-weight:500;">${esc(s.title)}</div>
@@ -446,7 +452,8 @@ function renderEventDetailRow(e, colSpan) {
           ? `<span class="pill blue">直接绑定 session_id</span>`
           : `<span class="pill purple">按 correlation_key 关联</span>`;
         const runTag = s.has_open_run && s.open_run
-          ? `<span class="pill cyan">● 运行中: ${esc(s.open_run.phase)}${s.open_run.stage ? " / " + esc(s.open_run.stage) : ""} (${fmtDurSec(s.open_run.elapsed_s)})</span>`
+          ? (s.open_run.login_blocked ? '<span class="pill red">Claude 登录受阻</span>'
+            : `<span class="pill cyan">● 运行中: ${esc(s.open_run.phase)}${s.open_run.stage ? " / " + esc(s.open_run.stage) : ""} (${fmtDurSec(s.open_run.elapsed_s)})</span>`)
           : "";
         const inspectBtn = s.has_open_run
           ? `<button type="button" onclick="event.stopPropagation(); openRunDetail('${esc(s.session_id)}');">查看运行详情</button>`

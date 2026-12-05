@@ -159,6 +159,29 @@ class RunLedger:
     def memory_audit(self) -> MemoryLedgerAudit:
         return MemoryLedgerAudit(self.store)
 
+    def retryable_failures(self, since: str) -> list[tuple[RunRecord, ErrorKind]]:
+        # (Run, error kind) of Runs ended at or after since that failed in a way a retry can fix and are still the
+        # last Run of their session, newest first. A refusal or a stop is a decision, not a failure. An Emit that
+        # failed carries no stderr to classify, so an executor's own failure line ("[sde] development failed: ...")
+        # is read for it; an agent's answer is never read.
+        found: list[tuple[RunRecord, ErrorKind]] = []
+        for kind in cast(tuple[ErrorKind, ...], get_args(ErrorKind)):
+            if kind != "unknown" and not route_error(kind).should_retry:
+                continue
+            for run in self.store.list_runs(error_kind=kind, limit=200):
+                failed = run.outcome_kind == "error" or (run.outcome_kind == "emit" and run.emit_status == "failed")
+                if run.ended_at < since or not failed:
+                    continue
+                summary = run.error_summary or ""
+                seen = kind if kind != "unknown" or not summary.startswith("[") else classify_error(
+                    executor_id=run.executor_id, stderr_text=summary)
+                if not route_error(seen).should_retry:
+                    continue
+                latest = self.store.list_runs(session_id=run.session_id, limit=1)
+                if latest and latest[0].run_id == run.run_id:
+                    found.append((run, seen))
+        return sorted(found, key=lambda pair: pair[0].ended_at, reverse=True)
+
     def latest_failed_run_id(self, event_id: str) -> str | None:
         for run in self.store.list_runs(event_id=event_id):
             if not run.is_success:

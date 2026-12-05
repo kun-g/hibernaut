@@ -85,7 +85,8 @@ class RunnerRelayAgent:
         # wss only. None trusts the system's CAs; a node pins its hub's private CA instead.
         self._ssl_context = ssl_context
         # A forwarded connection may stay open while nothing answers behind it: without these the node would wait on it
-        # for good. The silence allowed is three of the hub's heartbeats, and never less than min_silence_seconds.
+        # for good. The silence allowed is three of the hub's heartbeats, never less than min_silence_seconds, and a
+        # heartbeat longer than the hub itself waits (its welcome says how long), so the hub is the one that gives up.
         self._handshake_timeout = handshake_timeout_seconds
         self._min_silence = min_silence_seconds
         self._notices = notices
@@ -99,6 +100,8 @@ class RunnerRelayAgent:
         self._task: asyncio.Task[None] | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._conn_epoch = 0
+        # What the hub said about itself in the last welcome; {} from a hub that says nothing.
+        self.host_labels: dict[str, str] = {}
 
     @property
     def conn_epoch(self) -> int:
@@ -176,8 +179,12 @@ class RunnerRelayAgent:
                 await send_json(writer, obj, mask=True)
 
         pending_decisions: dict[str, asyncio.Future[ToolDecision]] = {}
+        closed = False
 
         async def _authorize(call: ToolCall) -> ToolDecision:
+            # ConnectionError once this connection is gone: a Run that outlives it asks again on the next one.
+            if closed:
+                raise ConnectionError("relay connection lost")
             fut: asyncio.Future[ToolDecision] = asyncio.get_running_loop().create_future()
             pending_decisions[call.call_id] = fut
             try:
@@ -218,8 +225,13 @@ class RunnerRelayAgent:
             )
             if welcome.get("type") != "welcome":
                 raise WSProtocolError("expected welcome frame")
-            silence = max(self._min_silence, 3 * float(welcome.get("heartbeat_sec", 0)))
+            heartbeat = float(welcome.get("heartbeat_sec", 0))
+            silence = max(self._min_silence, 3 * heartbeat, float(welcome.get("stale_after_sec", 0)) + heartbeat)
             self._conn_epoch = int(welcome["conn_epoch"])
+            labels = welcome.get("host_labels")
+            self.host_labels = (
+                {str(k): str(v) for k, v in cast(Mapping[str, Any], labels).items()} if isinstance(labels, dict) else {}
+            )
             self._connected_event.set()
             _log.info("relay connected (conn_epoch %s)", self._conn_epoch)
 
@@ -336,12 +348,18 @@ class RunnerRelayAgent:
                     )
         finally:
             self._connected_event.clear()
+            closed = True
+            for waiting in pending_decisions.values():
+                if not waiting.done():
+                    waiting.set_exception(ConnectionError("relay connection lost"))
             try:
                 writer.close()
             except OSError:
                 pass
-            # The runs of this connection end with it, and the next hello must not be sent until they have: a run
-            # still creating its worktree would be missing from ready_work_keys, and the hub would drop its claim.
+            # The waits of this connection end with it, and the next hello must not be sent until they have. A runner
+            # daemon's Runs end with them: a run still creating its worktree would be missing from ready_work_keys, and
+            # the hub would drop its claim. An autonomous node's Runs go on (keeps_runs); it registers their workspaces
+            # before they start.
             await _cancel_and_wait(bg_tasks)
 
 

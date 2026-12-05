@@ -29,6 +29,7 @@ from agent_runtime.core.models import (
 )
 from agent_runtime.core.ports import PermissionPort, SessionStorePort
 from agent_runtime.engine.attempts import ATTEMPT_NOTES_KEY
+from agent_runtime.engine.intake import role_queue, task_inbox
 
 _AGENT_SOURCES = (FORWARD_SOURCE, RETURN_SOURCE)
 # Who put an event here: a person in their own one-to-one chat, a listed person in the group bound to this inbox, or
@@ -636,11 +637,16 @@ class ForwardStage:
         owed = spec.return_to if spec is not None else None
         added = _text(continues)
         if added is not None:
-            self._check_added(target, added, crossing, back, owed, self._root(spec))
+            self._check_added(target, added, crossing, back, owed if crossing else None, self._root(spec))
+            if not crossing:
+                # The task it adds to answers as it was sent; what this session owes, it still answers itself.
+                owed = None
         base = (spec.task_key if spec is not None else None) or self._root(spec)
         joins = spec is not None and not crossing and back in (None, self.inbox_id, owed) and self._joins(
             target, agent, base, spec
         )
+        if not (crossing or relayed or joins or added is not None):
+            self._check_new_task(target, self._key(target, agent, base), back is not None or owed is not None)
         if joins:
             # What the receiver owes for the task answers this too.
             back = owed = None
@@ -697,10 +703,21 @@ class ForwardStage:
                 continue
             try:
                 self._check_inbox("target_inbox", evt.inbox_id, self._crosses(evt.inbox_id))
+                self._check_still_free(evt)
             except ForwardRefused as exc:
                 self.staged.remove(evt)
                 dropped.append((evt, str(exc)))
         return dropped
+
+    def _check_still_free(self, evt: Event) -> None:
+        # A new task's inbox may have been taken since this Run checked it, by another Run opening the same one.
+        route = self.routes(evt.inbox_id) if self.routes is not None else None
+        if not task_inbox(route) or evt.payload.get("supplement") or self._crosses(evt.inbox_id):
+            return
+        held = self._held(evt.inbox_id, evt.correlation_key, besides=evt)
+        if held is not None:
+            raise ForwardRefused(f"'{evt.inbox_id}' was given task '{held}' meanwhile: send this again, to an inbox "
+                                 "of its own")
 
     def from_person(self) -> bool:
         events = self.events()
@@ -735,13 +752,57 @@ class ForwardStage:
     def _root(self, spec: ForwardSpec | None) -> str | None:
         return (spec.origin_key if spec is not None else None) or self.correlation_key
 
+    def _holds(self, target: str, key: str) -> bool:
+        # The inbox has this task open, or queued: what goes there under its key joins it.
+        return self.sessions.find_by_correlation_key(target, key) is not None or any(
+            evt.inbox_id == target and evt.correlation_key == key for evt in (*self.queued(target), *self.staged)
+        )
+
+    def _held(self, target: str, key: str | None, besides: Event | None = None) -> str | None:
+        # Another task the inbox holds: an open session, or work queued or staged there, under another key.
+        held = (s.correlation_key or s.session_id for status in ("active", "suspended")
+                for s in self.sessions.list_sessions(inbox_id=target, status=status) if s.correlation_key != key)
+        waiting = (evt.correlation_key or evt.external_id for evt in (*self.queued(target), *self.staged)
+                   if evt.inbox_id == target and evt is not besides and evt.correlation_key != key)
+        return next(held, None) or next(waiting, None)
+
+    def _check_new_task(self, target: str, key: str | None, delegated: bool) -> None:
+        # One task per inbox: new work opens an inbox of its own; what belongs to the task an inbox holds goes back there.
+        route = self.routes(target) if self.routes is not None else None
+        if not task_inbox(route):
+            return
+        # The key it is queued under: a second piece of this Run for the same inbox gets one of its own.
+        key = self._distinct(target, key)
+        if key is not None and self._holds(target, key) and not delegated:
+            # More of the task the inbox holds; work owed back to someone is a task of its own, which own_task keys apart.
+            return
+        if role_queue(target, route):
+            raise ForwardRefused(
+                f"'{target}' is a role's standing queue and takes no new task: open an inbox of its own for it, "
+                f"'{target}:<slug>', or add to an open task there with continues"
+            )
+        held = self._held(target, key)
+        if held is not None:
+            raise ForwardRefused(
+                f"'{target}' holds task '{held}' already: open an inbox of its own for new work, or add to that task "
+                f"with continues='{held}'"
+            )
+
     def _check_added(
         self, target: str, key: str, crossing: bool, back: str | None, owed: str | None, root: str | None
     ) -> None:
-        if not crossing:
-            raise ForwardRefused("continues names a task sent to another project")
         if back is not None or owed is not None:
             raise ForwardRefused("continues takes no return_to: the task it adds to is answered as it was sent")
+        if not crossing:
+            route = self.routes(target) if self.routes is not None else None
+            if target == self.inbox_id or not task_inbox(route):
+                raise ForwardRefused("continues names an open task in another inbox of this project")
+            if not self._holds(target, key):
+                raise ForwardRefused(
+                    f"'{key}' is not an open task in '{target}': it has ended, or was never there. Send this as new "
+                    "work, in an inbox of its own, with everything the receiver needs"
+                )
+            return
         session = self.sessions.find_by_correlation_key(target, key)
         known = session.forward if session is not None else None
         origins = [known.origin_key] if known is not None and known.task_key == key else [
@@ -827,7 +888,10 @@ class ForwardStage:
         else:
             task = spec.task_key if spec is not None else None
             waiting = task
-            key = self._key(target, agent, task or root)
+            key = added or self._key(target, agent, task or root)
+            if key is None and target != self.inbox_id and task_inbox(self.routes(target) if self.routes else None):
+                # A task with no key of its own could be neither found nor added to: it is known by its first event.
+                key = external_id
         if passing and spec is not None:
             waiting = spec.return_key
         if target == self.inbox_id and self.work_key:

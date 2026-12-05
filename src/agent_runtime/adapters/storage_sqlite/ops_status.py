@@ -89,6 +89,7 @@ class SQLiteOpsStatus:
         return {
             "window": {"from": since, "to": to_utc_iso(end), "hours": hours},
             "failed": self._failed(since, results),
+            "needs_person": self._needs_person(results),
             "suspended": self._suspended(),
             "deliveries": self._deliveries(results),
             "undelivered_messages": self._undelivered(since),
@@ -125,6 +126,13 @@ class SQLiteOpsStatus:
              "agent": str(r.get("executor_id") or ""), "at": r["at"]}
             for r in reversed(results) if r.get("status") in _FAILED_ENDS
         ]
+        return {"count": len(items), "items": items[:_MAX_ITEMS]}
+
+    @staticmethod
+    def _needs_person(results: list[dict[str, Any]]) -> dict[str, Any]:
+        # Stopped until a person does something; not failures, so listed apart from them.
+        items = [{"inbox": r["inbox"], "what": _clip(r.get("title"), _TITLE), "agent": str(r.get("executor_id") or ""),
+                  "at": r["at"]} for r in reversed(results) if r.get("status") == "needs_person"]
         return {"count": len(items), "items": items[:_MAX_ITEMS]}
 
     def _suspended(self) -> dict[str, Any]:
