@@ -14,6 +14,7 @@ hb 用自己的系统用户 `hibernaut`：无 sudo，不在 docker 组，家目�
 | `~/orca/workspaces/` | Orca 建的任务 worktree |
 | `~/.config/hibernaut/` | 0700。令牌和环境文件，见下表 |
 | `~/.local/lib/hibernaut-bin` | 指向本目录 `bin/` 的链接，排在所有服务的 `PATH` 最前 |
+| `~/.local/share/hibernaut-dashboard/releases/` | 看板的发布目录：`<sha12>` 由 `hibernaut-dashboard-follow.timer` 按主控检出的提交导出，`current` 是在跑的，`previous` 是上一版（[看板跟主控自动发布](#看板跟主控自动发布)）；观测清单在 `~/.config/hibernaut/dashboard/fleet.toml` |
 
 ## 组件
 
