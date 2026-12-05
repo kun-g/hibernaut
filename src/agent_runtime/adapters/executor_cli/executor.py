@@ -66,6 +66,9 @@ class CLITemplate:
     # read stdin.
     prompt_via: Literal["stdin", "argv"] = "stdin"
     workspace: Literal["managed", "snapshot", "none"] = "managed"
+    # A read-only agent (Read / Grep / Glob in a throwaway worktree, each call checked on the node and by the
+    # PermissionPort) runs only through app.readonly_agents; this generic CLI executor refuses it.
+    readonly: bool = False
 
 
 # The account's answer once the plan's balance is used up (seen on 2026-11-23). Other CLIs have no default: what they
@@ -189,6 +192,10 @@ class LocalCLIExecutor:
             return Silent()
 
         session_id = session.session_id if session is not None else new_id("sess")
+        named = self._extract_executor(target_events(events)) or self._default_executor
+        if any(t.readonly for n in {named, self._default_executor} if (t := self._templates.get(n)) is not None):
+            return Emit(messages=(f"[LocalCLIExecutor] refused: '{named}' is a read-only agent and runs only on a "
+                                  "read-only runner",), session_id=session_id, status="refused")
 
         if self._node_local:
             return await self._node_launch(events, session, caps, session_id)

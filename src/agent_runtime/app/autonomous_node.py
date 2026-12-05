@@ -51,6 +51,7 @@ from agent_runtime.app.node_update import (
     running_commit,
 )
 from agent_runtime.app.projects import ProjectRouter
+from agent_runtime.app.readonly_agents import ReadonlyAgents
 from agent_runtime.core.ports import ExecutorPort
 from runner.protocol import InteractiveSurfaceKind, WorktreeBackendKind
 from runner.service import RELAY_PATH
@@ -225,6 +226,7 @@ def _build_node_executors(
     project_filter: tuple[str, ...],
     role_filter: tuple[str, ...],
     executor_filter: tuple[str, ...] = (),
+    readonly: ReadonlyAgents | None = None,
 ) -> tuple[dict[str, dict[str, ExecutorPort]], SQLiteDatabase, ManagedNodeWorkspaces]:
     for name in role_filter:
         if name not in hb_config.roles or hb_config.roles[name].sde is None:
@@ -346,6 +348,7 @@ def _build_node_executors(
         if names:
             executors_by_project[proj.name] = node_project_executors(
                 hb_config, proj, names, roles=proj_execs, worktrees=wt_mgr, visible=terminal_runner, managed=managed,
+                readonly=readonly,
             )
 
     if not executors_by_project:
@@ -383,13 +386,15 @@ def _lock_state_dir(state_dir: Path) -> int:
 
 def _build_daemon(
     config: AutonomousNodeServiceConfig, running: str | None = None,
-) -> tuple[AutonomousNodeDaemon, SQLiteDatabase]:
+) -> tuple[AutonomousNodeDaemon, SQLiteDatabase, ReadonlyAgents]:
     hb_config = load_config(config.hibernaut_config_path)
+    readonly = ReadonlyAgents(runner_id=config.runner_id, state_dir=config.state_dir / "readonly")
     executors_by_project, db, managed = _build_node_executors(
         hb_config,
         state_dir=config.state_dir,
         project_filter=config.projects,
         role_filter=config.roles, executor_filter=config.executors,
+        readonly=readonly,
     )
     daemon = AutonomousNodeDaemon(
         runner_id=config.runner_id,
@@ -403,13 +408,13 @@ def _build_daemon(
         state_dir=config.state_dir,
         adopt_delivery=host_delivery(hb_config.projects, db),
     )
-    return daemon, db
+    return daemon, db, readonly
 
 
 async def serve(config: AutonomousNodeServiceConfig, token: str, stop: asyncio.Event) -> int:
     root = checkout_root()
     running = await asyncio.to_thread(running_commit)
-    daemon, db = _build_daemon(config, running)
+    daemon, db, readonly = _build_daemon(config, running)
     agent = RunnerRelayAgent(
         daemon=daemon,
         hub_url=config.relay_url,
@@ -444,6 +449,7 @@ async def serve(config: AutonomousNodeServiceConfig, token: str, stop: asyncio.E
         await agent.stop()
         await daemon.stop_runs()
         daemon.close()
+        readonly.close()
         db.close()
         _log.info("autonomous node %s stopped", config.runner_id)
 
@@ -498,9 +504,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         if args.check:
-            daemon, db = _build_daemon(config)
+            daemon, db, readonly = _build_daemon(config)
             print(json.dumps(daemon.capabilities_sync().to_dict(), ensure_ascii=False, indent=2))
             daemon.close()
+            readonly.close()
             db.close()
             return 0
         return asyncio.run(_run(config, token))
