@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import tempfile
 import threading
@@ -196,6 +197,8 @@ _MIN_FOLLOWUPS = 2_000
 _SHRINKABLE = (("evidence", 500), ("summary", 1_000), ("review", 1_000), ("rationale", 500))
 # No CI result for this long while the base has moved past the PR: GitHub may never run CI for it.
 _EMPTY_CHECKS_GRACE = 300.0
+# How often a running repository check looks whether the delivery was stopped.
+_CHECK_POLL_SECONDS = 1.0
 CIResult = Literal["passed", "stale"]
 MergeStep = Literal["merged", "moved", "held"]
 _RUN_ID = re.compile(r"/actions/runs/([0-9]+)")
@@ -714,6 +717,13 @@ def _followup_list(notes: Sequence[str], room: int) -> str:
     return "\n".join([*shown, ending(len(lines) - len(shown))])
 
 
+def _kill_group(proc: subprocess.Popen[str]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        proc.kill()
+
+
 def _tail(text: str, limit: int = _TAIL) -> str:
     text = text.strip()
     return text if len(text) <= limit else "..." + text[-limit:]
@@ -956,7 +966,7 @@ class PRDelivery:
             rec.wait_id, rec.base_moves = "", 0
             self._refuse_closed(req, rec)
             self._prepare(req, rec, is_interrupted)
-            self._push(req, rec, exact=exact, vet=vet)
+            self._push(req, rec, is_interrupted, exact=exact, vet=vet)
             self._open_pr(req, rec)
         self._confirm(req, rec)
         return True
@@ -1401,14 +1411,12 @@ class PRDelivery:
         for argv in cfg.checks:
             self._checkpoint(is_interrupted)
             try:
-                proc = subprocess.run(list(argv), cwd=cwd, env=self._env, capture_output=True, text=True,
-                                      timeout=cfg.check_timeout_seconds, check=False)
-                code, output = proc.returncode, proc.stdout + proc.stderr
+                code, output = self._check(list(argv), cwd, is_interrupted)
             except FileNotFoundError:
                 code, output = 127, f"{argv[0]}: command not found"
-            except subprocess.TimeoutExpired:
-                code, output = 124, f"timed out after {cfg.check_timeout_seconds:g}s"
             results.append({"command": shlex.join(argv), "exit_code": code, "output": _tail(output)})
+        # A stop that came while the last check ran ends the delivery here, not after a push.
+        self._checkpoint(is_interrupted)
         rec.checks, rec.checked_sha = results, rec.head_sha
         failed = [r for r in results if r["exit_code"] != 0]
         if failed:
@@ -1420,11 +1428,34 @@ class PRDelivery:
             raise _Handback(message, {"kind": "checks", "base": label, "base_sha": rec.base_sha,
                                       "branch": rec.branch, "head": rec.head_sha, "failed": detail})
 
+    def _check(self, argv: list[str], cwd: Path, is_interrupted: Callable[[], bool]) -> tuple[int, str]:
+        # A check is stopped as soon as the delivery is (a new event, the Run's time limit), not after it finishes:
+        # a full test run can take many minutes. Its own process group, so test workers it started go with it.
+        limit = self._config.check_timeout_seconds
+        deadline = time.monotonic() + limit
+        with subprocess.Popen(argv, cwd=cwd, env=self._env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, errors="replace", start_new_session=True) as proc:
+            finished = False
+            try:
+                while True:
+                    try:
+                        out, err = proc.communicate(timeout=max(0.0, min(_CHECK_POLL_SECONDS,
+                                                                        deadline - time.monotonic())))
+                        finished = True
+                        return proc.returncode, out + err
+                    except subprocess.TimeoutExpired:
+                        self._checkpoint(is_interrupted)
+                        if time.monotonic() >= deadline:
+                            return 124, f"timed out after {limit:g}s"
+            finally:
+                if not finished:
+                    _kill_group(proc)
+
     # --- push and PR ---
 
     def _push(
-        self, req: DeliveryRequest, rec: DeliveryRecord, *, exact: bool = False,
-        vet: Callable[[str, str], str] | None = None,
+        self, req: DeliveryRequest, rec: DeliveryRecord, is_interrupted: Callable[[], bool] = _never, *,
+        exact: bool = False, vet: Callable[[str, str], str] | None = None,
     ) -> None:
         cfg, cwd = self._config, req.workdir
         if exact and self._local_head(req) != rec.head_sha:
@@ -1435,6 +1466,8 @@ class PRDelivery:
             raise _Problem(f"the branch has changes the passed review has not seen ({unseen}); nothing was pushed",
                            "分支上有评审没看过的改动，未推送")
         listed = self._git(cwd, "ls-remote", cfg.remote, f"refs/heads/{rec.branch}").stdout.split()
+        # The last moment a stop can still keep the branch off the remote, or a PR from being opened for it.
+        self._checkpoint(is_interrupted)
         if (listed[0] if listed else "") != rec.head_sha:
             # Never forced: a branch that gained commits elsewhere is reported instead of overwritten.
             source = rec.head_sha if exact else "HEAD"
@@ -1654,7 +1687,7 @@ class PRDelivery:
             # resolve here goes back to the developer as a hand-back.
             rec.base_moves += 1
             self._prepare(req, rec, is_interrupted)
-            self._push(req, rec)
+            self._push(req, rec, is_interrupted)
             self._open_pr(req, rec)
             self._confirm(req, rec)
             if rec.state == "merged":
