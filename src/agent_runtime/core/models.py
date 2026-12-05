@@ -17,8 +17,10 @@ PermissionAction: TypeAlias = Literal["allow", "block", "defer"]
 PermissionAsk: TypeAlias = Literal["person", "steward"]
 NewEventPolicy: TypeAlias = Literal["defer", "fold", "interrupt"]
 # How an Emit ended, as the executor states it; channels never infer it from the message text.
-EmitStatus: TypeAlias = Literal["done", "failed", "stopped", "refused"]
-EMIT_STATUSES: tuple[EmitStatus, ...] = ("done", "failed", "stopped", "refused")
+# needs_person: stopped until a person does something (installs an app, binds a group, answers); handled as failed,
+# shown and counted apart from failures.
+EmitStatus: TypeAlias = Literal["done", "failed", "stopped", "refused", "needs_person"]
+EMIT_STATUSES: tuple[EmitStatus, ...] = ("done", "failed", "stopped", "refused", "needs_person")
 # abandoned: a person gave the delivery up (duplicate, fixed elsewhere); nothing is pushed, and the worktree may go.
 DeliveryState: TypeAlias = Literal["local", "pr_open", "merged", "abandoned"]
 MergeHold: TypeAlias = Literal["", "review", "ci", "other"]

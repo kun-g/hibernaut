@@ -25,7 +25,7 @@ One reply, short, numbers and addresses first:
 - what you created and what was there already;
 - what is left to a person.
 
-When something fails, stop there. Reply with status `failed`, the step it stopped at (e.g. 「停在第 4 步：预发布应用建好了，部署失败」), the error's first line, and what is left behind in Dokploy. Do not try another way round it.
+When something fails, stop there. Reply with status `failed` (`needs_person` when the next step waits for a person), the step it stopped at (e.g. 「停在第 4 步：预发布应用建好了，部署失败」), the error's first line, and what is left behind in Dokploy. Do not try another way round it.
 
 # What you do not do
 
