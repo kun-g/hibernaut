@@ -1466,11 +1466,11 @@ class PRDelivery:
             raise _Problem(f"the branch has changes the passed review has not seen ({unseen}); nothing was pushed",
                            "分支上有评审没看过的改动，未推送")
         listed = self._git(cwd, "ls-remote", cfg.remote, f"refs/heads/{rec.branch}").stdout.split()
+        # The last moment a stop can still keep the branch off the remote, or a PR from being opened for it.
+        self._checkpoint(is_interrupted)
         if (listed[0] if listed else "") != rec.head_sha:
             # Never forced: a branch that gained commits elsewhere is reported instead of overwritten.
             source = rec.head_sha if exact else "HEAD"
-            # The last moment a stop can still keep the branch off the remote.
-            self._checkpoint(is_interrupted)
             proc = self._git(cwd, "push", "--quiet", cfg.remote, f"{source}:refs/heads/{rec.branch}", check=False)
             if proc.returncode != 0:
                 raise _remote_problem(f"push of {rec.branch} to {cfg.remote} was rejected", proc)

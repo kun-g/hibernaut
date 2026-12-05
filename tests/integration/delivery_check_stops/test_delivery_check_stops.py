@@ -1,6 +1,7 @@
 # 12-04 (MBP, pr-228): the delivery's pytest ran on for 111 s after the autonomous Run's time limit, because a check
 # was waited for to the end. A running check stops as soon as the delivery is stopped, and at its own time limit,
 # with the processes it started.
+import json
 import os
 import time
 
@@ -72,3 +73,28 @@ class TestDeliveryCheckStops(DeliveryCase):
             delivery.deliver(self.request(wt), permissions=InMemoryPermission(), is_interrupted=lambda: bool(stopped))
         self.assertEqual(stopped, [True])
         self.assertEqual(git(self.bare, "branch", "--list", "hb/*"), "")
+
+    def test_a_stop_in_a_retry_after_the_push_opens_no_pr(self):
+        # The branch went out but the PR was not opened; the retry is stopped after its base fetch.
+        wt = self.task("task-e", {"calc.py": "def divide(a, b):\n    return a / b\n"})
+        state = self.gh_state()
+        state["fail"] = {"create": 1}
+        self.state_file.write_text(json.dumps(state))
+        first = self.delivery().deliver(self.request(wt), permissions=InMemoryPermission())
+        self.assertTrue(first.problem)
+        self.assertNotEqual(git(self.bare, "branch", "--list", "hb/*"), "")
+        self.assertEqual(self.gh_state().get("prs", []), [])
+
+        delivery = self.delivery()
+        stopped = []
+        run = delivery._run
+
+        def fetching(argv, cwd, *, timeout=300.0):
+            if "fetch" in argv:
+                stopped.append(True)
+            return run(argv, cwd, timeout=timeout)
+
+        delivery._run = fetching
+        with self.assertRaises(DeliveryInterrupted):
+            delivery.deliver(self.request(wt), permissions=InMemoryPermission(), is_interrupted=lambda: bool(stopped))
+        self.assertEqual(self.gh_state().get("prs", []), [])
