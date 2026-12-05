@@ -466,11 +466,19 @@ def return_event(
     )
 
 
+# On an agent:return_cancelled event: a close ended the piece (an operator or the look-around cleanup through
+# hibernaut_close_session, work.closed from the issue or task, or the close of the session it worked for). The waiting
+# session stops waiting and its task ends, but no "will not come back" notice goes to its chat: nobody there asked for
+# the close. A result a person withheld, or one that may not go back, is still told.
+CLOSED_KEY = "closed_by_close"
+
+
 def cancel_event(
     spec: ForwardSpec, *, inbox_id: str, agent_id: str, external_id: str, reason: str, reply: Mapping[str, Any],
-    sessions: SessionStorePort,
+    sessions: SessionStorePort, closed: bool = False,
 ) -> Event | None:
-    # Tells the session that waits for this piece that no result will come: no hop, no agent runs for it.
+    # Tells the session that waits for this piece that no result will come: no hop, no agent runs for it. closed: the
+    # piece ended because its session was closed, and the people who asked are not told (CLOSED_KEY).
     waiting = _asking_session(sessions, spec)
     if spec.return_to is None or waiting is None:
         return None
@@ -488,6 +496,7 @@ def cancel_event(
             **_lineage_fields(spec),
             **_reply_fields(spec, ()),
             **{key: reply[key] for key in ("reply_channel", "reply_target") if reply.get(key)},
+            **({CLOSED_KEY: True} if closed else {}),
         },
         session_id=waiting.session_id if is_open(waiting) else None,
         # An archived session handed its conversation on to another one.
@@ -505,6 +514,7 @@ def closing_event(session: SessionRef, sessions: SessionStorePort) -> Event | No
         spec, inbox_id=session.inbox_id, agent_id=session.agent_id or "",
         external_id=held.external_id if held is not None else f"return:{session.session_id}:closed",
         reason="its session was closed", reply=held.payload if held is not None else {}, sessions=sessions,
+        closed=True,
     )
 
 

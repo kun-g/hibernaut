@@ -512,7 +512,8 @@ class CloseSessionTests(ForwardCase):
                 self.assertIn(MAIN, self.woken)
                 [report] = await self.run_inbox()
                 self.assertFalse(report.pending_elsewhere)
-                self.assertEqual(len(self.sent("return_withheld")), 1)
+                # Closed by an operator: the chat that asked is not told.
+                self.assertEqual(self.sent("return_withheld"), [])
 
     async def test_closing_waits_for_the_run_that_holds_the_inbox(self) -> None:
         for name in ("child", "holder"):
