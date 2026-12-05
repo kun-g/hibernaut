@@ -48,7 +48,7 @@ class ReclaimResult:
     # The directory was already removed outside Hibernaut; reclaimed means only its record and sessions went, and
     # reason then says so for the owning inbox.
     gone: bool = False
-    # The local ref an abandoned delivery's HEAD was kept in before its worktree went; empty otherwise.
+    # The local ref that preserves the abandoned HEAD after reclaim.
     kept_ref: str = ""
 
 
