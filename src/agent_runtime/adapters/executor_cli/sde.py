@@ -2087,7 +2087,7 @@ class SDEExecutor:
             merged = state.node_head
         try:
             res = await self._remote.reclaim(owner_scope=state.inbox_id or "-", work_key=self._work_key(state),
-                                             merged_head=merged)
+                                             merged_head=merged, runner_id=state.runner_id)
         except Exception as exc:  # noqa: BLE001 -- the node may be away; the task is done either way
             return f"Runner worktree: kept on {state.runner_id} ({type(exc).__name__}: {exc})"
         if res.reclaimed:

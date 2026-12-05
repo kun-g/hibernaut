@@ -6,9 +6,10 @@ import ipaddress
 import logging
 import ssl
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import Any, cast
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Collection, Mapping, Sequence
 
 from runner.bundle_retention import RecentBundles
 from runner.protocol import (
@@ -312,11 +313,8 @@ class RunnerRelayHub:
                     self._finished[old] = (cached[0], replace(cached[1], bundle=None))
 
     async def _submit_and_wait(self, req: RunRequest, caller_id: str, rejoin: str | None = None) -> RunResult:
-        gate = await self._enter_dispatch_gate(req)
-        try:
+        async with self.dispatch_gate(req):
             runner_id, res_fut = await self._dispatch(req, caller_id, rejoin)
-        finally:
-            self._leave_dispatch_gate(req, gate)
         self._accepted[req.run_id] = runner_id
         try:
             return await res_fut
@@ -331,29 +329,24 @@ class RunnerRelayHub:
             if self.on_run_finished is not None and not req.remote_readonly_ok:
                 self.on_run_finished()
 
-    async def _enter_dispatch_gate(self, req: RunRequest | ReclaimRequest) -> _DispatchGate | None:
+    @asynccontextmanager
+    async def dispatch_gate(self, req: RunRequest | ReclaimRequest) -> AsyncGenerator[None, None]:
         # Writes to one workspace are dispatched one at a time, up to the node's acknowledgement: while a claim is
         # unconfirmed nobody else may lean on it, so a rejection proves that no request on that node uses the
         # workspace and the claim can be released.
         if isinstance(req, RunRequest) and req.readonly:
-            return None
+            yield
+            return
         key = (req.namespace, req.project_key, req.owner_scope, req.work_key)
         gate = self._dispatch_gates.get(key)
         if gate is None:
             gate = self._dispatch_gates[key] = _DispatchGate(lock=asyncio.Lock())
         gate.users += 1
         try:
-            await gate.lock.acquire()
-        except BaseException:
+            async with gate.lock:
+                yield
+        finally:
             self._drop_gate_user(key, gate)
-            raise
-        return gate
-
-    def _leave_dispatch_gate(self, req: RunRequest | ReclaimRequest, gate: _DispatchGate | None) -> None:
-        if gate is None:
-            return
-        gate.lock.release()
-        self._drop_gate_user((req.namespace, req.project_key, req.owner_scope, req.work_key), gate)
 
     def _drop_gate_user(self, key: tuple[str, str, str, str], gate: _DispatchGate) -> None:
         gate.users -= 1
@@ -570,13 +563,13 @@ class RunnerRelayHub:
 
     async def reclaim_pending(self, req: ReclaimRequest, runner_id: str, *, still_pending: Callable[[], bool]) -> ReclaimResult:
         # A new dispatch can reopen a row while a sweep is working through its list. Recheck under its dispatch lock.
-        gate = await self._enter_dispatch_gate(req)
-        try:
+        async with self.dispatch_gate(req):
             if not still_pending():
                 return ReclaimResult(reclaimed=False, status="blocked", reason="task reopened or reclaim superseded")
+            if not runner_id:
+                # Older ledger rows may predate the acknowledgement identifying their node.
+                return await self.reclaim_workspace(req)
             return await self._reclaim_on_node(req, runner_id, caller_id="hibernaut")
-        finally:
-            self._leave_dispatch_gate(req, gate)
 
     async def _reclaim_on_node(self, req: ReclaimRequest, runner_id: str, *, caller_id: str) -> ReclaimResult:
         # A retry after a lost result can still ask the original owner after its hello dropped the binding.

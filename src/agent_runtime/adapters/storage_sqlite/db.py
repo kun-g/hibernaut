@@ -209,6 +209,7 @@ CREATE TABLE IF NOT EXISTS node_workspaces (
     work_key TEXT NOT NULL,
     project_key TEXT NOT NULL,
     routed_work_key TEXT,
+    merged_head TEXT,
     runner_id TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL,
     cause TEXT NOT NULL DEFAULT '',
@@ -340,7 +341,10 @@ class SQLiteDatabase:
 
     @staticmethod
     def _ensure_migrations(conn: sqlite3.Connection) -> None:
-        if "routed_work_key" not in {r["name"] for r in conn.execute("PRAGMA table_info(node_workspaces)")}:
+        node_columns = {r["name"] for r in conn.execute("PRAGMA table_info(node_workspaces)")}
+        if "merged_head" not in node_columns:
+            conn.execute("ALTER TABLE node_workspaces ADD COLUMN merged_head TEXT")
+        if "routed_work_key" not in node_columns:
             conn.execute("ALTER TABLE node_workspaces ADD COLUMN routed_work_key TEXT")
         binding_cols = {
             str(row["name"])
