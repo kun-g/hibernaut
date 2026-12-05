@@ -14,7 +14,7 @@ from agent_runtime.adapters.autonomous_protocol import (
     pack_envelope,
 )
 from agent_runtime.adapters.delivery import DeliveryConfig
-from agent_runtime.adapters.executor_cli.process import target_events, task_reply_route, task_work_key
+from agent_runtime.adapters.executor_cli.process import is_approval, target_events, task_reply_route, task_work_key
 from agent_runtime.adapters.executor_cli.run_state import read_state, write_state
 from agent_runtime.adapters.runner_bridge import (
     Grant,
@@ -28,6 +28,7 @@ from agent_runtime.core.models import (
     HANDOVER_SOURCE,
     MCP_APPROVAL_SOURCE,
     NODE_RECEIPT_REQUEST,
+    PR_WAKE_SOURCE,
     Emit,
     Event,
     RunCancelled,
@@ -113,6 +114,13 @@ class PreviousOwner(Protocol):
     # What a node needs to know about a finished task this host's session ran: where its work was, and the branch
     # of its open PR, which the node's worktree goes on from.
     def handover(self, session: SessionRef) -> Handover: ...
+
+
+def _decided(events: Sequence[Event], request_id: str | None) -> bool:
+    # A person's (or the dispatcher's) decision on the node's open request, as opposed to a timer or PR wake.
+    return bool(request_id) and any(
+        is_approval(e) and e.payload.get("approval_request_id") == request_id and not is_timed_resume(e)
+        and e.source != PR_WAKE_SOURCE for e in events)
 
 
 def _brings_a_task(events: Sequence[Event]) -> bool:
@@ -504,17 +512,21 @@ class AutonomousRunnerBridge:
         if res.status == "timed_out" and not self._readonly:
             # The node keeps the task's worktree as the Run left it (commits and changes alike). The batch goes to
             # the same node again and on from there, until too many Runs in a row ran out of time.
-            if timeouts + 1 < self._timeout_limit:
+            # A Run that went on from a decision may have used it (N1-A: one approval, one go), and the node's stage
+            # would take the same decision again: it stops here like at the limit, the worktree kept.
+            used_decision = _decided(forward_events, pending_req_id)
+            if timeouts + 1 < self._timeout_limit and not used_decision:
                 return replace(wait_for_node(res.runner_id or pinned_runner, timed_out=timeouts + 1, ran=True),
                                telemetry=run_telemetry(res))
             owner = res.runner_id or pinned_runner
             native = _tag_runner_suffix(inner_exec_sid, owner) if owner else inner_exec_sid
             where = f" on {res.runner_id}" if res.runner_id else ""
             summary = res.error_summary or f"autonomous run timed out after {self._timeout:g}s"
+            why = ("it went on from an approval, which is not used twice" if used_decision
+                   else f"{timeouts + 1} runs in a row ran out of time")
             return Emit(
-                messages=(f"[autonomous:{self._executor_id}] {summary}: {timeouts + 1} runs in a row ran out of "
-                          f"time, so the task stops here. Its worktree{where} keeps the work so far; a message to "
-                          "this task goes on from there.",),
+                messages=(f"[autonomous:{self._executor_id}] {summary}: {why}, so the task stops here. Its "
+                          f"worktree{where} keeps the work so far; a message to this task goes on from there.",),
                 session_id=session.session_id if session is not None else None,
                 # Nodes own the session now: the next message goes to its worktree, not to a handover.
                 executor_session_id=f"autonomous:{native}" if native else "",

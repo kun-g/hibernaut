@@ -55,3 +55,20 @@ class TestDeliveryCheckStops(DeliveryCase):
                 self.request(wt), permissions=InMemoryPermission(), is_interrupted=stop.exists)
         self.assertEqual(self.gh_state().get("prs", []), [])
         self.assertEqual(git(self.bare, "branch", "--list", "hb/*"), "")
+
+    def test_a_stop_while_the_remote_branch_is_looked_up_pushes_nothing(self):
+        wt = self.task("task-d", {"calc.py": "def divide(a, b):\n    return a / b\n"})
+        delivery = self.delivery()
+        stopped = []
+        run = delivery._run
+
+        def looking_up(argv, cwd, *, timeout=300.0):
+            if "ls-remote" in argv and any(a.startswith("refs/heads/hb/") for a in argv):
+                stopped.append(True)
+            return run(argv, cwd, timeout=timeout)
+
+        delivery._run = looking_up
+        with self.assertRaises(DeliveryInterrupted):
+            delivery.deliver(self.request(wt), permissions=InMemoryPermission(), is_interrupted=lambda: bool(stopped))
+        self.assertEqual(stopped, [True])
+        self.assertEqual(git(self.bare, "branch", "--list", "hb/*"), "")

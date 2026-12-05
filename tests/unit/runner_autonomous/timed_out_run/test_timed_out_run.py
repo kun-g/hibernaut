@@ -171,9 +171,10 @@ def test_an_executors_own_timeout_is_a_failure_not_the_run_limit(tmp_path):
     assert result.error_summary == "TimeoutError: the model API did not answer"
 
 
-def test_a_resumed_stage_that_timed_out_goes_on_without_its_used_approval(tmp_path):
-    # The Run resuming an approved stage may have used the one-time grant it carried before it ran out of time (N1-A),
-    # and the next one resumes the same stage, not told to develop again by a note.
+async def _resume_stage(tmp_path, wake_kind):
+    # A node stage suspended under req_delivery resumes (a person's approval, or the timer of a delivery wait), and the
+    # Run runs out of time; the bridge is then woken by its timer if it waits.
+    from agent_runtime.core.models import SessionRef, Suspend
     from tests.support.autonomous_runner import FakePermissions, HubMemoryCaps
 
     seen = []
@@ -186,44 +187,59 @@ def test_a_resumed_stage_that_timed_out_goes_on_without_its_used_approval(tmp_pa
                 await asyncio.sleep(30)
             return Emit(messages=("delivered",), status="done")
 
-    async def run():
-        from agent_runtime.core.models import SessionRef, Suspend
-        affinity = WorkspaceAffinityStore(tmp_path / "aff.db")
-        hub = RunnerRelayHub(shared_token="test", affinity=affinity)
-        node = AutonomousNodeDaemon(runner_id="mbp-auto", max_concurrent=1,
-                                    executors_by_project={"demo": {"sde": Resuming()}})
-        hub.register_local_node(node)
-        bridge = AutonomousRunnerBridge(runner=hub, executor_id="sde", project_key="demo", timeout_seconds=0.2)
-        approved = AutonomousCheckpoint(work_key="w", runner_id="mbp-auto", inner_checkpoint="delivery_pending",
-                                        pending_request_id="req_delivery", deferred_id="call_1",
-                                        deferred_key="pr.merge:{}")
+    affinity = WorkspaceAffinityStore(tmp_path / "aff.db")
+    hub = RunnerRelayHub(shared_token="test", affinity=affinity)
+    node = AutonomousNodeDaemon(runner_id="mbp-auto", max_concurrent=1,
+                                executors_by_project={"demo": {"sde": Resuming()}})
+    hub.register_local_node(node)
+    bridge = AutonomousRunnerBridge(runner=hub, executor_id="sde", project_key="demo", timeout_seconds=0.2)
+    stage = AutonomousCheckpoint(work_key="w", runner_id="mbp-auto", inner_checkpoint="launch_pending",
+                                 pending_request_id="req_stage", deferred_id="call_1", deferred_key="pr.merge:{}")
+    session = SessionRef(session_id="s", inbox_id="demo:main", executor_id="sde", status="suspended",
+                         pending_request_id="req_stage", checkpoint=stage.dump(), work_key="w")
+    if wake_kind == "approval":
+        resume = Event(inbox_id="demo:main", session_id="s", source="test", external_id="approved",
+                       payload={"event_type": "approval.decided", "approval_request_id": "req_stage", "approved": True})
+    else:
+        resume = Event(inbox_id="demo:main", session_id="s", source="timer:follow_up", external_id="delivery-wait",
+                       payload={"event_type": "suspend.elapsed", "approval_request_id": "req_stage"})
+    caps = HubMemoryCaps(FakePermissions({}))
+    try:
+        first = await bridge.execute([resume], session, caps)
+        if not isinstance(first, Suspend):
+            return seen, first, None
         session = SessionRef(session_id="s", inbox_id="demo:main", executor_id="sde", status="suspended",
-                             pending_request_id="req_delivery", checkpoint=approved.dump(), work_key="w")
-        answer = Event(inbox_id="demo:main", session_id="s", source="test", external_id="approved",
-                       payload={"event_type": "approval.decided", "approval_request_id": "req_delivery",
-                                "approved": True})
-        caps = HubMemoryCaps(FakePermissions({}))
-        try:
-            wait = await bridge.execute([answer], session, caps)
-            assert isinstance(wait, Suspend)
-            session = SessionRef(session_id="s", inbox_id="demo:main", executor_id="sde", status="suspended",
-                                 pending_request_id=wait.request_id, checkpoint=wait.session_checkpoint, work_key="w",
-                                 executor_session_id=wait.executor_session_id)
-            wake = Event(inbox_id="demo:main", session_id="s", source="timer:follow_up", external_id="wake",
-                         payload={"event_type": "suspend.elapsed", "approval_request_id": wait.request_id})
-            done = await bridge.execute([wake], session, caps)
-            return AutonomousCheckpoint.load(wait.session_checkpoint), done
-        finally:
-            await hub.stop()
-            node.close()
-            affinity.close()
+                             pending_request_id=first.request_id, checkpoint=first.session_checkpoint, work_key="w",
+                             executor_session_id=first.executor_session_id)
+        wake = Event(inbox_id="demo:main", session_id="s", source="timer:follow_up", external_id="wake",
+                     payload={"event_type": "suspend.elapsed", "approval_request_id": first.request_id})
+        return seen, first, await bridge.execute([wake], session, caps)
+    finally:
+        await hub.stop()
+        node.close()
+        affinity.close()
 
-    waiting, done = asyncio.run(run())
+
+def test_a_run_that_went_on_from_an_approval_is_not_sent_again_with_it(tmp_path):
+    # The Run started what a person approved (a launch, a delivery) and ran out of time. Sent again, the node's stage
+    # would take the same approval for a second go (N1-A): it stops and reports, its worktree kept.
+    seen, outcome, _ = asyncio.run(_resume_stage(tmp_path, "approval"))
+    assert len(seen) == 1
+    assert isinstance(outcome, Emit) and outcome.status == "failed"
+    assert "it went on from an approval, which is not used twice, so the task stops here" in outcome.messages[0]
+    assert "worktree on mbp-auto keeps the work so far" in outcome.messages[0]
+
+
+def test_a_stage_woken_by_its_timer_goes_on_in_that_stage(tmp_path):
+    # Nothing a person decided was used: the stage is resumed again, without a note the executor would take for a
+    # person's follow-up, and without the approval binding of a tool call.
+    seen, first, done = asyncio.run(_resume_stage(tmp_path, "timer"))
+    waiting = AutonomousCheckpoint.load(first.session_checkpoint)
     assert waiting.timeouts == 1 and waiting.waiting_node
     assert (waiting.deferred_id, waiting.deferred_key) == (None, None)
-    assert [e.event_id for e in waiting.pending_events] and waiting.pending_request_id == "req_delivery"
+    assert waiting.pending_request_id == "req_stage"
     [_, second] = seen
-    assert second[0] == ["test"]
+    assert second[0] == ["timer:follow_up"]
     assert not any("previous run" in text for text in second[1])
-    assert second[2:] == ("delivery_pending", "req_delivery")
+    assert second[2:] == ("launch_pending", "req_stage")
     assert done.messages == ("delivered",)

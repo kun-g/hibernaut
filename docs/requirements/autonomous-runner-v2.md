@@ -88,6 +88,6 @@ python -m agent_runtime.app.autonomous_node --config autonomous-node.toml
   - 主控旧、节点新：信封里没有这个字段，节点用自己的 `[projects.<p>.delivery]`，与升级前相同；主控回滚时节点配置里的交付段要一起恢复。
   - 主控发来节点不认识的交付键，或发来本该节点自己定的键：节点拒绝这个 Run（`refused`，`config_error`），任务回执写明「cannot deliver by the control host's settings (...); update this node」，不悄悄丢掉一项交付设置。
   自定义工厂执行器拿到的仍是节点自己的 ProjectConfig。
-- **N5 超时不丢工作** 写任务的自治 Run 跑满时限时，节点保留它的工作树（提交和没提交的改动都在），中断还在跑的交付检查后放槽；主控不当作完成，把同一批事件派回原节点，附一条说明让下一轮从工作树里的提交接着做，沿用原分支和原 PR。连续 3 次超时停下，以失败报给派活方，工作树仍保留，给任务发消息就从那里接着做。只读执行器超时仍按失败结束。
+- **N5 超时不丢工作** 写任务的自治 Run 跑满时限时，节点保留它的工作树（提交和没提交的改动都在），中断还在跑的交付检查后放槽；主控不当作完成，把同一批事件派回原节点，附一条说明让下一轮从工作树里的提交接着做，沿用原分支和原 PR。连续 3 次超时停下，以失败报给派活方，工作树仍保留，给任务发消息就从那里接着做；超时的那一轮是凭批准续上的，也这样停下，不把同一次批准用两次。只读执行器超时仍按失败结束。
 - 旧的 `[runner.autonomous].roles` 和节点端 `[hibernaut].roles` 继续接受 SDE。新配置用 `executors`。节点端可用 `[hibernaut].executors` 选择部署子集；省略时采用主控配置中的自治名单。使用独立节点配置且未列名单时，公开其中声明的可在节点运行的执行器。Steward 依赖主控状态，显式选择会报错。自治名单与旧 `runner.executors` 或 `runner.sde.roles` 重叠时启动失败。
 - 自定义执行器可在受信部署配置的 `[executors.<id>]` 中声明 `factory = "package.module:build"`。工厂接收执行器 ID 和 ProjectConfig，返回具有相同 ID 的 ExecutorPort，工具通过 `caps.permissions.check` 申请。需要批准时以返回的 `decision.request_id` 挂起，恢复后用原参数再检查一次。工厂代码需安装在执行它的节点上。默认占写租约；独立于工作区的实现可声明 `workspace_lease = false`。将 ID 加入自治名单即可。

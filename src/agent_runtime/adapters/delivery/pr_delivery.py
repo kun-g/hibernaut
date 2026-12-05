@@ -966,8 +966,7 @@ class PRDelivery:
             rec.wait_id, rec.base_moves = "", 0
             self._refuse_closed(req, rec)
             self._prepare(req, rec, is_interrupted)
-            self._checkpoint(is_interrupted)
-            self._push(req, rec, exact=exact, vet=vet)
+            self._push(req, rec, is_interrupted, exact=exact, vet=vet)
             self._open_pr(req, rec)
         self._confirm(req, rec)
         return True
@@ -1455,8 +1454,8 @@ class PRDelivery:
     # --- push and PR ---
 
     def _push(
-        self, req: DeliveryRequest, rec: DeliveryRecord, *, exact: bool = False,
-        vet: Callable[[str, str], str] | None = None,
+        self, req: DeliveryRequest, rec: DeliveryRecord, is_interrupted: Callable[[], bool] = _never, *,
+        exact: bool = False, vet: Callable[[str, str], str] | None = None,
     ) -> None:
         cfg, cwd = self._config, req.workdir
         if exact and self._local_head(req) != rec.head_sha:
@@ -1470,6 +1469,8 @@ class PRDelivery:
         if (listed[0] if listed else "") != rec.head_sha:
             # Never forced: a branch that gained commits elsewhere is reported instead of overwritten.
             source = rec.head_sha if exact else "HEAD"
+            # The last moment a stop can still keep the branch off the remote.
+            self._checkpoint(is_interrupted)
             proc = self._git(cwd, "push", "--quiet", cfg.remote, f"{source}:refs/heads/{rec.branch}", check=False)
             if proc.returncode != 0:
                 raise _remote_problem(f"push of {rec.branch} to {cfg.remote} was rejected", proc)
@@ -1686,7 +1687,7 @@ class PRDelivery:
             # resolve here goes back to the developer as a hand-back.
             rec.base_moves += 1
             self._prepare(req, rec, is_interrupted)
-            self._push(req, rec)
+            self._push(req, rec, is_interrupted)
             self._open_pr(req, rec)
             self._confirm(req, rec)
             if rec.state == "merged":
