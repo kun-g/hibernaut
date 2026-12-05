@@ -161,6 +161,9 @@ class TaskLink:
     task_id: str
     trace_id: str | None = None
     hop_count: int | None = None
+    # A failed Run gave the task back to Taskboard (release, so it is ready again), but the session still works on
+    # it: a later Run that delivers claims and completes it; one that does not reports nothing.
+    released: bool = False
 
 
 @dataclass(frozen=True, slots=True)

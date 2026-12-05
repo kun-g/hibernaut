@@ -324,7 +324,7 @@ def _superseded(
     dropped: list[TaskLink] = []
     seen = set(released)
     for link in candidates:
-        if link is None or (kept is not None and link.task_id == kept.task_id) or link.task_id in seen:
+        if link is None or link.released or (kept is not None and link.task_id == kept.task_id) or link.task_id in seen:
             continue
         seen.add(link.task_id)
         dropped.append(link)
@@ -339,6 +339,13 @@ def _emit_task_fields(link: TaskLink, emit: Emit) -> dict[str, Any]:
         # Still in progress until the PR is merged; the issue or PR closing (work.closed) marks it done.
         return _task_fields(link, "update_stage", "waiting_pr_merge")
     return _task_fields(link, "complete")
+
+
+def _delivers(outcome: RunOutcome) -> bool:
+    return (
+        isinstance(outcome, Emit) and outcome.status == "done" and outcome.delivery is not None
+        and outcome.delivery.state in ("local", "pr_open", "merged")
+    )
 
 
 def _routed_agent(
@@ -1586,7 +1593,7 @@ class AgentWorker:
         start_link = _task_link(batch, active_session)
         # An interruptible Run may be thrown away, and an interrupted Run writes nothing to the Outbox, so it releases
         # and claims together with its result. A resumed Run was claimed by the process that started it.
-        claimed_link = start_link if not allow_interrupt else None
+        claimed_link = start_link if not allow_interrupt and start_link is not None and not start_link.released else None
         released: set[str] = set()
         if claimed_link is not None:
             superseded = _superseded([previous_link], claimed_link, released)
@@ -2469,8 +2476,8 @@ class AgentWorker:
     ) -> None:
         self._enqueue_task_sync(inbox_id, extra, session_id, _task_fields(link, "release", "failed"), "error")
         current = self._sessions.get(session_id)
-        if current is not None and current.task_link is not None:
-            self._sessions.save(replace(current, task_link=None, updated_at=utc_now_iso()))
+        if current is not None:
+            self._sessions.save(replace(current, task_link=replace(link, released=True), updated_at=utc_now_iso()))
 
     def _archive_into(self, session: SessionRef, following: str) -> None:
         self._sessions.archive_session(session.session_id)
@@ -2503,6 +2510,14 @@ class AgentWorker:
         extra: dict[str, Any] = dict(report_metadata or {})
         # Set while the task goes on with other agents: it moves to that stage instead of being completed.
         elsewhere = "forwarded" if handed_over else "awaiting_return" if awaiting_returns else None
+        # A task an earlier Run released is taken back only by a Run that delivers it (12-05: #243 was merged from
+        # its resumed session, Taskboard never heard, and dispatched it again); otherwise it stays released.
+        held_release: TaskLink | None = None
+        if task_link is not None and task_link.released:
+            if _delivers(outcome):
+                task_link, claim_with_result = replace(task_link, released=False), True
+            else:
+                held_release, task_link = task_link, None
         self._sync_task_switch(
             inbox_id, extra, session_ref.session_id, superseded, task_link if claim_with_result else None
         )
@@ -2526,7 +2541,7 @@ class AgentWorker:
                         pending_request_id=None,
                         updated_at=utc_now_iso(),
                         parent_session_id=session_ref.parent_session_id,
-                        task_link=task_link if elsewhere == "awaiting_return" else None,
+                        task_link=task_link if elsewhere == "awaiting_return" else held_release,
                         forward=forward,
                     )
                 )
@@ -2577,7 +2592,9 @@ class AgentWorker:
                     failed = task_fields["task_action"] == "release"
                     self._enqueue_task_sync(inbox_id, extra, target_sid, task_fields, "error" if failed else "done")
                 keeps_link = task_fields.get("task_action") == "update_stage" and not handed_over
-                emit_link = task_link if keeps_link else None
+                emit_link = task_link if keeps_link else held_release
+                if task_link is not None and task_fields.get("task_action") == "release":
+                    emit_link = replace(task_link, released=True)
                 if target_sid != session_ref.session_id:
                     # Session rotation: archive old session while new session inherits correlation_key & work_key.
                     self._archive_into(session_ref, target_sid)
@@ -2636,7 +2653,7 @@ class AgentWorker:
                         pending_request_id=request_id,
                         updated_at=utc_now_iso(),
                         parent_session_id=session_ref.parent_session_id,
-                        task_link=task_link,
+                        task_link=task_link or held_release,
                         forward=forward,
                     )
                 )

@@ -10,7 +10,10 @@ from agent_runtime.core.models import MAX_FORWARD_HOPS, ForwardSpec, HeldReturn,
 def task_link_to_json(link: TaskLink | None) -> str | None:
     if link is None:
         return None
-    return json.dumps({"task_id": link.task_id, "trace_id": link.trace_id, "hop_count": link.hop_count})
+    data: dict[str, Any] = {"task_id": link.task_id, "trace_id": link.trace_id, "hop_count": link.hop_count}
+    if link.released:
+        data["released"] = True
+    return json.dumps(data)
 
 
 def task_link_from_json(raw: object) -> TaskLink | None:
@@ -27,6 +30,7 @@ def task_link_from_json(raw: object) -> TaskLink | None:
         task_id=task_id,
         trace_id=trace_id if isinstance(trace_id, str) else None,
         hop_count=hop_count if isinstance(hop_count, int) and not isinstance(hop_count, bool) else None,
+        released=fields.get("released") is True,
     )
 
 
