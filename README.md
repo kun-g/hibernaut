@@ -185,7 +185,7 @@ python3 scripts/run_updating.py --config hibernaut.toml
 | [`docs/taskboard.md`](docs/taskboard.md) | Taskboard 完整设计方案：职责边界、5 态状态机、DAG 解锁与异常传播、Flow 展开、与 Switchboard 的 Schema 契约、DDL 与门禁 |
 | [`docs/observability-ledger-design.md`](docs/observability-ledger-design.md) | 执行账本（Observability / Ledger）设计基线：定位与边界、双层数据契约、错误分类与分流、日志与计费、重放与 Memory 闸门；接线见架构文档 §11 |
 | [`docs/runner.md`](docs/runner.md) | Runner 执行面设计（v1.0 定稿）：`RunnerPort` 协议与双模传输、多节点注册与亲和、worktree 三道保险、CLI 驱动与看门狗；交互蓝图 [`docs/runner_blueprint.html`](docs/runner_blueprint.html) |
-| [自治执行节点](docs/requirements/autonomous-runner-v2.md) | 每台机器一个进程，同时接收开发、独立评审、CLI 和自定义执行器。通过 `[runner.autonomous].executors` 选择，挂起后回原节点续跑。主控上做完、PR 还开着的旧任务转到节点续时，节点接着用原分支（本机有原工作树就复用，没有就从远端检出），推到原 PR，标题不变。任务结束后主控自动回收原节点写树，离线或持租时等待重试。 |
+| [自治执行节点](docs/requirements/autonomous-runner-v2.md) | 每台机器一个进程，同时接收开发、独立评审、CLI 和自定义执行器。通过 `[runner.autonomous].executors` 选择，挂起后回原节点续跑。主控上做完、PR 还开着的旧任务转到节点续时，节点接着用原分支（本机有原工作树就复用，没有就从远端检出），推到原 PR，标题不变。任务结束后主控自动回收原节点写树，离线或持租时等待重试。开发 Run 跑满时限时节点保留工作树、停掉还在跑的交付检查，主控把同一批事件派回原节点接着做，连续超时 3 次才停下报告。 |
 | [`docs/glossary.md`](docs/glossary.md) | 术语表（术语以它为准） |
 | [`docs/requirements/system-steward.md`](docs/requirements/system-steward.md) | 系统 Steward 的需求（R/C 编号） |
 | [`AGENTS.md`](AGENTS.md) | 开发规范与提交门禁 |

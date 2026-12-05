@@ -82,6 +82,9 @@ class AutonomousCheckpoint:
     # the task's worktree in use).
     offline_nodes: tuple[str, ...] = ()
     busy_nodes: tuple[str, ...] = ()
+    # Runs of this batch that ended at the autonomous time limit in a row; the wait sends the batch again to the same
+    # node, whose worktree keeps their work, until the bridge's limit.
+    timeouts: int = 0
 
     def dump(self) -> str:
         return json.dumps(
@@ -101,6 +104,7 @@ class AutonomousCheckpoint:
                 "pending_events": [serialize_event(e) for e in self.pending_events],
                 "offline_nodes": list(self.offline_nodes),
                 "busy_nodes": list(self.busy_nodes),
+                **({"timeouts": self.timeouts} if self.timeouts else {}),
             },
             ensure_ascii=False,
         )
@@ -142,7 +146,12 @@ class AutonomousCheckpoint:
             pending_events=tuple(deserialize_event(e) for e in pending),
             offline_nodes=_names(data.get("offline_nodes")),
             busy_nodes=_names(data.get("busy_nodes")),
+            timeouts=_count(data.get("timeouts")),
         )
+
+
+def _count(raw: object) -> int:
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0 else 0
 
 
 def _names(raw: object) -> tuple[str, ...]:

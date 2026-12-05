@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import sqlite3
@@ -309,6 +310,11 @@ class _NodeRunCapabilities:
         raise ForwardRefused("autonomous node does not forward inboxes directly; return to hub", action="block")
 
 
+class _RunTimedOut(Exception):
+    # The Run reached req.timeout_seconds; an executor's own TimeoutError is a failure with its own cause.
+    pass
+
+
 @dataclass(slots=True)
 class _ActiveAutonomousRun:
     future: asyncio.Future[RunResult]
@@ -609,7 +615,16 @@ class AutonomousNodeDaemon:
                 try:
                     if interrupted.is_set():
                         task.cancel()
-                    return await asyncio.wait_for(task, timeout=req.timeout_seconds)
+                    done, _ = await asyncio.wait({task}, timeout=req.timeout_seconds)
+                    if done:
+                        return task.result()
+                    # Interrupted before cancelled: work the executor runs in threads (a delivery's checks) stops
+                    # at its next check of caps.is_interrupted instead of holding the slot past the limit.
+                    interrupted.set()
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await task
+                    raise _RunTimedOut
                 finally:
                     active.cancel_fn = None
 
@@ -652,7 +667,7 @@ class AutonomousNodeDaemon:
                     duration_ms=duration_ms,
                     error_summary="autonomous run interrupted",
                 )
-            except TimeoutError:
+            except _RunTimedOut:
                 duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
                 result = RunResult(
                     run_id=req.run_id,
