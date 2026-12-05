@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import tempfile
 import threading
@@ -196,6 +197,8 @@ _MIN_FOLLOWUPS = 2_000
 _SHRINKABLE = (("evidence", 500), ("summary", 1_000), ("review", 1_000), ("rationale", 500))
 # No CI result for this long while the base has moved past the PR: GitHub may never run CI for it.
 _EMPTY_CHECKS_GRACE = 300.0
+# How often a running repository check looks whether the delivery was stopped.
+_CHECK_POLL_SECONDS = 1.0
 CIResult = Literal["passed", "stale"]
 MergeStep = Literal["merged", "moved", "held"]
 _RUN_ID = re.compile(r"/actions/runs/([0-9]+)")
@@ -714,6 +717,13 @@ def _followup_list(notes: Sequence[str], room: int) -> str:
     return "\n".join([*shown, ending(len(lines) - len(shown))])
 
 
+def _kill_group(proc: subprocess.Popen[str]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        proc.kill()
+
+
 def _tail(text: str, limit: int = _TAIL) -> str:
     text = text.strip()
     return text if len(text) <= limit else "..." + text[-limit:]
@@ -771,6 +781,24 @@ class PRDelivery:
 
     def record(self, work_key: str) -> DeliveryRecord:
         return DeliveryRecord.from_dict(self._store.get(work_key))
+
+    def continue_pr(self, work_key: str, *, branch: str, pr_url: str) -> None:
+        # A task that moved here with its PR open starts its record with that PR, unless it has one already.
+        rec = self.record(work_key)
+        number = pr_url.rstrip("/").rsplit("/", 1)[-1]
+        if rec.pr_number or not number.isdigit():
+            return
+        # Only the PR's identity: nothing has been pushed from here yet, so the state stays as it is.
+        rec.branch, rec.pr_number, rec.pr_url = branch, int(number), pr_url
+        rec.history.append(f"continues PR #{number} of {branch}")
+        self._store.save(work_key, rec.to_dict())
+
+    def open_pr_of(self, work_key: str) -> tuple[str, str] | None:
+        # (branch, URL) of the PR this delivery goes on with: recorded, neither merged nor abandoned.
+        rec = self.record(work_key)
+        if rec.pr_number and rec.pr_url and rec.branch and rec.state not in ("merged", "abandoned"):
+            return rec.branch, rec.pr_url
+        return None
 
     def add_history(self, work_key: str, line: str) -> None:
         rec = self.record(work_key)
@@ -936,8 +964,9 @@ class PRDelivery:
                 raise _Problem("worktree HEAD changed while waiting for the PR", "等待 PR 时工作区提交已变化")
         else:
             rec.wait_id, rec.base_moves = "", 0
+            self._refuse_closed(req, rec)
             self._prepare(req, rec, is_interrupted)
-            self._push(req, rec, exact=exact, vet=vet)
+            self._push(req, rec, is_interrupted, exact=exact, vet=vet)
             self._open_pr(req, rec)
         self._confirm(req, rec)
         return True
@@ -1382,14 +1411,12 @@ class PRDelivery:
         for argv in cfg.checks:
             self._checkpoint(is_interrupted)
             try:
-                proc = subprocess.run(list(argv), cwd=cwd, env=self._env, capture_output=True, text=True,
-                                      timeout=cfg.check_timeout_seconds, check=False)
-                code, output = proc.returncode, proc.stdout + proc.stderr
+                code, output = self._check(list(argv), cwd, is_interrupted)
             except FileNotFoundError:
                 code, output = 127, f"{argv[0]}: command not found"
-            except subprocess.TimeoutExpired:
-                code, output = 124, f"timed out after {cfg.check_timeout_seconds:g}s"
             results.append({"command": shlex.join(argv), "exit_code": code, "output": _tail(output)})
+        # A stop that came while the last check ran ends the delivery here, not after a push.
+        self._checkpoint(is_interrupted)
         rec.checks, rec.checked_sha = results, rec.head_sha
         failed = [r for r in results if r["exit_code"] != 0]
         if failed:
@@ -1401,11 +1428,34 @@ class PRDelivery:
             raise _Handback(message, {"kind": "checks", "base": label, "base_sha": rec.base_sha,
                                       "branch": rec.branch, "head": rec.head_sha, "failed": detail})
 
+    def _check(self, argv: list[str], cwd: Path, is_interrupted: Callable[[], bool]) -> tuple[int, str]:
+        # A check is stopped as soon as the delivery is (a new event, the Run's time limit), not after it finishes:
+        # a full test run can take many minutes. Its own process group, so test workers it started go with it.
+        limit = self._config.check_timeout_seconds
+        deadline = time.monotonic() + limit
+        with subprocess.Popen(argv, cwd=cwd, env=self._env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, errors="replace", start_new_session=True) as proc:
+            finished = False
+            try:
+                while True:
+                    try:
+                        out, err = proc.communicate(timeout=max(0.0, min(_CHECK_POLL_SECONDS,
+                                                                        deadline - time.monotonic())))
+                        finished = True
+                        return proc.returncode, out + err
+                    except subprocess.TimeoutExpired:
+                        self._checkpoint(is_interrupted)
+                        if time.monotonic() >= deadline:
+                            return 124, f"timed out after {limit:g}s"
+            finally:
+                if not finished:
+                    _kill_group(proc)
+
     # --- push and PR ---
 
     def _push(
-        self, req: DeliveryRequest, rec: DeliveryRecord, *, exact: bool = False,
-        vet: Callable[[str, str], str] | None = None,
+        self, req: DeliveryRequest, rec: DeliveryRecord, is_interrupted: Callable[[], bool] = _never, *,
+        exact: bool = False, vet: Callable[[str, str], str] | None = None,
     ) -> None:
         cfg, cwd = self._config, req.workdir
         if exact and self._local_head(req) != rec.head_sha:
@@ -1416,6 +1466,8 @@ class PRDelivery:
             raise _Problem(f"the branch has changes the passed review has not seen ({unseen}); nothing was pushed",
                            "分支上有评审没看过的改动，未推送")
         listed = self._git(cwd, "ls-remote", cfg.remote, f"refs/heads/{rec.branch}").stdout.split()
+        # The last moment a stop can still keep the branch off the remote, or a PR from being opened for it.
+        self._checkpoint(is_interrupted)
         if (listed[0] if listed else "") != rec.head_sha:
             # Never forced: a branch that gained commits elsewhere is reported instead of overwritten.
             source = rec.head_sha if exact else "HEAD"
@@ -1511,6 +1563,25 @@ class PRDelivery:
         # Checked before preparing: once the pushed head is merged, merging the base back in would bump again.
         return self._adopt_merged(rec, self._list_prs(req.workdir, rec.branch), rec.pushed_sha)
 
+    def _refuse_closed(self, req: DeliveryRequest, rec: DeliveryRecord) -> None:
+        # Before anything is pushed: the branch may carry another PR too, which a push would change.
+        if not rec.pr_number or rec.state == "merged":
+            return
+        view = self._gh(req.workdir, "pr", "view", str(rec.pr_number), "--json", "state")
+        try:
+            state = cast(dict[str, Any], json.loads(view.stdout)).get("state")
+        except (json.JSONDecodeError, TypeError, AttributeError):
+            state = None
+        if state == "CLOSED":
+            raise self._closed(rec)
+
+    @staticmethod
+    def _closed(rec: DeliveryRecord) -> _Problem:
+        # A person closed this delivery's PR without merging it; another one on the branch is not ours to change.
+        return _Problem(f"PR #{rec.pr_number} of {rec.branch} was closed without merging, so no new PR was opened; "
+                        "reopen it and approve to retry, or abandon the delivery",
+                        f"本任务的 PR #{rec.pr_number} 已被关闭，没有再开新 PR")
+
     def _open_pr(self, req: DeliveryRequest, rec: DeliveryRecord) -> None:
         cwd = req.workdir
         if req.session_id and self._config.auto_merge:
@@ -1524,14 +1595,22 @@ class PRDelivery:
         prs = self._list_prs(cwd, rec.branch)
         if self._adopt_merged(rec, prs, rec.head_sha):
             return
-        title, body = self._title(req), self._body(req, rec)
+        body = self._body(req, rec)
+        recorded = next((p for p in prs if rec.pr_number and int(p["number"]) == rec.pr_number), None)
+        if recorded is not None and recorded.get("state") == "CLOSED":
+            raise self._closed(rec)
         existing = next((p for p in prs if p.get("state") == "OPEN"), None)
         if existing is not None:
+            found = rec.pr_number != int(existing["number"])
             rec.pr_number, rec.pr_url = int(existing["number"]), str(existing["url"])
             rec.state = "pr_open"
             self._store.save(req.work_key, rec.to_dict())
-            self._gh(cwd, "pr", "edit", str(rec.pr_number), "--title", title, "--body", body)
+            # The PR keeps its title: a later task on its branch (the next message of the same work) is not its name.
+            self._gh(cwd, "pr", "edit", str(rec.pr_number), "--body", body)
+            if found:
+                rec.history.append(f"PR #{rec.pr_number} updated")
             return
+        title = self._title(req)
         proc = self._gh(cwd, "pr", "create", "--base", self._config.base_branch, "--head", rec.branch,
                         "--title", title, "--body", body)
         url = next((line.strip() for line in reversed(proc.stdout.splitlines()) if line.strip()), "")
@@ -1608,7 +1687,7 @@ class PRDelivery:
             # resolve here goes back to the developer as a hand-back.
             rec.base_moves += 1
             self._prepare(req, rec, is_interrupted)
-            self._push(req, rec)
+            self._push(req, rec, is_interrupted)
             self._open_pr(req, rec)
             self._confirm(req, rec)
             if rec.state == "merged":

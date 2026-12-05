@@ -15,7 +15,8 @@
       "type": "string",
       "enum": [
         "done",
-        "failed"
+        "failed",
+        "needs_person"
       ]
     }
   },

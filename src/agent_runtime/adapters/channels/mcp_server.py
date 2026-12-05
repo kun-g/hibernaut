@@ -599,8 +599,10 @@ class MCPServerAdapter:
         raise KeyError(tool_name)
 
     def _abandon_delivery(self, args: dict[str, Any], remote: bool) -> dict[str, Any]:
-        if self._deliveries is None or self._usage is None:
-            raise ValueError("delivery records are not attached to MCPServerAdapter")
+        if self._deliveries is None:
+            return {"abandoned": False, "reason": "delivery records are unavailable"}
+        if self._usage is None:
+            return {"abandoned": False, "reason": "workspace usage is unavailable"}
         work_key = str(args["work_key"])
         actor = str(args.get("actor") or "").strip() or ("mcp (remote)" if remote else "mcp")
         reason = str(args["reason"]).strip()

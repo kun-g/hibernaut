@@ -6,6 +6,7 @@ import fcntl
 import json
 import logging
 import os
+import resource
 import signal
 import ssl
 import sys
@@ -396,6 +397,7 @@ async def serve(config: AutonomousNodeServiceConfig, token: str, stop: asyncio.E
     finally:
         stopping.cancel()
         await agent.stop()
+        await daemon.stop_runs()
         daemon.close()
         db.close()
         _log.info("autonomous node %s stopped", config.runner_id)
@@ -409,6 +411,27 @@ async def _run(config: AutonomousNodeServiceConfig, token: str) -> int:
     return await serve(config, token, stop)
 
 
+OPEN_FILES_WANTED: Final = 65536
+
+
+def raise_open_file_limit(wanted: int = OPEN_FILES_WANTED) -> tuple[int, int] | None:
+    # launchd starts a job with a soft limit of 256 open files. The repository checks a delivery runs inherit it, and
+    # pytest -n auto then fails with EMFILE in the daemon tests: every delivery from the MBP node failed this way (12-05).
+    # Returns (old, new) when the soft limit was raised.
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft == resource.RLIM_INFINITY or soft >= wanted:
+        return None
+    for target in (wanted if hard == resource.RLIM_INFINITY else min(wanted, hard), 10240):
+        if target <= soft:
+            return None
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        except (ValueError, OSError):
+            continue  # macOS refuses more than kern.maxfilesperproc
+        return soft, target
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m agent_runtime.app.autonomous_node",
@@ -418,6 +441,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", action="store_true", help="Validate config, print capabilities JSON, exit")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
+    if (raised := raise_open_file_limit()) is not None:
+        logging.getLogger(__name__).info("open file limit raised from %d to %d", *raised)
     try:
         config = load_autonomous_node_config(args.config)
         config.ssl_context()

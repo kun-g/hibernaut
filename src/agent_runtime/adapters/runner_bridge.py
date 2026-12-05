@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import sys
 from collections.abc import Callable, Coroutine, Mapping, Sequence
@@ -19,7 +20,7 @@ from agent_runtime.core.models import (
     Suspend,
     new_id,
 )
-from agent_runtime.core.ports import PermissionPort, RunCapabilities
+from agent_runtime.core.ports import PermissionPort, RunCapabilities, RunContext
 from runner.protocol import (
     InterruptReason,
     InterruptRequest,
@@ -393,27 +394,37 @@ async def follow_run(
     caps: RunCapabilities,
     stop: asyncio.Event,
     poll: float,
+    *,
+    park: Callable[[], RunContext | None] | None = None,
 ) -> bool:
     # Waits for the Run, interrupting it once new events arrive; True when it did. When the caller is cancelled
     # (interrupt policy or shutdown) the Run is stopped and waited for: it must not outlive the caller, or the next Run
-    # on the same work_key would start a second CLI in the same worktree.
+    # on the same work_key would start a second CLI in the same worktree. The exception is a Run that a stop detached:
+    # park is asked on every poll until it hands back the Run's context, from then on the wait is a detachable stretch,
+    # and a detached Run goes on where it runs for the next process to rejoin.
     interrupted = False
     accepted = False
-    try:
-        while not run_task.done():
-            if not accepted and caps.is_interrupted():
-                interrupted = True
-                stop.set()
-                accepted = await try_interrupt(ports, run_id, "new_event")
-            await asyncio.wait({run_task}, timeout=poll)
-    except asyncio.CancelledError:
-        stop.set()
-        await uncancellable(stop_run(ports, run_task, run_id, poll))
-        telemetry = stopped_telemetry(run_task)
-        if telemetry is not None:
-            # It says which node ran (and stopped) the Run; the worker records it.
-            raise RunCancelled(telemetry.stderr or "interrupted", telemetry=telemetry) from None
-        raise
+    parked: RunContext | None = None
+    with contextlib.ExitStack() as stack:
+        try:
+            while not run_task.done():
+                if park is not None and parked is None and (parked := park()) is not None:
+                    stack.enter_context(parked.detachable())
+                if not accepted and caps.is_interrupted():
+                    interrupted = True
+                    stop.set()
+                    accepted = await try_interrupt(ports, run_id, "new_event")
+                await asyncio.wait({run_task}, timeout=poll)
+        except asyncio.CancelledError:
+            if parked is not None and parked.detached():
+                raise
+            stop.set()
+            await uncancellable(stop_run(ports, run_task, run_id, poll))
+            telemetry = stopped_telemetry(run_task)
+            if telemetry is not None:
+                # It says which node ran (and stopped) the Run; the worker records it.
+                raise RunCancelled(telemetry.stderr or "interrupted", telemetry=telemetry) from None
+            raise
     return interrupted
 
 
