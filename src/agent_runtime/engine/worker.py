@@ -427,6 +427,7 @@ class AgentWorker:
         new_event_policy: NewEventPolicy = "defer",
         interrupt_poll_interval_seconds: float = 0.02,
         max_interrupt_restarts: int = 10,
+        reject_approval: Callable[[SessionRef, str], None] | None = None,
         # When the next morning digest goes out (a to_utc_iso() time); None asks for every approval at once.
         next_digest: Callable[[], str] | None = None,
         # Places work again as if it came in now (EventHandler.readmit); None: it goes to the main inbox as it is.
@@ -473,6 +474,7 @@ class AgentWorker:
         self._new_event_policy: NewEventPolicy = new_event_policy
         self._interrupt_poll_interval_seconds = interrupt_poll_interval_seconds
         self._max_interrupt_restarts = max_interrupt_restarts
+        self._reject_approval = reject_approval
         self._next_digest = next_digest
         self._readmit = readmit
         self._wake_signals: dict[str, asyncio.Event] = {}
@@ -927,6 +929,9 @@ class AgentWorker:
         except Exception:
             logging.getLogger(__name__).exception("Consultation failed for %s", data["request"])
         findings = "\n".join(filter(None, (data["findings"], advice.message)))
+        if advice.action == "reject" and self._reject_approval is not None:
+            self._reject_approval(asker, findings)
+            return
         if advice.action == "upstream":
             question = self._dispatcher_question(event.inbox_id, agent or "", {**data, "findings": findings})
             if question is not None:

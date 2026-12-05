@@ -20,6 +20,7 @@ from agent_runtime.core.models import (
     OutboxMessage,
     OutboxStatus,
     QUESTION_SOURCE,
+    REJECTION_SOURCE,
     SessionRef,
     SessionStatus,
     TimerKind,
@@ -97,6 +98,25 @@ class SQLiteInboxAdapter:
                 ),
             )
         return replace(stored, seq=cursor.lastrowid), is_duplicate
+
+    def has_approval_reply(self, inbox_id: str, request: str) -> bool:
+        return self._db.fetchone("SELECT 1 FROM event_inbox WHERE inbox_id = ? AND status IN ('pending', 'processing') "
+                                 "AND json_extract(payload_json, '$.approval_request_id') = ? "
+                                 "AND json_type(payload_json, '$.approved') IN ('true', 'false') LIMIT 1",
+                                 (inbox_id, request)) is not None
+
+    def approval_rejections(self, after: int) -> list[tuple[int, str]]:
+        # The accepted decision itself is the report record, including when the process restarts before the next patrol.
+        rows = self._db.fetchall("SELECT seq, inbox_id, external_id, payload_json FROM event_inbox "
+                                 "WHERE source = ? AND seq > ? AND status NOT IN ('dropped', 'failed') ORDER BY seq",
+                                 (REJECTION_SOURCE, after))
+        lines: list[tuple[int, str]] = []
+        for row in rows:
+            data = json.loads(row["payload_json"])
+            task = data.get("task") or row["inbox_id"]
+            reason = " ".join(str(data["comment"]).split())
+            lines.append((int(row["seq"]), f"{task}（审批 {row['external_id']}）：已拒绝，保留改动。{reason}"))
+        return lines
 
     def consultation(self, request_id: str) -> tuple[str, str] | None:
         # Where a dispatcher consultation on this approval stands: ("open", inbox) while a question to any dispatcher
@@ -632,10 +652,18 @@ class SQLiteOutboxAdapter:
         # held for the digest or still retrying is pending.
         row = self._db.fetchone(
             "SELECT content, status FROM outbox WHERE json_extract(metadata_json, '$.kind') = 'approval_request' "
-            "AND json_extract(metadata_json, '$.approval_request_id') = ? ORDER BY seq DESC LIMIT 1",
+            "AND coalesce(json_extract(metadata_json, '$.approval_request_id'), json_extract(metadata_json, '$.request_id')) "
+            "= ? ORDER BY seq DESC LIMIT 1",
             (request_id,),
         )
         return None if row is None else (str(row["content"]), row["status"] != "pending")
+
+    def withdraw_approval(self, request_id: str) -> None:
+        # Only unsent cards for the exact request. Sent cards and the resolution event retain the audit trail.
+        with self._db.transaction() as conn:
+            conn.execute("DELETE FROM outbox WHERE status = 'pending' AND json_extract(metadata_json, '$.kind') = "
+                         "'approval_request' AND coalesce(json_extract(metadata_json, '$.approval_request_id'), "
+                         "json_extract(metadata_json, '$.request_id')) = ?", (request_id,))
 
     def mark_sent(self, message_id: str) -> None:
         with self._db.transaction() as conn:

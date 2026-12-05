@@ -128,6 +128,7 @@ from agent_runtime.adapters.runner_bridge import Grant, ToolPolicy, apply_answer
 from agent_runtime.adapters.storage_sqlite.tasks import SQLiteTaskMetadataStore
 from agent_runtime.core.models import (
     ADVICE_SOURCE,
+    REJECTION_SOURCE,
     PR_WAKE_SOURCE,
     TASK_CONTEXT_KEY,
     Emit,
@@ -437,6 +438,22 @@ def _developer_state(checkpoint: str | None) -> _State | None:
     if wrapped is not None and wrapped.waiting_node:
         return None
     return _State.load(wrapped.inner_checkpoint if wrapped is not None else checkpoint)
+
+
+def stoppable_approval(checkpoint: str | None) -> str:
+    state = _developer_state(checkpoint)
+    if (state is None or not _for_dispatcher(state) or state.reason.startswith(WAIT_IDLE)
+            or state.stage not in ("needs_input", "delivery_pending", "incomplete", "launch_pending")):
+        return ""
+    # Declining a review may deliver unreviewed work; declining a node tool resumes development.
+    return state.stage
+
+
+def approval_question(checkpoint: str | None) -> str:
+    state = _developer_state(checkpoint)
+    if state is None or state.stage != "needs_input":
+        return ""
+    return f"{state.reason}\n{state.decision.get('approve', '')}"
 
 
 def escalation(checkpoint: str | None) -> dict[str, Any] | None:
@@ -878,7 +895,10 @@ class SDEExecutor:
                 state.triage_log, state.triaged, state.recommendation, state.urgent = [], 0, "", False
                 state.question_escalated = False
             who = "the dispatcher" if advice is not None else "a person"
-            # A declined tool call is not a stop: the developer is told to do without it, as RunnerExecutorBridge does.
+            if not approved and any(e.source == REJECTION_SOURCE and e.payload.get("approval_request_id") == pending_id
+                                    for e in events):
+                return self._stopped(session_id, native, state, f"派活方拒绝，任务结束。{comment}")
+            # A declined tool call resumes development without that tool.
             if not approved and state.stage != "tool_pending":
                 if state.stage == "review_pending":
                     return await self._finish(session_id, native, state, caps, review="pending",
