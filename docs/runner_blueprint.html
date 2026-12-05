@@ -1577,7 +1577,7 @@
                 <rect x="24" y="48" width="210" height="90" rx="8" fill="var(--bg-subtle)" stroke="var(--border)"/>
                 <text x="38" y="70" font-size="11.5" font-weight="700" fill="var(--text-primary)">新事件命中 hb-issue-42</text>
                 <text x="38" y="90" font-size="10.5" font-family="var(--font-mono)" fill="var(--accent)">亲和表 → mac-m4 (离线)</text>
-                <text x="38" y="110" font-size="10.5" fill="var(--text-muted)">心跳超 40s 已标 offline</text>
+                <text x="38" y="110" font-size="10.5" fill="var(--text-muted)">心跳超 180s 已标 offline</text>
                 <text x="38" y="128" font-size="10.5" fill="var(--text-muted)">不计失败、不消耗重试</text>
 
                 <line x1="234" y1="74" x2="314" y2="74" stroke="var(--accent)" stroke-width="1.7" marker-end="url(#arr-q2a)"/>
@@ -2458,7 +2458,7 @@ res = await runner_port.run(req)`,
         steps: [
           {
             step: 'STEP 00', title: 'Mac 合盖心跳超时摘除', mod: 'transport',
-            desc: '连续 2 次心跳（40s）无入站帧，Hub 将 mac-m4 标为 offline，关联 work_key 保持 pending。',
+            desc: '超过 180s 无 pong，Hub 将 mac-m4 标为 offline，关联 work_key 保持 pending。',
             items: [{ kind: '状态', title: 'node=offline (不计失败)', body: '已绑定 mac-m4 的 work_key 绝不漂移到 VPS\n不消耗重试额度' }]
           },
           {
