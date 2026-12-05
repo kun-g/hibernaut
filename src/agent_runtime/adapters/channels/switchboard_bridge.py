@@ -79,7 +79,7 @@ _BLOCKER_REPLIES = {
     "return_withheld": "任务结果未能返回，请在 hb 查看这次转交。",
     "forward_refused": "任务转交被拒绝，请在 hb 查看转交权限。",
 }
-_BLOCKED_STATUSES = frozenset({"failed", "stopped", "refused"})
+_BLOCKED_STATUSES = frozenset({"failed", "stopped", "refused", "needs_person"})
 
 
 class IngestSink(Protocol):

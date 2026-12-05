@@ -82,6 +82,7 @@
         "failed",
         "stopped",
         "refused",
+        "needs_person",
         null
       ]
     },

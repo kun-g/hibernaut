@@ -332,9 +332,9 @@ def _superseded(
 
 
 def _emit_task_fields(link: TaskLink, emit: Emit) -> dict[str, Any]:
-    if emit.status == "failed":
+    if emit.status in ("failed", "needs_person"):
         # release returns the task to ready without a new dispatch, so a failing task does not loop.
-        return _task_fields(link, "release", "failed")
+        return _task_fields(link, "release", emit.status)
     if emit.delivery is not None and emit.delivery.state == "pr_open":
         # Still in progress until the PR is merged; the issue or PR closing (work.closed) marks it done.
         return _task_fields(link, "update_stage", "waiting_pr_merge")
