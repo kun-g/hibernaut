@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from agent_runtime.adapters.autonomous_protocol import AutonomousCheckpoint
+from agent_runtime.adapters.autonomous_protocol import AutonomousCheckpoint, Handover, handover_pr
 from agent_runtime.adapters.delivery import (
     CHANGE_KINDS,
     DeliveryDetached,
@@ -675,23 +675,24 @@ class SDEExecutor:
         executor._terminal = None
         return executor
 
-    def handover(self, session: SessionRef) -> str:
+    def handover(self, session: SessionRef) -> Handover:
         work_key = session.work_key or session.correlation_key or ""
         key = self._worktrees.workspace_key(session.inbox_id, work_key) if work_key else ""
         record = self._worktrees.workspace_record(key) if key else None
+        delivery = self._delivery.record(key) if self._delivery is not None and key else None
+        branch = delivery.branch if delivery is not None and delivery.state == "pr_open" and delivery.pr_url else ""
         lines: list[str] = []
         if record is not None:
-            lines.append(f"Its work was in {record.workdir} on branch {record.branch} on the control host. That "
-                         "worktree stays there: only what was pushed to the remote reaches you (look for the branch "
-                         "with git ls-remote).")
-        delivery = self._delivery.record(key) if self._delivery is not None and key else None
-        if delivery is not None and delivery.state == "pr_open" and delivery.pr_url:
-            # The node names its own branch, which may or may not be the PR's; the report says which way it went.
-            lines.append(f"Its PR {delivery.pr_url} (branch {delivery.branch}) was left open. If this message asks for "
-                         "changes to it, start from that branch (fetch it from the repository the PR belongs to and "
-                         "check it out over your worktree's branch). Say in your report whether your delivery updated "
-                         "that PR or opened a new one that supersedes it.")
-        return "\n\n".join(lines)
+            lines.append(f"Its work was in {record.workdir} on branch {record.branch} on the machine that ran it then."
+                         + ("" if branch else " Unless that is this machine, only what was pushed to the remote reaches "
+                            "you (look for the branch with git ls-remote)."))
+        if delivery is not None and branch:
+            # The node's worktree is on this branch (handover_branch), so its delivery updates this PR.
+            lines.append(f"Its PR {delivery.pr_url} (branch {branch}) was left open. The task goes on there: your "
+                         "worktree has that branch checked out (the same worktree when this machine has it, otherwise "
+                         "fetched from the remote), and the delivery step pushes it and updates that PR. Do not "
+                         "start another branch.")
+        return Handover("\n\n".join(lines), branch, delivery.pr_url if delivery is not None and branch else "")
 
     async def execute(
         self,
@@ -1023,9 +1024,13 @@ class SDEExecutor:
             primary_checkout=checkout or Path(str(explicit)),
             explicit_workdir=explicit,
             inbox_id=inbox_id,
+            branch=continued[0] if (continued := await asyncio.to_thread(self._continued_pr, inbox_id, work_key,
+                                                                          targets)) else None,
         )
         if not workdir.is_dir():
             raise ReviewAborted(f"workdir {workdir} does not exist")
+        if continued is not None:
+            requirements = await asyncio.to_thread(self._continue_delivery, inbox_id, work_key, continued, requirements)
         state = _State(stage="develop", workdir=str(workdir), base_ref=last_text(targets, "base_ref") or "",
                        requirements=requirements, work_key=work_key, inbox_id=inbox_id, thin_development=self._remote is not None, title=last_text(targets, "title") or "",
                        issue=source_issue(targets, work_key), reply=task_reply_route(events, session))
@@ -1034,6 +1039,35 @@ class SDEExecutor:
         except ValueError as exc:
             raise ReviewAborted(str(exc)) from exc
         return state
+
+    def _continued_pr(self, inbox_id: str, work_key: str, targets: Sequence[Event]) -> tuple[str, str] | None:
+        # The open PR (branch, URL) a task goes on with when it has no workspace here: the one a handover names, which
+        # the delivery record keeps before the workspace is made (a first turn that fails still leaves it for the
+        # next message), else the one the record kept.
+        key = self._worktrees.workspace_key(inbox_id, work_key)
+        named = handover_pr(targets)
+        if self._delivery is None:
+            return named
+        if named is not None:
+            self._delivery.continue_pr(key, branch=named[0], pr_url=named[1])
+            return named
+        record = self._worktrees.workspace_record(key)
+        if record is not None and record.status == "ready":
+            return None
+        # No workspace, or one whose creation did not finish: made again from the PR's branch, not the base.
+        return self._delivery.open_pr_of(key)
+
+    def _continue_delivery(self, inbox_id: str, work_key: str, continued: tuple[str, str], requirements: str) -> str:
+        # When the worktree could not go on from the PR's branch, the developer is told so rather than what the
+        # handover promised.
+        branch, url = continued
+        record = self._worktrees.workspace_record(self._worktrees.workspace_key(inbox_id, work_key))
+        if record is None or record.branch != branch:
+            on = record.branch if record is not None else "a new branch"
+            return (f"{requirements}\n\nNote: this worktree is on {on}, not on {branch} of {url}, which was found "
+                    "neither in this checkout nor on the remote. The delivery step opens a new PR for it; say so in "
+                    "your report.")
+        return requirements
 
     def _pin(self, state: _State, selection: Selection) -> None:
         # One commit per task: a later task on the same work_key and workdir keeps the recorded one.
@@ -2053,7 +2087,7 @@ class SDEExecutor:
             merged = state.node_head
         try:
             res = await self._remote.reclaim(owner_scope=state.inbox_id or "-", work_key=self._work_key(state),
-                                             merged_head=merged)
+                                             merged_head=merged, runner_id=state.runner_id)
         except Exception as exc:  # noqa: BLE001 -- the node may be away; the task is done either way
             return f"Runner worktree: kept on {state.runner_id} ({type(exc).__name__}: {exc})"
         if res.reclaimed:

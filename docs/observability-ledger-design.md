@@ -12,7 +12,7 @@
 - `schemas/v1/run_record.schema.json`：HB + Runner 单次执行的区间档案（`runs` + `run_events` M:N 桥接表）。
 - **1.1 Switchboard 兼容**：保留 `switchboard/ports.py` 现有关键字签名，增补可选 `correlation_key` / `scope` / `trace_id` / `severity`，经 `SwitchboardLedgerAuditAdapter` 脱敏转写。
 - **1.2 `trace_id` 传播**：Schema 预留可选 `trace_id`，初期靠 `correlation_key` + `event_id` 串联，后续沿 `CanonicalEvent.metadata._trace_id` 透传。
-- **1.3 `Emit` 终态**：保留 `outcome_kind="emit"` 并单列 `emit_status`（`done | failed | stopped | refused`）；成功定义 = `silent` 或 (`emit` 且 `emit_status == "done"`)。
+- **1.3 `Emit` 终态**：保留 `outcome_kind="emit"` 并单列 `emit_status`（`done | failed | stopped | refused | needs_person`）；成功定义 = `silent` 或 (`emit` 且 `emit_status == "done"`)。
 
 ## 3. `ErrorKind` 三级纯函数分类器与分流（Q2）
 - **2.1 分类优先级**：① HB 内部异常 → ② `yetone/magpie` / CLI JSON 结构化错误码 → ③ 按 `executor_id` 专属正则扫 `stderr` 尾 4KB → 兜底信号/退出码/`unknown`。

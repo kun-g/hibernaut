@@ -544,6 +544,8 @@ gh_command = "gh"
 # [runner.autonomous]
 # executors = ["sde", "code-reviewer", "query"]   # 本机与远端节点可独立运行的已声明执行器
 # include_host_node = true
+# timeout_seconds = 3600.0                       # 一个自治 Run（开发、评审、交付检查整条）的上限。跑满时节点保留工作树，
+#                                                # 主控把同一批事件派回原节点接着做；连续超时 3 次停下，以失败报告
 # 节点上的交付按主控的 [projects.<p>.delivery]（随每个 Run 发出），节点配置只留接线。配置示例见 docs/requirements/autonomous-runner-v2.md
 
 # [runner.sde]                           # 可选，要求 relay：这些 SDE 角色的开发轮派到可写节点（runner.worker_service），
