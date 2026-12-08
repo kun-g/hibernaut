@@ -83,7 +83,7 @@ curl -s localhost:8080/events -H 'Content-Type: application/json' -d @docs/dispa
 
 本机还可把已授权的 SCYS 只读工具（搜索、详情、评论、航海手册与进度、课程等，写工具一律拒绝）共享给手动启动和 HB 托管的 Claude Code、Codex。入口为 `python -m agent_runtime.app.main host-mcp`（不装 HB 时用独立连接器 `python -m connectors`），Claude 打印模式可把逐次审批交给本机前台终端，安装与退出见[本机 SCYS MCP 试点](docs/host-mcp.md)。
 
-本机的 Claude Code 和 Codex 也可共享只读 Gmail 入口 `host_gmail`。搜索返回发件人、主题、日期、标签和邮件 ID。只有指定行程与订单服务的发件人域名可以取正文。登记和本机验收见[只读 Gmail](docs/host-mcp.md#只读-gmail)。
+本机的 Claude Code 和 Codex 也可共享只读 Gmail 入口 `host_gmail`。搜索返回发件人、主题、日期、标签和邮件 ID。取正文前会再次读取发件人元数据，只有两次检查都命中指定行程与订单服务的域名才请求全文。登记和本机验收见[只读 Gmail](docs/host-mcp.md#只读-gmail)。
 
 手动启动或 HB 托管的 Claude Code、Codex 也可通过权限中心申请合并指定 GitLab MR 的一个 head，并用原申请 ID 查询结果。中心要求该 head 的流水线在申请和执行前均已通过。默认关闭。部署、本人审批、会话恢复和回退见[GitLab 合并试点](docs/gitlab-merge-mcp.md)。
 

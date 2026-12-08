@@ -145,7 +145,10 @@ class GmailClient:
         if tool != _GET.name:
             raise ValueError("Unknown Gmail tool")
         message_id = args["message_id"]
-        _check_sender(self._message(message_id, _METADATA)["payload"])
+        sender_headers = [("format", "metadata"), ("fields", "id,payload/headers"), ("metadataHeaders", "From")]
+        # Recheck the same message's From without downloading its body if the sender has changed.
+        for _ in range(2):
+            _check_sender(self._message(message_id, sender_headers)["payload"])
         message = self._message(message_id, [("format", "full"), ("fields", "id,labelIds,payload")])
         _check_sender(message["payload"])
         return {**_metadata(message), "body": _body(message["payload"])}

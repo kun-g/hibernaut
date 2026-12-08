@@ -15,6 +15,7 @@ def text_part(text, **extra):
 class Mailbox:
     def __init__(self):
         self.calls = []
+        self.next_senders = None
         self.full_senders = None
         self.senders = ['"Rail" <ticket@12306.CN>']
 
@@ -23,6 +24,8 @@ class Mailbox:
         if path == "messages":
             return {"messages": [{"id": "abc"}]}
         senders = self.full_senders if dict(params)["format"] == "full" and self.full_senders is not None else self.senders
+        if self.next_senders is not None:
+            self.senders, self.next_senders = self.next_senders, None
         headers = [{"name": "From", "value": s} for s in senders]
         headers += [{"name": "Subject", "value": "Trip"}, {"name": "Date", "value": "today"},
                     {"name": "Bcc", "value": "hidden"}]
@@ -71,9 +74,18 @@ def test_allowed_body_excludes_attachments(mailbox):
     client, receipts, call = mailbox
     result = call("gmail_get", message_id="abc")
     assert json.loads(result["content"][0]["text"])["body"] == "confirmed"
-    assert [dict(params)["format"] for _, params in client.calls] == ["metadata", "full"]
+    assert [dict(params)["format"] for _, params in client.calls] == ["metadata", "metadata", "full"]
     assert receipts[-1]["outcome"] == "ok"
     assert "confirmed" not in json.dumps(receipts)
+
+
+def test_changed_sender_refused_without_requesting_body(mailbox):
+    client, receipts, call = mailbox
+    client.next_senders = ["private@example.org"]
+    result = call("gmail_get", message_id="abc")
+    assert result["isError"] and receipts[-1]["outcome"] == "refused"
+    assert [(path, dict(params)["format"]) for path, params in client.calls] == [
+        ("messages/abc", "metadata"), ("messages/abc", "metadata")]
 
 
 def test_sender_is_checked_on_retrieved_body(mailbox):
