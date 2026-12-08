@@ -18,7 +18,8 @@ def main(argv: list[str]) -> None:
         p = commands.add_parser(action)
         p.add_argument("profile", type=Path)
         if action == "register":
-            p.add_argument("--name", default=host.ALIAS)
+            p.add_argument("--service", choices=host.SERVICES, default="scys")
+            p.add_argument("--name")
             p.add_argument("--origin", help="SCYS origin or isolated loopback fixture")
             p.add_argument("--codex-home", type=Path, default=Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex"))
         elif action == "serve":
@@ -30,14 +31,15 @@ def main(argv: list[str]) -> None:
     args = parser.parse_args(argv)
     try:
         if args.action == "register":
-            host.register(args.profile, args.codex_home, args.name, args.origin)
+            name = f"host_{args.service}" if args.name is None else args.name
+            host.register(args.profile, args.codex_home, name, args.origin, args.service)
         elif args.action == "serve":
             asyncio.run(host.serve(args.profile, claude_approvals=args.claude_approvals))
         elif args.action == "entry":
-            spec = host.approval_entry(args.profile) if args.approval_prompt else host.entry(args.profile, "scys")
+            spec = host.approval_entry(args.profile) if args.approval_prompt else host.entry(args.profile, host.registered_service(args.profile))
             print(json.dumps(spec))
         elif args.action == "claude-permission":
-            host.connect(args.profile, "scys", permission_prompt=True)
+            host.connect(args.profile, host.registered_service(args.profile), permission_prompt=True)
         elif args.action == "revoke":
             host.revoke(args.profile)
         else:
