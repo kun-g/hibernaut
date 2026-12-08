@@ -96,6 +96,7 @@
 - **远端 Agent 节点**：经 `[runner]` 的 `relay` 模式连入的单槽位、单项目、只读 Runner（`python -m runner.agent_service`），只带一个 CLI 执行器，只执行显式指名该 agent 的事件。
 - **可写 SDE 节点**：`python -m runner.worker_service` 启动的 Runner，可多槽、在 `hb-*` worktree 里改代码，把新提交打成 git bundle 经 Relay 交回主控，由主控推 `hb/*`；节点不持有 GitHub 凭据。`[runner.sde]` 列出的 SDE 角色把开发轮派给它，评审与交付仍在主控。与只读的远端 Agent 节点是两种服务，配置互不通用。
 - **自治执行节点**：`python -m agent_runtime.app.autonomous_node` 启动的统一 Runner 节点，通过 `[runner.autonomous].executors` 承接开发（SDE）、独立评审、只读/通用 CLI 与自定义工厂执行器。节点声明自身环境与安全上限，主控按任务需求派发；开发、评审与 `PRDelivery` 在节点原地跑完，权限与挂起断点由主控托管，`include_host_node = true` 时主控本机亦以平权节点加入调度。需求见 [`requirements/autonomous-runner-v2.md`](requirements/autonomous-runner-v2.md)。
+- **Orca bot Agent / 回信终端**：`[bots.<id>]` 声明、由 Orca 里的一个 bot（`orca bot list` 里的名字）干活的 Agent，只在 `[projects.<p>] bots` 列了它的项目里注册。Steward 用 `forward_to_inbox` 带 `return_to` 派给它；它的 Run 过 `orca_bot.dispatch` 门禁后，从一个专为这件活开的 Orca 终端（**回信终端**）以 `handoff` 给 bot 开新对话，等第一行是 `HB-RESULT done` 或 `HB-RESULT failed` 的回信（**结果标记**），结果按回投回到派活的 Inbox。门禁只管发不发；bot 在 Orca 里做的事不经过 Hibernaut 的审批。
 - **开发后端**：SDE 的开发轮在哪里跑：本机（缺省），或经 `[runner.sde]` 在可写 SDE 节点上（`RemoteDevelopment`）。换后端不改评审、交付与审批。
 
 ## 测试分层

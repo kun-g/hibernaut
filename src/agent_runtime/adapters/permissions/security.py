@@ -92,6 +92,8 @@ class AutoModePermissionAdapter:
             "delete_resource",
             # Puts a queued memory proposal into effect; an agent approving its own would undo the queue.
             "memory_approve_proposal",
+            # Hands a task to a bot in Orca, which acts as the owner there, outside every gate of Hibernaut.
+            "orca_bot.dispatch",
         }
     )
     DEFAULT_BLOCK_TOOLS: frozenset[str] = frozenset(

@@ -167,6 +167,20 @@ skills = ["builtin:steward"]    # 可省略，默认即此项
 # [projects.hibernaut.permissions.roles.doc-checker]
 # allow = ["doc_checker.launch", "Read", "Grep", "Glob"]
 
+# 可选：由 Orca bot 干活的 Agent。项目 Steward 用 forward_to_inbox(target_agent="assistant", return_to=自己) 派给它，
+# Hibernaut 从一个专用的回信终端给 bot 开新对话发出任务，等第一行是 HB-RESULT done|failed 的回信，结果按回投回来。
+# 只在写了 bots = ["assistant"] 的项目里注册。每次派活先过 orca_bot.dispatch：默认找人批（bot 以你的身份在 Orca 里做事，
+# Hibernaut 的审批管不到），项目权限表写 allow = ["orca_bot.dispatch"] 才直接发。
+# [bots.assistant]
+# bot = "AI助理"                              # orca bot list 里的名字
+# worktree = "path:/Users/me/workspace"       # 回信终端开在 bot 那台机器 Orca 的哪个工作区
+# environment = "mbp"                         # 可选：Hibernaut 不在 bot 那台机器上时，orca environment list 里那台 Orca 的名字
+# timeout_minutes = 480                       # 这么久没收到结果按失败回去
+# description = "个人助理：整理资料、查日程；不改仓库"
+#
+# [projects.hibernaut]
+# bots = ["assistant"]
+
 [executors.cursor-agent]
 command = "cursor-agent"
 args = ["-p"]
