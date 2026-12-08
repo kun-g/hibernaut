@@ -72,6 +72,7 @@ from agent_runtime.adapters.executor_cli.orca import (
     default_transcript_roots,
 )
 from agent_runtime.adapters.executor_cli.attempt_notes import AttemptNotes
+from agent_runtime.adapters.executor_cli.orca_bot import OrcaBotExecutor, OrcaBotSpec, OrcaCLIMailbox
 from agent_runtime.adapters.executor_cli.steward import GlobalScope, GroupRoster
 from agent_runtime.adapters.executor_cli.look_around_report import LookAroundReporter
 from agent_runtime.adapters.executor_cli.look_around_followups import FailedRun, FollowupProject, LookAroundFollowups
@@ -829,8 +830,20 @@ def concurrency_limits(config: HibernautConfig) -> ConcurrencyLimits:
         projects={n: p.max_concurrency for n, p in config.projects.items() if p.max_concurrency is not None},
         executors=executors,
         agents={n: a.max_concurrency for n, a in config.agents.items() if a.max_concurrency is not None},
-        remote_executors=frozenset((*remote_executors(config.runner), *config.runner.autonomous.selected)),
+        # A bot's Run only polls Orca for its answer; the work runs on the bot's machine, so it takes no slot here.
+        remote_executors=frozenset((*remote_executors(config.runner), *config.runner.autonomous.selected,
+                                    *config.bots)),
     )
+
+
+def bot_executors(config: HibernautConfig, project: ProjectConfig) -> dict[str, ExecutorPort]:
+    return {
+        name: OrcaBotExecutor(
+            OrcaBotSpec(agent_id=name, bot=bot.bot, timeout_seconds=bot.timeout_seconds, poll_seconds=bot.poll_seconds),
+            OrcaCLIMailbox(worktree=bot.worktree, environment=bot.environment),
+        )
+        for name in project.bots if (bot := config.bots.get(name)) is not None
+    }
 
 
 def executor_quota_hold(
@@ -1828,6 +1841,7 @@ def build_daemon_from_config(
                 proj,
             )
             executors_by_project[proj.name].update(role_execs)
+            executors_by_project[proj.name].update(bot_executors(config, proj))
             selected = config.runner.autonomous.selected
             if daemon.runner is not None and selected:
                 if managed_host is not None:

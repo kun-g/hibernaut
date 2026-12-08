@@ -182,6 +182,8 @@ class ProjectConfig:
     description: str = ""
     # [projects.<p>.permissions]: which tools run, go to the Steward first, or wait for a person, over the defaults.
     permissions: PermissionTable | None = None
+    # The [bots.<id>] agents this project may hand work to; no other project registers them.
+    bots: tuple[str, ...] = ()
 
     def route(self, inbox_id: str, runtime_default: str | None = None) -> InboxRoute:
         bound = next((b.binding for b in (*self.expert_bindings, *self.inbox_bindings) if b.rule.matches(inbox_id)), None)
@@ -232,6 +234,76 @@ class RoleConfig:
     workdir: str = ""
     branch: str = ""
     max_concurrency: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BotConfig:
+    # [bots.<agent_id>]: an agent whose work a bot in Orca does (adapters/executor_cli/orca_bot.py).
+    agent_id: str
+    bot: str
+    # Orca workspace selector, on the bot's machine, where the mailbox terminal opens (e.g. path:/Users/me/workspace).
+    worktree: str
+    # A paired Orca server (`orca environment list`) when the bot is not on this host's Orca.
+    environment: str = ""
+    timeout_seconds: float = 8 * 3600.0
+    poll_seconds: float = 30.0
+
+
+_BOT_KEYS = frozenset({"bot", "worktree", "environment", "timeout_minutes", "poll_seconds", "description",
+                       "max_concurrency"})
+
+
+def parse_bots(raw: Any, taken: Iterable[str]) -> tuple[dict[str, BotConfig], dict[str, AgentConfig]]:
+    bots: dict[str, BotConfig] = {}
+    agents: dict[str, AgentConfig] = {}
+    declared = frozenset(taken)
+    for name, table in _Table(raw if raw is not None else {}, "bots").tables(_BOT_KEYS).items():
+        where = f"bots.{name}"
+        if name in declared:
+            raise ValueError(f"{where}: an agent or executor named '{name}' is declared already")
+        timeout = table.number("timeout_minutes", 480.0)
+        poll = table.number("poll_seconds", 30.0)
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError(f"{where}.timeout_minutes must be finite and positive")
+        if not math.isfinite(poll) or poll <= 0:
+            raise ValueError(f"{where}.poll_seconds must be finite and positive")
+        bots[name] = BotConfig(agent_id=name, bot=table.text("bot"), worktree=table.text("worktree"),
+                               environment=table.text("environment") if "environment" in table.raw else "",
+                               timeout_seconds=timeout * 60, poll_seconds=poll)
+        agents[name] = AgentConfig(name=name, executor=name, description=table.string("description").strip(),
+                                   max_concurrency=_max_concurrency(where, table.raw), orca_bot=bots[name].bot)
+    return bots, agents
+
+
+def _project_bots(name: str, table: _Table, bots: Mapping[str, BotConfig]) -> tuple[str, ...]:
+    listed = table.names("bots", ())
+    unknown = sorted(set(listed) - bots.keys())
+    if unknown:
+        raise ValueError(f"projects.{name}.bots: {', '.join(unknown)} not declared in [bots]")
+    return tuple(dict.fromkeys(listed))
+
+
+def _validate_bot_use(projects: Mapping[str, ProjectConfig], runtime: RuntimeConfig,
+                      bots: Mapping[str, BotConfig]) -> None:
+    # A bot runs only in the projects that list it: a binding elsewhere could never start it.
+    for project in projects.values():
+        if project.default_agent in bots:
+            raise ValueError(f"projects.{project.name}.default_agent '{project.default_agent}' is a bot; a bot takes "
+                             "only work forwarded to it, through an inbox binding")
+        for bound in (*project.expert_bindings, *project.inbox_bindings):
+            named = {bound.binding.default_agent, *bound.binding.agents, *(r.agent for r in bound.binding.rules)}
+            stray = sorted(n for n in named if n in bots and n not in project.bots)
+            if stray:
+                raise ValueError(f"projects.{project.name}.inbox_bindings {bound.binding.inbox!r} names bot "
+                                 f"{', '.join(stray)}, which projects.{project.name}.bots does not list")
+    if runtime.default_agent in bots:
+        raise ValueError(f"runtime.default_agent '{runtime.default_agent}' is a bot")
+    for bound in runtime.inbox_bindings:
+        named = {bound.binding.default_agent, *bound.binding.agents, *(r.agent for r in bound.binding.rules)}
+        stray = sorted(n for n in named if n in bots)
+        if stray:
+            raise ValueError(f"runtime.inbox_bindings {bound.binding.inbox!r} names bot {', '.join(stray)}; bots "
+                             "work only for the projects that list them")
 
 
 def _max_concurrency(where: str, item: Mapping[str, Any]) -> int | None:
@@ -670,8 +742,9 @@ class HibernautConfig:
     roles: dict[str, RoleConfig] = field(default_factory=dict[str, RoleConfig])
     # Every role by name: the built-in ones and those of [roles.<name>].
     role_specs: dict[str, RoleSpec] = field(default_factory=lambda: dict(BUILTIN_ROLE_SPECS))
-    # Every agent an inbox can run: [agents], plus [executors] that carry a role or a command (the old form).
+    # Every agent an inbox can run: [agents], [bots], plus [executors] that carry a role or a command (the old form).
     agents: dict[str, AgentConfig] = field(default_factory=dict[str, AgentConfig])
+    bots: dict[str, BotConfig] = field(default_factory=dict[str, BotConfig])
     # max_concurrency of the [executors.<id>] that are neither, and only run through agents.
     driver_limits: dict[str, int] = field(default_factory=dict[str, int])
     projects: dict[str, ProjectConfig] = field(default_factory=dict[str, ProjectConfig])
@@ -1831,7 +1904,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     root = _Table(raw, "hibernaut", frozenset({
         "runtime", "channels", "credential_proxy", "launchers", "executors", "agents", "projects", "gdrive",
         "timers", "feishu_groups", "switchboard", "peer", "runner", "memory_hub", "collaboration", "experts",
-        "onboarding", "repo_tools", "ops_tools", "availability", "roles",
+        "onboarding", "repo_tools", "ops_tools", "availability", "roles", "bots",
     }))
     rt = root.table("runtime", frozenset(f.name for f in dataclasses.fields(RuntimeConfig)) |
                     {"poll_mode", "poll_interval_seconds"})
@@ -2023,6 +2096,8 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
                 effort=built.profile.effort, checkout_access=built.checkout_access, description=description,
                 max_concurrency=agent_limit,
             )
+    bots, bot_agents = parse_bots(raw.get("bots"), (*agents, *executors, *roles, *bases))
+    agents.update(bot_agents)
     if "default_agent" in rt_raw and runtime.default_agent not in agents:
         raise ValueError(f"runtime.default_agent '{runtime.default_agent}' is not declared in [agents]")
 
@@ -2046,7 +2121,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     project_keys = frozenset({
         "repo", "checkout", "inbox_id", "inbox_bindings", "default_agent", "description", "max_concurrency",
         "worktree_backend", "terminal_backend", "orca_create_terminal", "handoff", "delivery", "experts",
-        "expert_readonly_projects", "github_poll", "poll_labels", "feishu_chat_id", "release", "permissions",
+        "expert_readonly_projects", "github_poll", "poll_labels", "feishu_chat_id", "release", "permissions", "bots",
     })
     for name, table_entry in root.table("projects").tables(project_keys).items():
         item = table_entry.raw
@@ -2079,6 +2154,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
                              "gh_command push the tag")
         rules = parse_inbox_rules(str(name), item.get("inbox_id"))
         primary = next(r.literal for r in rules if r.literal is not None)
+        listed_bots = _project_bots(str(name), table_entry, bots)
         projects[str(name)] = ProjectConfig(
             name=str(name),
             inbox_id=primary,
@@ -2094,7 +2170,9 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
             release=release,
             inbox_bindings=parse_inbox_bindings(str(name), item.get("inbox_bindings"), inbox_rules=rules,
                                                 declared=agents.keys()),
-            agents=tuple(agents.values()),
+            # Another project's bots are not this one's to route to.
+            agents=tuple(a for a in agents.values() if a.name not in bots or a.name in listed_bots),
+            bots=listed_bots,
             max_concurrency=_max_concurrency(f"projects.{name}", item),
             description=_optional_text(f"projects.{name}", item, "description"),
             permissions=_parse_permissions(f"projects.{name}.permissions", item["permissions"], role_specs)
@@ -2116,8 +2194,13 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     validate_workdir_bindings(runtime.inbox_bindings, projects.values(),
                               {name: role.workdir for name, role in roles.items() if role.workdir})
     _validate_pretest_inboxes(runtime, projects)
+    _validate_bot_use(projects, runtime, bots)
 
     runner = parse_runner_link(raw.get("runner"), agents=agents, templates=executors, base_dir=base_dir)
+    for name in (*runner.executors, *runner.autonomous.executors, *(p.agent_id for p in collaboration.experts)):
+        if name in bots:
+            raise ValueError(f"bots.{name} runs only on this host, for the projects that list it: it cannot be a "
+                             "runner executor or a shared expert")
     _validate_permissions(projects, runner)
     _validate_runner_sde(runner, roles)
     _validate_runner_autonomous(runner, roles)
@@ -2217,6 +2300,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
         roles=roles,
         role_specs=role_specs,
         agents=agents,
+        bots=bots,
         driver_limits=base_limits,
         projects=projects,
         gdrive=gdrive,

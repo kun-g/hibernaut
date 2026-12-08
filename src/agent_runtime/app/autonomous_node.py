@@ -234,7 +234,8 @@ def _build_node_executors(
     names = (*role_filter, *executor_filter) or hb_config.runner.autonomous.selected or tuple(
         # A Steward needs the hub's state; a [roles] role runs only on the hub.
         name for name, agent in hb_config.agents.items()
-        if agent.role != STEWARD_ROLE and (agent.role is None or hb_config.role_specs[agent.role].builtin)
+        if agent.role != STEWARD_ROLE and not agent.orca_bot
+        and (agent.role is None or hb_config.role_specs[agent.role].builtin)
     )
     for name in names:
         validate_node_executor(name, hb_config.agents)

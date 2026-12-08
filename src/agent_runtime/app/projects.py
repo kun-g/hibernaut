@@ -122,6 +122,8 @@ class AgentConfig:
     description: str = ""
     # Inboxes running this agent at once, whatever driver it shares.
     max_concurrency: int | None = None
+    # [bots.<id>]: the bot in Orca that does this agent's work.
+    orca_bot: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -547,6 +549,10 @@ def validate_project_bindings(projects: Iterable[_Bound]) -> None:
 
 
 def _agent_line(agent: AgentConfig) -> str:
+    if agent.orca_bot:
+        line = (f"- `{agent.name}`: Orca bot `{agent.orca_bot}`, outside Hibernaut: forward it the whole task with "
+                "return_to set to your inbox, in an inbox of its own; its result comes back as agent:return")
+        return f"{line}. {agent.description}" if agent.description else line
     facts = [f"role {agent.role}" if agent.role else "no role", f"executor {agent.executor}"]
     if agent.model:
         facts.append(f"model {agent.model}" + (f" ({agent.effort})" if agent.effort else ""))
