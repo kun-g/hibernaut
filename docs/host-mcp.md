@@ -101,6 +101,28 @@ python -m connectors revoke "$P"
 
 独立运行时连接器的策略只有代码里的硬白名单（`connectors.guard.Allowlist`）。嵌入方可给 `HostBroker` 传入 `grants=GrantVerifier(key)`，此后每次调用须带控制面签发的短时 Grant（`call_grant`，绑定服务、工具与参数哈希，默认 60 秒，同一 Grant 只能用一次）。
 
+## 只读 Gmail
+
+`gmail_search(query, max_results)` 接受 Gmail 搜索语法，默认返回最多 10 封，可指定 1 至 20 封。每条结果含 `id`、`from`、`subject`、`date` 和 `labels`。`gmail_get(message_id)` 检查唯一的 `From` 邮箱，域名精确命中 `12306.cn`、`ctrip.com`、`fliggy.com`、`airchina.com.cn` 或 `marriott.com` 才读取内联纯文本或 HTML 正文。子域名需要单独列入。拒绝取正文时回执为 `refused`。两个工具都不提供摘要、附件下载或写操作。
+
+在装有连接器的 Python 环境里登记专用 profile。按 `private_mail_infra` 的 `docs/backup-and-recovery.md`「1Password 与 Gmail OAuth 迁移」定位已有的 `gmail.readonly` 授权。在仓库外准备 `op run` 的环境引用文件，将 `GMAIL_CLIENT_ID`、`GMAIL_CLIENT_SECRET`、`GMAIL_REFRESH_TOKEN` 分别映射到已有字段的 `op://` 引用。若三项存放在一个 Google authorized-user JSON 中，将 `GMAIL_AUTHORIZED_USER_JSON` 映射到该文档即可。只给 `serve` 注入凭据。若需重新授权、新建条目或扩大 scope，先请账户所有者决定。
+
+```sh
+P="$HOME/.gmail-host"
+python -m connectors register "$P" --service gmail
+op run --env-file=/absolute/path/to/gmail-refs.env -- python -I -m connectors serve "$P"
+```
+
+在另一终端、同一个 Python 环境里，为 Claude Code 和 Codex 登记同一入口。`--scope user` 让 Claude Code 在本机各项目中可用。
+
+```sh
+P="$HOME/.gmail-host"
+claude mcp add-json --scope user host_gmail "$(python -m connectors entry "$P")"
+codex mcp add host_gmail -- "$(python -c 'import sys; print(sys.executable)')" -I -m connectors connect "$P" gmail
+```
+
+合并后的实邮验收从仓库根目录运行 `python scripts/verify_gmail_connector.py "$P"`。程序通过本机 socket 搜索行程确认并检查正文非空，再搜索白名单外邮件并检查域名拒绝。可以用 `--travel-query` 指定本机的行程搜索条件。退出码 0 表示两项均通过，标准输出只有数量和结果，可以直接贴到 issue。撤销访问使用 `python -m connectors revoke "$P"`，然后停止 `serve`。
+
 ## 退出
 
 1. 执行 `python -m agent_runtime.app.main host-mcp revoke "$P"`。在途请求可能完成，后续请求被拒绝。停止前台 `serve` 进程。
