@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Protocol, cast
 from urllib.parse import urlsplit
 
-from connectors import scys
+from connectors import gmail, scys
 from connectors.confirm import confirm_once, open_tty
 from connectors.grant import GrantRefused, GrantVerifier, args_sha256
 from connectors.guard import Allowlist, ArgumentRefused, Policy, Service, Tool
@@ -29,7 +29,7 @@ from connectors.receipt import receipt, to_stderr
 from connectors.transport import MAX_SOCKET_PATH, ask, error, line_server, read_secret, request_of, serve_stdio
 
 # The connector's hard whitelist: no policy, grant or caller can reach a service or tool missing here.
-SERVICES = {"scys": scys.SERVICE}
+SERVICES = {"scys": scys.SERVICE, "gmail": gmail.SERVICE}
 ALIAS = "host_scys"
 LAUNCHER = ("-I", "-m", "connectors")
 _NAME = re.compile(r"[a-zA-Z0-9_-]+")
@@ -49,6 +49,13 @@ def private_profile(path: Path) -> Path:
     return path.resolve()
 
 
+def registered_service(profile: Path) -> str:
+    service, = json.loads((private_profile(profile) / "registry.json").read_text())
+    if service not in SERVICES:
+        raise ValueError("unknown registered service")
+    return service
+
+
 def name_for(profile: Path, service: str = "scys") -> str:
     registry = json.loads((private_profile(profile) / "registry.json").read_text())
     name = registry[service]["name"]
@@ -64,15 +71,20 @@ def register(profile: Path, codex_home: Path, name: str, origin: str | None = No
         raise ValueError("invalid MCP registration name")
     if len(os.fsencode(profile.resolve() / "host.sock")) > MAX_SOCKET_PATH:
         raise ValueError("use a shorter host MCP profile path")
-    if not codex_home.is_absolute():
-        raise ValueError("specify an absolute Codex home")
+    config = {"name": name, "origin": origin}
+    if service == "scys":
+        if not codex_home.is_absolute():
+            raise ValueError("specify an absolute Codex home")
+        config["codex_home"] = str(codex_home.resolve())
     url = urlsplit(origin)
+    if service == "gmail" and origin != spec.origin:
+        raise ValueError("use the Gmail origin")
     if origin != spec.origin and not (url.scheme == "http" and url.hostname == "127.0.0.1"
             and url.port and origin == f"http://127.0.0.1:{url.port}"):
         raise ValueError(f"use the {spec.title} origin or a loopback fixture origin")
     profile.mkdir(mode=0o700)
     (profile / ".gitignore").write_text("*\n")
-    (profile / "registry.json").write_text(json.dumps({service: {"codex_home": str(codex_home.resolve()), "name": name, "origin": origin}}))
+    (profile / "registry.json").write_text(json.dumps({service: config}))
     with os.fdopen(
         os.open(profile / "grant", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w"
     ) as grant:
@@ -207,7 +219,10 @@ class HostBroker:
                 if remaining > 0:
                     trail.outcome = "rate_limited"
                     return rate_limit(remaining)
-                result = await self.clients[name].call(service.upstream, spec.name, arguments)
+                try:
+                    result = await self.clients[name].call(service.upstream, spec.name, arguments)
+                except gmail.SenderRefused:
+                    return trail.refuse("whitelist", "Gmail sender domain refused")
                 if (delay := retry_seconds(result)) is not None:
                     pending = cooldown.with_suffix(".tmp")
                     pending.write_text(str(time.time() + delay))
@@ -242,7 +257,14 @@ async def serving(profile: Path, confirm: Callable[[str], Awaitable[bool]] | Non
                   grants: GrantVerifier | None = None) -> AsyncGenerator[None]:
     profile = private_profile(profile)
     registry = json.loads((profile / "registry.json").read_text())
-    clients = {k: scys.CodexCredentialProxyClient(Path(v["codex_home"]), profile, v["origin"]) for k, v in registry.items()}
+    clients: dict[str, Upstream] = {}
+    for service, config in registry.items():
+        if service == "gmail":
+            clients[service] = gmail.GmailClient(gmail.GmailAPI().get)
+        elif service == "scys":
+            clients[service] = scys.CodexCredentialProxyClient(Path(config["codex_home"]), profile, config["origin"])
+        else:
+            raise ValueError("unknown registered service")
     broker = HostBroker(profile, clients, policy_for(frozenset(f"{k}.{t}" for k in clients for t in SERVICES[k].tools)), confirm,
                         grants=grants)
     path = profile / "host.sock"
@@ -268,7 +290,7 @@ async def serve(profile: Path, *, claude_approvals: bool = False,
             tty = stack.enter_context(open("/dev/tty", "w", encoding="utf-8", opener=open_tty))
             if os.tcgetpgrp(tty.fileno()) != os.getpgrp():
                 raise ValueError("start the approval console in its own foreground terminal")
-            confirm = functools.partial(confirm_once, tty, SERVICES["scys"].title)
+            confirm = functools.partial(confirm_once, tty, SERVICES[registered_service(profile)].title)
         async with serving(profile, confirm, policy_for=policy_for):
             await stopped.wait()
 

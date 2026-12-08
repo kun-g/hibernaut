@@ -573,4 +573,6 @@ hb 也能在一台 Linux 主机上全天运行（方案 B，目标主机 `codex-
 
 本地 CLI 执行器按 `[runtime] host_mcp_profile` 注入服务入口。手动客户端登记相同的 stdio 入口。客户端通过私有 Unix socket 把工具调用交给 `HostBroker`（`connectors/host.py`；HB 经 `adapters/host_mcp.py` 薄桥接，传入 `AutoModePermissionAdapter` 作 PDP），后者依次校验本地 grant、硬白名单里的服务、工具名和参数，可选的逐次签名 Grant，再经 `PermissionPort.check()` 判定，每个请求写一条回执，参数和结果只记哈希。回执构造函数与 `schemas/connectors/v1/receipt.schema.json` 均校验 `reason`，只接受登记的原因码或 `null`。上游没有返回内容时，HostBroker 记录 `"empty"`；校验器也接受空字符串 `""`。SCYS 开放上游全部只读工具：工具名与参数 schema 钉在 `connectors/scys_tools.json`，按钉住的 schema 校验参数；点赞、收藏、投锚、发布、AI 提问等写工具列在 `connectors/scys.py` 的 `WRITES`，不在白名单内。Codex 凭据代理（`connectors/scys.py`）使用现有 app-server 的控制协议、自己的临时只读线程与原生 MCP 注册，OAuth 刷新留在原 daemon。Claude 打印模式可显式使用独立的原生审批工具，把单次调用询问传到前台 broker 的控制终端。批准只回答原请求，调用仍经过相同的授权门禁。试点默认关闭。登记、配置作用域、限流和撤销见[本机 SCYS MCP 试点](host-mcp.md)。
 
+第二个连接器服务 Gmail 通过独立的本机 profile 提供 `gmail_search` 和 `gmail_get`。前者只请求和投影元数据。后者先解析唯一的 `From` 邮箱并精确匹配代码中的域名，未命中时 HostBroker 写 `refused` 回执，命中后才读取内联文本。`serve` 进程使用已有的 `gmail.readonly` 授权刷新令牌，两个客户端共享它的 Unix socket。见[只读 Gmail](host-mcp.md#只读-gmail)。
+
 GitLab 合并使用独立配置和会话级 Unix socket。可信启动器绑定 caller/session；进入代理前逐次执行运行时权限检查。独立凭据代理只向专用 v1 提交或查询路径注入中心身份。中心维护 MR head、幂等记录、会话结果访问与飞书本人审批，并持有 GitLab 凭据。中心在登记与执行前分别校验源 head 对应的成功流水线。启动器关闭即可释放 socket；中心记录跨进程重启保留。见 [GitLab 合并试点](gitlab-merge-mcp.md)。
