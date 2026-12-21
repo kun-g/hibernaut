@@ -1,0 +1,26 @@
+# Keep the control-plane image strictly source-only; exclude local state, tests, and docs.
+.git
+.github
+.venv
+__pycache__
+*.pyc
+*.pyo
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+*.pem
+*.key
+*.env
+*.env.*
+hibernaut.toml
+hibernaut.toml.*
+switchboard.toml
+taskboard.toml
+agent_memory
+outbox
+runs
+logs
+runner
+tests
+docs
