@@ -41,20 +41,32 @@ jobs:
         env:
           ECR_REGISTRY: ${{ vars.ECR_REGISTRY }}
           ECR_REPO: ${{ vars.ECR_REPO }}
+          AWS_REGION: ${{ vars.AWS_REGION || 'ap-southeast-1' }}
           IMAGE_TAG: sha-${{ github.sha }}
         run: |
           set -euo pipefail
           IMAGE_URI="${ECR_REGISTRY}/${ECR_REPO}"
-          docker build \
-            --platform linux/arm64 \
-            -f deploy/control-plane/Dockerfile \
-            -t "${IMAGE_URI}:${IMAGE_TAG}" \
-            .
-          docker push "${IMAGE_URI}:${IMAGE_TAG}"
-          DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE_URI}:${IMAGE_TAG}" | cut -d'@' -f2)
+          EXISTING_DIGEST=$(aws ecr describe-images \
+            --region "$AWS_REGION" \
+            --repository-name "$ECR_REPO" \
+            --image-ids "imageTag=${IMAGE_TAG}" \
+            --query 'imageDetails[0].imageDigest' \
+            --output text 2>/dev/null || true)
+          if [[ "$EXISTING_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Image ${IMAGE_URI}:${IMAGE_TAG} already exists as ${EXISTING_DIGEST}; reusing immutable digest"
+            DIGEST="$EXISTING_DIGEST"
+          else
+            docker build \
+              --platform linux/arm64 \
+              -f deploy/control-plane/Dockerfile \
+              -t "${IMAGE_URI}:${IMAGE_TAG}" \
+              .
+            docker push "${IMAGE_URI}:${IMAGE_TAG}"
+            DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE_URI}:${IMAGE_TAG}" | cut -d'@' -f2)
+          fi
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
-          echo "Built and pushed ${IMAGE_URI}@${DIGEST}"
+          echo "Using ${IMAGE_URI}@${DIGEST}"
 
       - name: Promote image digest via IAM-authenticated webhook
         if: ${{ vars.FLEET_PROMOTER_URL != '' }}
