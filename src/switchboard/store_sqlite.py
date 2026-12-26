@@ -88,6 +88,23 @@ ORDER BY d.created_at, d.rowid
 LIMIT ?
 """
 
+# Earliest retry/due timestamp among unblocked queue heads only. Querying all
+# pending/retry rows would pick up rows blocked behind a retry/dead_letter head
+# whose next_retry_at is already in the past, causing the delivery loop to spin.
+_NEXT_HEAD_SQL = """
+SELECT MIN(d.next_retry_at)
+FROM delivery_log AS d
+WHERE d.status IN ('pending', 'retry')
+  AND NOT EXISTS (
+      SELECT 1 FROM delivery_log AS older
+      WHERE older.consumer_id = d.consumer_id
+        AND older.scope = d.scope
+        AND older.status != 'acked'
+        AND (older.created_at < d.created_at
+             OR (older.created_at = d.created_at AND older.rowid < d.rowid))
+  )
+"""
+
 
 @dataclass(frozen=True, slots=True)
 class DeliveryRow:
@@ -273,9 +290,7 @@ class SwitchboardStore:
 
     def next_delivery_at(self) -> str | None:
         with self._open():
-            row = self._conn.execute(
-                "SELECT MIN(next_retry_at) FROM delivery_log WHERE status IN ('pending', 'retry')"
-            ).fetchone()
+            row = self._conn.execute(_NEXT_HEAD_SQL).fetchone()
         return None if row[0] is None else str(row[0])
 
     def get_delivery(self, event_id: str, consumer_id: str) -> DeliveryRow | None:
