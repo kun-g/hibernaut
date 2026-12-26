@@ -159,6 +159,33 @@ class BackgroundWorkerTests(unittest.TestCase):
             h.board.worker.stop()
             h.close()
 
+    def test_next_delivery_at_ignores_rows_blocked_behind_head(self) -> None:
+        h = make_harness(start_http=False)
+        try:
+            e1, e2 = closed_event(10, "proj:spin"), closed_event(11, "proj:spin")
+            h.board.bus.subscribe("taskboard", lambda e: None)
+            h.board.bus.subscribe("hibernaut", lambda e: (_ for _ in ()).throw(RuntimeError("down")))
+            for event in (e1, e2):
+                h.board.bus.publish(event)
+
+            # First pass moves head e1 into retry (+5s) while e2 stays pending with past/now timestamp.
+            h.board.worker.run_once()
+            head = h.board.store.get_delivery(e1.event_id, "hibernaut")
+            assert head is not None and head.status == "retry"
+            self.assertEqual(h.board.store.next_delivery_at(), head.next_retry_at)
+            self.assertGreater(h.board.worker._sleep_seconds(), 0.0)
+
+            # Exhaust retries so e1 becomes dead_letter; e2 remains blocked behind it.
+            for delay in (5, 15, 45, 135, 405):
+                h.clock.advance(delay)
+                h.board.worker.run_once()
+            dead = h.board.store.get_delivery(e1.event_id, "hibernaut")
+            assert dead is not None and dead.status == "dead_letter"
+            self.assertIsNone(h.board.store.next_delivery_at())
+            self.assertEqual(h.board.worker._sleep_seconds(), h.board.worker._idle_poll_seconds)
+        finally:
+            h.close()
+
 
 if __name__ == "__main__":
     unittest.main()

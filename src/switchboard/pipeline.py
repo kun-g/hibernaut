@@ -297,14 +297,18 @@ class DeliveryWorker:
 
     def _loop(self) -> None:
         while not self._stop.is_set():
+            delivered = 0
             try:
-                self.run_once()
+                delivered = self.run_once()
             except Exception as exc:  # noqa: BLE001
                 print(f"[switchboard] delivery loop error: {exc!r}", file=sys.stderr)
             # A forced shutdown has closed the store by now.
             if self._stop.is_set():
                 return
-            self._wake.wait(self._sleep_seconds())
+            sleep_s = self._sleep_seconds()
+            if delivered == 0 and sleep_s <= 0.0:
+                sleep_s = min(self._idle_poll_seconds, 0.25)
+            self._wake.wait(sleep_s)
             self._wake.clear()
 
     def _sleep_seconds(self) -> float:

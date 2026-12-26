@@ -7,6 +7,8 @@
 #   - github-app-broker:   /opt/hibernaut-github-app/bin/hibernaut-github-app-broker --config ...
 #   - drive-proxy:         /opt/hibernaut-drive-proxy/bin/hibernaut-drive-proxy --config ...
 #   - workspace-pull:      /usr/local/bin/workspace-pull
+#   - switchboard:         python3 -m switchboard.app --config /etc/switchboard/switchboard.toml
+#   - taskboard:           python3 -m taskboard.app --config /etc/taskboard/taskboard.toml
 #
 # Never bake instance configs, tokens, keys, or SQLite state into this image.
 FROM python:3.13-slim
@@ -31,6 +33,7 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY src /app/src
+COPY schemas /app/schemas
 COPY deploy/linux/bin/workspace-pull /usr/local/bin/workspace-pull
 
 RUN chmod 0755 /usr/local/bin/workspace-pull \
