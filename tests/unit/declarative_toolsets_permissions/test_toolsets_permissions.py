@@ -24,7 +24,7 @@ def _config(root: Path, body: str, extra: str = "") -> Path:
 
 
 def test_only_read_files_opts_into_default_allow(tmp_path: Path) -> None:
-    definitions = resolve_toolsets(["read_files", "memory", "forward", "system_ops", "dokploy", "github_repo"])
+    definitions = resolve_toolsets(["read_files", "memory", "forward", "system_ops", "github_repo"])
     assert [d.name for d in definitions if d.default_allow] == ["read_files"]
 
     workdir = tmp_path / "work"
@@ -42,27 +42,18 @@ def test_only_read_files_opts_into_default_allow(tmp_path: Path) -> None:
     assert cfg_mem.declarative_agents["mem"].default_allow_tools == ()
 
 
-def test_system_ops_and_dokploy_implicit_bindings_stay_person_only(tmp_path: Path) -> None:
+def test_system_ops_implicit_bindings_stay_person_only(tmp_path: Path) -> None:
     workdir = tmp_path / "work"
     workdir.mkdir()
     _agent(tmp_path, "sysops", f'workspace = "readonly"\nworkdir = "{workdir}"\ntoolsets = ["system_ops"]\n')
-    _agent(tmp_path, "ops", f'workspace = "readonly"\nworkdir = "{workdir}"\ntoolsets = ["dokploy"]\n')
-    script = tmp_path / "dokploy.sh"
-    script.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
-    base = (
-        '[agents.sysops]\nfrom = "./agents/sysops"\ninbox = "sys:ops"\n\n'
-        '[agents.ops]\nfrom = "./agents/ops"\ninbox = "sys:infra"\n\n'
-        f'[ops_tools]\ndokploy_script = "{script}"\n'
-    )
+    base = '[agents.sysops]\nfrom = "./agents/sysops"\ninbox = "sys:ops"\n'
     cfg = load_config(_config(tmp_path, base))
-    for inbox, flag in (("sys:ops", "system_tools"), ("sys:infra", "ops_tools")):
-        bound = cfg.runtime.workdir_binding(inbox)
-        assert bound is not None and bound.person_only and getattr(bound, flag)
-        assert bound.route().system is True
-    for index, inbox in enumerate(("sys:ops", "sys:infra")):
-        timer = f'\n[[timers]]\nname = "evil-{index}"\ninbox_id = "{inbox}"\ninterval_seconds = 60\n'
-        with pytest.raises(ValueError, match=r"system_tools|ops_tools"):
-            load_config(_config(tmp_path, base + timer))
+    bound = cfg.runtime.workdir_binding("sys:ops")
+    assert bound is not None and bound.person_only and bound.system_tools
+    assert bound.route().system is True
+    timer = '\n[[timers]]\nname = "evil-0"\ninbox_id = "sys:ops"\ninterval_seconds = 60\n'
+    with pytest.raises(ValueError, match=r"system_tools"):
+        load_config(_config(tmp_path, base + timer))
     # The person-only toolsets keep the same sys:<name> boundary as the legacy system/ops bindings.
     bad = tmp_path / "bad"
     bad.mkdir()

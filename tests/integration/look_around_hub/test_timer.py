@@ -25,7 +25,7 @@ def test_configured_steward_checks_read_only_and_publishes_only_to_hub(tmp_path,
                           "look_around_report_at": "00:00+00:00"},
         "timers": [{"name": "look-around", "inbox_id": "user:main", "interval_seconds": 600}],
     }
-    forbidden = ["write_memory", "memory_propose_write", "forward_to_inbox", "dokploy", "create_repo", "Bash"]
+    forbidden = ["write_memory", "memory_propose_write", "forward_to_inbox", "create_repo", "Bash"]
     candidates = [{"title": f"检查记录 {i}", "detail": "复核该任务最近的失败原因。"} for i in range(6)]
     step = {"calls": [{"tool": "runtime_status"}, *({"tool": name} for name in forbidden)],
             "output": {"suggestions": candidates}}

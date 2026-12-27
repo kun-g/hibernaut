@@ -65,9 +65,9 @@ def test_allowed_and_blocked_tools_extend_the_default_policy(tmp_path: Path) -> 
     daemon = build_daemon_from_config(parse_config(raw))
     try:
         check = daemon.pool._worker_factory(INBOX, "w")._permissions.check  # type: ignore[attr-defined]
-        assert {t: check(t, {}).action for t in ("Bash", "Read", "WebFetch", "Edit", "sde.launch", "deploy_production")} == {
+        assert {t: check(t, {}).action for t in ("Bash", "Read", "WebFetch", "Edit", "sde.launch", "transfer_funds")} == {
             "Bash": "allow", "Read": "block", "WebFetch": "block", "Edit": "defer", "sde.launch": "allow",
-            "deploy_production": "defer",
+            "transfer_funds": "defer",
         }
         assert AutoModePermissionAdapter().check("sde.launch", {}).action == "allow"
     finally:

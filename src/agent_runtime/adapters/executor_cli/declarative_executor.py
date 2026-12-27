@@ -26,7 +26,6 @@ from agent_runtime.adapters.executor_cli.role_spec import WRITE_TOOLS
 from agent_runtime.adapters.executor_cli.steward_tools import (
     HELD_CALLS,
     EventLister,
-    OpsTools,
     RepoTools,
     StatusTools,
     StewardTools,
@@ -69,7 +68,6 @@ class DeclarativeServices:
     system: SystemTools | None = None
     status: StatusTools | None = None
     repo: RepoTools | None = None
-    ops_for: Callable[[str], OpsTools | None] | None = None
     bound_workdir: str = ""
 
 
@@ -244,9 +242,6 @@ class DeclarativeAgentExecutor:
     def _make_tools(self, loaded: LoadedDeclarative, workdir: Path, inbox_id: str, caps: RunCapabilities,
                     mcp_allowed: frozenset[str]) -> StewardTools:
         names = set(loaded.toolset_names)
-        ops = None
-        if "dokploy" in names and self._services.ops_for is not None:
-            ops = self._services.ops_for(str(workdir))
         return StewardTools(
             caps=caps,
             checkout=workdir,
@@ -258,7 +253,6 @@ class DeclarativeAgentExecutor:
             system=self._services.system if "system_ops" in names else None,
             status=self._services.status if "system_ops" in names else None,
             repo=self._services.repo if "github_repo" in names else None,
-            ops=ops,
             composable=True,
             only=mcp_allowed,
         )

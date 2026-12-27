@@ -5,7 +5,7 @@
 ## 要的结果
 
 1. **目录即 Agent（Directory-as-Agent）**：把一个 Agent 的身份、指令、默认模型、工作区模式与工具包收口到一个自包含目录（`SOUL.md` / `SKILL.md` + 可选 `agent.toml`），在 `hibernaut.toml` 里用 2–3 行即可挂载运行，无需手写 `[launchers.*]`、`[executors.*]`、`[roles.*]` 或样板权限表。
-2. **统一通用执行器 + 可组合 `toolsets`**：把当前分散在 `role_executor`、`steward` 变体与 `inbox_bindings` 特例开关（`system_tools` / `ops_tools` / `repo_tools`）里的能力，统一收口为声明式 `toolsets` 注册表；`report` JSON Schema 改为可选（不写即自由对话/回复模式，写了才做强校验）。
+2. **统一通用执行器 + 可组合 `toolsets`**：把当前分散在 `role_executor`、`steward` 变体与 `inbox_bindings` 特例开关（`system_tools` / `repo_tools`）里的能力，统一收口为声明式 `toolsets` 注册表；`report` JSON Schema 改为可选（不写即自由对话/回复模式，写了才做强校验）。
 3. **约定优于配置（Zero-Boilerplate Defaults）**：内置默认 `claude-code` 驱动与合理默认值，允许在 `[agents.<id>]` 上直接声明 `inbox`、`model`、`effort`、`workspace`、`toolsets`，自动生成单条隐式 Inbox 绑定。
 4. **`sde` 收口为独立 `workflow`**：把多阶段研发流水线（开发 → 多轮评审 → PR/CI 交付）明确表示为 `workflow = "sde"`，同时 100% 保留原有 `role = "sde"` 及全部存量配置写法。
 
@@ -56,7 +56,6 @@
 | `memory` | Memory Hub 读写工具（受现有分区与审批约束） | 遵循 Memory Hub 默认门禁 |
 | `forward` | `forward_to_inbox`（受 `forward_to` 白名单约束） | `allow` / `steward`（遵循现有规则） |
 | `system_ops` | 原 `system_tools` 能力（只读状态/项目接入与补配） | 同现有 `system_tools` 安全限制 |
-| `dokploy` | 原 `ops_tools` 能力（预发布直通，生产部署/删除 `person` 审批） | 遵循现有 `ops_tools` 门禁 |
 | `github_repo` | 原 `repo_tools` 能力（建私有仓与首个版本导入） | 遵循现有 `repo_tools` 门禁 |
 
 - 未知的 toolset 名称必须在 `load_config` / `--check` 阶段 fail-fast 报错，列出支持的 toolsets。
@@ -77,7 +76,7 @@
 通用 Agent 可组合 `toolsets = ["read_files", ...]`；每个 toolset 的工具通过 `--allowedTools` / MCP 正确暴露，且所有启动与受控工具调用均经过 `PermissionPort.check()`（`allow` 直接跑、`defer` 挂起等批准、`block` 拒绝且不可被历史批准绕过）。
 
 **R4 原 Steward 变体能力统一收口到 Toolsets。**
-`system_ops`、`dokploy`、`github_repo` 等能力可直接通过 Agent 的 `toolsets` 声明生效（不再强制依赖在 `[[runtime.inbox_bindings]]` 上写特例布尔开关），并保留原有安全前置校验（例如 `dokploy` 需要 `[ops_tools] dokploy_script`、`github_repo` 需要 `[repo_tools] owner` 与 `[gdrive]` 代理配置）。
+`system_ops`、`github_repo` 等能力可直接通过 Agent 的 `toolsets` 声明生效（不再强制依赖在 `[[runtime.inbox_bindings]]` 上写特例布尔开关），并保留原有安全前置校验（例如 `github_repo` 需要 `[repo_tools] owner` 与 `[gdrive]` 代理配置）。
 
 **R5 只读防篡改与零真实密钥红线不降级。**
 `workspace = "readonly"` 的 Agent 在执行过程中若修改或暂存了工作目录文件，结果必须作废并回报 `failed`；`agent.toml` 或内联配置中出现真实密钥前缀（如 `sk-`）或路径穿越（`../` 越出允许边界），配置加载必须 fail-fast 拒绝。
@@ -86,7 +85,7 @@
 修改目录内的 `SOUL.md` 或 `agent.toml`（如模型或指令），下次 Run 自动使用新内容，无需重启进程。
 
 **R7 `workflow = "sde"` 独立声明与全量向后兼容。**
-`[agents.<id>]` 支持 `workflow = "sde"`；现有 `hibernaut.example.toml` 以及所有旧写法（`[executors.*]`、`[roles.*]`、`role = "sde" | "steward" | "code-reviewer"`、`[[runtime.inbox_bindings]]`、`system_tools` / `ops_tools` / `repo_tools`）全部保持 100% 兼容。
+`[agents.<id>]` 支持 `workflow = "sde"`；现有 `hibernaut.example.toml` 以及所有旧写法（`[executors.*]`、`[roles.*]`、`role = "sde" | "steward" | "code-reviewer"`、`[[runtime.inbox_bindings]]`、`system_tools` / `repo_tools`）保持兼容；Dokploy 相关能力已随 `remove-dokploy` 移除。
 
 **R8 非法配置 fail-fast。**
 `from` 目录不存在、目录缺少 `SOUL.md`/`SKILL.md`、未知 `toolsets`、未知字段、`inbox` 与显式绑定冲突、`workspace = "none"` 搭配 `read_files` 等非法组合，均在 `load_config` / `--check` 阶段抛出清晰 `ValueError`。

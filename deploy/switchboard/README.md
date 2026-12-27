@@ -17,7 +17,7 @@
 
 仓库只保存模板。`.env`、`switchboard.toml`、`Caddyfile` 是每台机器的实例文件，已在 `.gitignore` 中忽略。
 
-与 Taskboard 一起部署、同一域名下按 `/switchboard`、`/taskboard` 子路径分流（Dokploy / Traefik 或 Caddy）、路由切到经 Taskboard 与回滚、旧域名下线，见 [`deploy/taskboard/README.md`](../taskboard/README.md)。
+与 Taskboard 一起部署、同一域名下按 `/switchboard`、`/taskboard` 子路径分流（Traefik 等反向代理或 Caddy）、路由切到经 Taskboard 与回滚、旧域名下线，见 [`deploy/taskboard/README.md`](../taskboard/README.md)。
 
 ## 前提
 
@@ -78,18 +78,18 @@ chmod 600 .env
 
 监督方的强杀时限要比它长。Compose 模板已设 `stop_grace_period: 20s`（Docker 默认 10 秒）；`docker stop` 手动停时加 `-t 20`。调大 `shutdown_timeout_seconds` 时同步调大它。
 
-## 已有反向代理（如 Dokploy / Traefik）
+## 已有反向代理（如 Traefik）
 
-主机的 80/443 已被现有反向代理占用（如 Dokploy 的 Traefik）时，Caddy 起不来，改为：
+主机的 80/443 已被现有反向代理（如 Traefik）占用时，Caddy 起不来，改为：
 
 - 只部署 `switchboard` 服务，不要 `caddy` 服务，也不映射宿主机端口。
 - 由反向代理把域名转发到容器的 8790，并负责 TLS。Traefik 能直接透传 WebSocket，`/ws/relay` 不需要额外规则。
 
 `switchboard.toml` 的内容和约束与上文「部署」第 2 步相同，变量与第 3 步相同。
 
-### Dokploy
+### 已有反向代理（Compose 服务）
 
-1. 新建 Compose 服务，类型选 raw compose，填入下面的模板：
+1. 新建一个 Compose 服务，填入下面的模板：
 
    ```yaml
    services:
@@ -127,11 +127,11 @@ chmod 600 .env
    - `switchboard.toml` 用 `configs.<name>.content` 内联，挂到 `/etc/switchboard/switchboard.toml`，不需要在主机上放文件。内容里的 `$` 会被 compose 当作变量插值，要写成 `$$`。
    - 不写 `ports:`。
 
-2. 在 Dokploy 该服务的 Environment 里填下表中的变量（`NAME=value` 每行一个），compose 里的 `${...}` 从这里取值。
-3. 在 Domains 里给 compose 的 `switchboard` 服务绑域名：Service Name 选 `switchboard`，Container Port 填 `8790`，打开 HTTPS，证书选 Let's Encrypt。
-4. Deploy。服务日志出现 `[switchboard] relay endpoint ... (transport=hybrid)` 后，按下文「冒烟验收」检查；其中第 5 步的端口检查同样适用，第 6 步的 `docker compose exec` 改在 Dokploy 的容器终端里执行。
+2. 在服务环境里填下表中的变量（`NAME=value` 每行一个），compose 里的 `${...}` 从这里取值。
+3. 在反向代理里给 compose 的 `switchboard` 服务绑域名：目标服务选 `switchboard`，容器端口填 `8790`，打开 HTTPS，证书选 Let's Encrypt。
+4. 重新部署。服务日志出现 `[switchboard] relay endpoint ... (transport=hybrid)` 后，按下文「冒烟验收」检查；其中第 5 步的端口检查同样适用，第 6 步的 `docker compose exec` 改在运行中的容器里执行。
 
-**改配置不重建的坑**：compose 察觉不到 `configs.content` 的变化，只改 `switchboard.toml` 再部署时容器不会重建，新配置不生效。给服务加一个随配置变化的 label，例如 `labels: ["switchboard.config-sha=<toml 的哈希>"]`，每次改 toml 同步改它。`labels` 必须写成列表：写成映射时 Dokploy 不再注入它的 Traefik label，域名会返回 404。
+**改配置不重建的坑**：compose 察觉不到 `configs.content` 的变化，只改 `switchboard.toml` 再部署时容器不会重建，新配置不生效。给服务加一个随配置变化的 label，例如 `labels: ["switchboard.config-sha=<toml 的哈希>"]`，每次改 toml 同步改它。`labels` 必须写成列表：写成映射时有些反向代理不会再按列表读取标签，路由会失效。
 
 **证书坑**：Traefik 只在路由首次加载时申请证书。DNS 记录如果晚于部署才建好，证书申请会失败并一直用默认自签证书；DNS 生效后要改一下域名配置（比如把 HTTPS 关掉再打开）并重新部署，才会重新申请。
 
@@ -200,8 +200,8 @@ export SWITCHBOARD_MCP_TOKEN=<本机的 MCP 令牌，或 VPS .env 里的 SWITCHB
    从重建到第 3 步重启之间，还在用共享令牌的 Hibernaut 连不上 Relay（按退避重试，日志 `relay rejected authentication`），`/mcp` 上报也会 401。所以挑 Hibernaut 没有 Run 在跑的时候做，重建完立刻做第 3 步。
    Hibernaut 一直有活、等不到空闲时，可以先让它新旧都认：值写成 `["sha256:<新令牌的哈希>", "sha256:<共享令牌的哈希>"]`，重建后 Hibernaut 用旧令牌照常连着，第 3 步就能等它排空（见下）再重启，最后从列表里删掉共享令牌的哈希、再重建一次。这段时间 `--check` 会报 `auth.<渠道>.'hibernaut' is the hash of SWITCHBOARD_*_WEBHOOK_SECRET`，属预期，启动不受影响；不要停在这一步。
 3. 重启主机上的 Hibernaut（重新读 `hb.env`；只是自动更新换进程不会）。Linux 主机上要等在跑的 Run 做完再换进程时，用 `systemctl --user kill -s TERM --kill-whom=main hibernaut`：`run_updating.py` 收到后不再派新 Run、等在跑的做完再退出，systemd（`Restart=always`）随即带着新的 `hb.env` 拉起；`systemctl restart` 超过 `TimeoutStopSec`（15 分钟）会强杀在跑的 Run。`delivery_log` 里 `hibernaut` 的事件在断开期间保持 `pending`，连上后补投。确认日志出现 `relay consumer hibernaut connected`，并有一次运行结果经 `/mcp` 上报成功：`inbound_events` 里出现重启后 `source = 'hibernaut'`、`event_type = 'execution.reported'` 的行（Taskboard 对应的是 `source = 'taskboard'` 的 `work.ready`）。
-4. 对 Taskboard 做同样的 1–3 步（`consumer_id` 默认 `taskboard`，令牌写进 `deploy/taskboard/.env`）。Dokploy 部署时把两枚令牌另存为 Environment 里的新变量（如 `TASKBOARD_SWITCHBOARD_RELAY_TOKEN`、`TASKBOARD_SWITCHBOARD_MCP_TOKEN`），compose 里 `taskboard` 的 `SWITCHBOARD_RELAY_TOKEN`、`SWITCHBOARD_MCP_TOKEN` 改为引用它们；否则第 5 步删掉共享变量后 Taskboard 拿到空令牌，启动失败。Taskboard 的 Environment 一变容器就会重建，不用再重启。
-5. 所有 consumer 都在 `[auth.relay]`、`[auth.mcp]` 里之后，清空 `.env` 的 `SWITCHBOARD_RELAY_WEBHOOK_SECRET` 与 `SWITCHBOARD_MCP_WEBHOOK_SECRET`，重建 `switchboard`。Dokploy 部署时从 Environment 删掉这两个变量，同时删掉 compose 里 `switchboard` 引用它们的两行（留着的话 compose 会警告变量未设置、按空值处理）。这一步之后 Mac 上那对共享令牌彻底作废（包括不带请求头的 `/mcp` 调用）。
+4. 对 Taskboard 做同样的 1–3 步（`consumer_id` 默认 `taskboard`，令牌写进 `deploy/taskboard/.env`）。部署环境里把两枚令牌另存为新的环境变量（如 `TASKBOARD_SWITCHBOARD_RELAY_TOKEN`、`TASKBOARD_SWITCHBOARD_MCP_TOKEN`），compose 里 `taskboard` 的 `SWITCHBOARD_RELAY_TOKEN`、`SWITCHBOARD_MCP_TOKEN` 改为引用它们；否则第 5 步删掉共享变量后 Taskboard 拿到空令牌，启动失败。Taskboard 的环境变量一变容器就会重建，不用再重启。
+5. 所有 consumer 都在 `[auth.relay]`、`[auth.mcp]` 里之后，清空 `.env` 的 `SWITCHBOARD_RELAY_WEBHOOK_SECRET` 与 `SWITCHBOARD_MCP_WEBHOOK_SECRET`，重建 `switchboard`。部署时从环境里删掉这两个变量，同时删掉 compose 里 `switchboard` 引用它们的两行（留着的话 compose 会警告变量未设置、按空值处理）。这一步之后 Mac 上那对共享令牌彻底作废（包括不带请求头的 `/mcp` 调用）。
 
 回滚：第 2–4 步任一步出问题，从 `[auth.*]` 删掉该 consumer 的行并重建 `switchboard`，它就回到共享令牌。第 5 步之后要回滚，需先把共享变量放回 `.env`。
 
@@ -267,7 +267,7 @@ GitHub 和飞书 Webhook 均投到 Switchboard。Hibernaut 通过 Relay 接收�
 
 - **单个入口**：GitHub Webhook 可切回此前可用的 Switchboard 监听地址。飞书事件订阅和卡片回调也需切到可用的 Switchboard。
 - **Hibernaut 侧**：`hibernaut.toml` 的 `[switchboard]` 改回原来的 `mode = "in_process"` 并设置原有 `config_path`，重启 Hibernaut，同时把 GitHub 与飞书 Webhook 切到该 Switchboard。`enabled = false` 会暂停这两个渠道。切换前先确认 VPS 上没有发给 `hibernaut` 的 `pending` 投递，否则这些事件要等重新连上才会推送。
-- **VPS 版本**：升级前在 Compose 项目目录给运行中的 Switchboard 做 SQLite 在线快照。容器临时目录需容得下一个数据库。Dokploy 可将 `docker compose exec -T switchboard` 换成 `docker exec -i <运行中的容器名>`，并指定本机脚本路径。
+- **VPS 版本**：升级前在 Compose 项目目录给运行中的 Switchboard 做 SQLite 在线快照。容器临时目录需容得下一个数据库。也可以直接对运行中的容器执行：把 `docker compose exec -T switchboard` 换成 `docker exec -i <运行中的容器名>`，并指定本机脚本路径。
 
   ```bash
   script="$(git rev-parse --show-toplevel)/scripts/backup_sqlite.py"

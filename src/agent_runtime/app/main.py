@@ -177,7 +177,6 @@ from agent_runtime.app.projects import (
     project_memory_key,
 )
 from agent_runtime.app.reload import ReloadStatus
-from agent_runtime.app.ops_tools import DokployProxyClient, DokployTools
 from agent_runtime.app.release_tools import ReleaseTagTools
 from agent_runtime.app.repo_tools import DriveSources, RepoCreator
 from agent_runtime.app.system_tools import RuntimeStatus, SystemToolbox
@@ -523,10 +522,6 @@ class ForwardTargets:
         bound = self._in_force.runtime.workdir_binding(inbox_id)
         return bound is not None and bound.system_tools
 
-    def has_ops_tools(self, inbox_id: str) -> bool:
-        bound = self._in_force.runtime.workdir_binding(inbox_id)
-        return bound is not None and bound.ops_tools
-
     def repo_tools(self, inbox_id: str) -> RepoToolsConfig | None:
         config = self._in_force
         bound = config.runtime.workdir_binding(inbox_id)
@@ -553,7 +548,6 @@ class ForwardTargets:
         config = self._in_force
         return ToolsetValidationContext(
             workspace=workspace,
-            ops_dokploy_script=config.ops_tools.dokploy_script,
             repo_owner=config.repo_tools.owner,
             gdrive_proxy_url=config.gdrive.proxy_url,
             gdrive_proxy_token_file=config.gdrive.proxy_token_file,
@@ -1760,7 +1754,7 @@ def build_daemon_from_config(
                 branch=role.branch,
                 scope=GlobalScope(
                     manifest=lambda inbox_id: build_system_manifest(
-                        inbox_id, bound.binding, tuple(config.agents.values()), ops=bound.ops_tools,
+                        inbox_id, bound.binding, tuple(config.agents.values()),
                     ) if bound.person_only else build_global_manifest(
                         inbox_id, bound.binding, tuple(config.agents.values()), listed(inbox_id),
                         config.runtime.default_agent, systems(inbox_id),
@@ -1781,14 +1775,6 @@ def build_daemon_from_config(
                     repo=RepoCreator(
                         config=lambda: targets.repo_tools(inbox), drive=_drive_sources,
                     ) if bound.repo_tools else None,
-                    ops=DokployTools(
-                        script=config.ops_tools.dokploy_script, workdir=bound.workdir,
-                        staging=config.ops_tools.staging_environments, timeout=config.ops_tools.timeout_seconds,
-                        allowed=lambda: targets.has_ops_tools(inbox),
-                        proxy=DokployProxyClient(url=config.ops_tools.dokploy_proxy_url,
-                                                 token_file=config.ops_tools.dokploy_proxy_token_file)
-                        if config.ops_tools.dokploy_proxy_url else None,
-                    ) if bound.ops_tools else None,
                 ),
             )
 
@@ -1837,8 +1823,7 @@ def build_daemon_from_config(
 
                 def bound_manifest(inbox_id: str) -> str:
                     if bound.person_only:
-                        return build_system_manifest(inbox_id, bound.binding, tuple(config.agents.values()),
-                                                     ops=bound.ops_tools)
+                        return build_system_manifest(inbox_id, bound.binding, tuple(config.agents.values()))
                     return build_global_manifest(
                         inbox_id, bound.binding, tuple(config.agents.values()), bound_listed(inbox_id),
                         config.runtime.default_agent, bound_systems(inbox_id),
@@ -1868,16 +1853,6 @@ def build_daemon_from_config(
                 def repo_config(aid: str = agent_id) -> RepoToolsConfig | None:
                     return targets.declarative_repo_tools(aid)
 
-                def ops_for(workdir: str, aid: str = agent_id) -> DokployTools:
-                    return DokployTools(
-                        script=config.ops_tools.dokploy_script, workdir=workdir,
-                        staging=config.ops_tools.staging_environments, timeout=config.ops_tools.timeout_seconds,
-                        allowed=lambda: targets.declarative_toolset(aid, "dokploy"),
-                        proxy=DokployProxyClient(url=config.ops_tools.dokploy_proxy_url,
-                                                 token_file=config.ops_tools.dokploy_proxy_token_file)
-                        if config.ops_tools.dokploy_proxy_url else None,
-                    )
-
                 services = DeclarativeServices(
                     checkouts=inbox_checkout_map,
                     sessions=daemon.sessions,
@@ -1888,7 +1863,6 @@ def build_daemon_from_config(
                     system=SystemToolbox(reloads=daemon.reloads, allowed=system_allowed, status=ops_status),
                     status=runtime_status,
                     repo=RepoCreator(config=repo_config, drive=_drive_sources),
-                    ops_for=ops_for,
                     bound_workdir=bound.workdir if bound is not None else "",
                 )
                 built[agent_id] = DeclarativeAgentExecutor(

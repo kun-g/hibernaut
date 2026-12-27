@@ -7,7 +7,6 @@ from dataclasses import dataclass
 @dataclass(frozen=True, slots=True)
 class ToolsetValidationContext:
     workspace: str
-    ops_dokploy_script: str = ""
     repo_owner: str = ""
     gdrive_proxy_url: str = ""
     gdrive_proxy_token_file: str = ""
@@ -77,11 +76,6 @@ def validate_toolset_requirements(
             definition.validate(context)
 
 
-def _validate_dokploy(context: ToolsetValidationContext) -> None:
-    if not context.ops_dokploy_script:
-        raise ValueError("toolset 'dokploy' needs [ops_tools] dokploy_script")
-
-
 def _validate_github_repo(context: ToolsetValidationContext) -> None:
     if not context.repo_owner:
         raise ValueError("toolset 'github_repo' needs [repo_tools] owner")
@@ -117,13 +111,6 @@ register_toolset(ToolsetDefinition(
     description="Project onboarding, configuration checks and runtime status",
     mcp_tools=("check_projects", "onboard_project", "complete_project", "runtime_status"),
     allowed_workspaces=_READONLY,
-))
-register_toolset(ToolsetDefinition(
-    name="dokploy",
-    description="Dokploy pre-release direct deployment with production approval",
-    mcp_tools=("dokploy",),
-    allowed_workspaces=_READONLY,
-    validate=_validate_dokploy,
 ))
 register_toolset(ToolsetDefinition(
     name="github_repo",

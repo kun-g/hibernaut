@@ -18,7 +18,7 @@ services:
     restart: unless-stopped
     # Longer than shutdown_timeout_seconds plus the forced close; Docker's default of 10s would SIGKILL the drain.
     stop_grace_period: 20s
-    # A list, not a mapping: Dokploy only injects its Traefik labels into list-form labels.
+    # A list, not a mapping: reverse proxies such as Traefik read labels in list form.
     labels: ["switchboard.config-sha=${SWITCHBOARD_CONFIG_SHA:?run scripts/prepare_taskboard_deploy.py render --switchboard-toml}"]
     env_file: ["../switchboard/.env"]
     volumes:
