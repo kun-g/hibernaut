@@ -75,3 +75,8 @@ def test_declarative_toolset_allowed_check_revokes_on_agent_toml_change(tmp_path
         f'workspace = "readonly"\nworkdir = "{workdir}"\ntoolsets = []\n', encoding="utf-8",
     )
     assert targets.declarative_toolset("sysops", "system_ops") is False
+
+
+def test_dokploy_toolset_is_not_registered() -> None:
+    with pytest.raises(ValueError, match="unknown toolset"):
+        resolve_toolsets(["dokploy"])

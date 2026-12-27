@@ -85,7 +85,7 @@
 修改目录内的 `SOUL.md` 或 `agent.toml`（如模型或指令），下次 Run 自动使用新内容，无需重启进程。
 
 **R7 `workflow = "sde"` 独立声明与全量向后兼容。**
-`[agents.<id>]` 支持 `workflow = "sde"`；现有 `hibernaut.example.toml` 以及所有旧写法（`[executors.*]`、`[roles.*]`、`role = "sde" | "steward" | "code-reviewer"`、`[[runtime.inbox_bindings]]`、`system_tools` / `repo_tools`）保持兼容；Dokploy 相关能力已随 `remove-dokploy` 移除。
+`[agents.<id>]` 支持 `workflow = "sde"`；现有 `hibernaut.example.toml` 以及所有旧写法（`[executors.*]`、`[roles.*]`、`role = "sde" | "steward" | "code-reviewer"`、`[[runtime.inbox_bindings]]`、`system_tools` / `repo_tools`）保持兼容；Dokploy 相关能力已移除。
 
 **R8 非法配置 fail-fast。**
 `from` 目录不存在、目录缺少 `SOUL.md`/`SKILL.md`、未知 `toolsets`、未知字段、`inbox` 与显式绑定冲突、`workspace = "none"` 搭配 `read_files` 等非法组合，均在 `load_config` / `--check` 阶段抛出清晰 `ValueError`。
