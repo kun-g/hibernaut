@@ -195,7 +195,7 @@ from agent_runtime.engine.intake import INTAKE_KEYS, admit, for_triage, open_tas
 from agent_runtime.engine.worker import ExecutorFailed, dispatcher_question
 from agent_runtime.adapters.executor_cli.sde import SDE_ROLE, approval_question, stoppable_approval
 from agent_runtime.adapters.executor_cli.role_executor import RoleExecutor
-from agent_runtime.adapters.executor_cli.declarative import LoadedDeclarative
+from agent_runtime.adapters.executor_cli.declarative import LoadedDeclarative, load_declarative
 from agent_runtime.adapters.executor_cli.declarative_executor import (
     DeclarativeAgentExecutor,
     DeclarativeServices,
@@ -531,6 +531,33 @@ class ForwardTargets:
         config = self._in_force
         bound = config.runtime.workdir_binding(inbox_id)
         return config.repo_tools if bound is not None and bound.repo_tools else None
+
+    def declarative_toolset(self, agent_id: str, toolset: str) -> bool:
+        # Agent directories are read fresh, so editing agent.toml to drop a toolset revokes its tools even in a
+        # Run that is already in progress.
+        meta = self._in_force.declarative_agents.get(agent_id)
+        if meta is None:
+            return False
+        try:
+            loaded = load_declarative(meta.source)
+        except ValueError:
+            return False
+        return toolset in loaded.toolset_names
+
+    def declarative_repo_tools(self, agent_id: str) -> RepoToolsConfig | None:
+        if not self.declarative_toolset(agent_id, "github_repo"):
+            return None
+        return self._in_force.repo_tools
+
+    def toolset_validation_context(self, workspace: str) -> ToolsetValidationContext:
+        config = self._in_force
+        return ToolsetValidationContext(
+            workspace=workspace,
+            ops_dokploy_script=config.ops_tools.dokploy_script,
+            repo_owner=config.repo_tools.owner,
+            gdrive_proxy_url=config.gdrive.proxy_url,
+            gdrive_proxy_token_file=config.gdrive.proxy_token_file,
+        )
 
 
 @dataclass
@@ -1766,14 +1793,7 @@ def build_daemon_from_config(
             )
 
         def _declarative_validate(loaded: LoadedDeclarative) -> None:
-            context = ToolsetValidationContext(
-                workspace=loaded.workspace,
-                ops_dokploy_script=config.ops_tools.dokploy_script,
-                repo_owner=config.repo_tools.owner,
-                gdrive_proxy_url=config.gdrive.proxy_url,
-                gdrive_proxy_token_file=config.gdrive.proxy_token_file,
-            )
-            validate_toolset_requirements(loaded.toolsets, context)
+            validate_toolset_requirements(loaded.toolsets, targets.toolset_validation_context(loaded.workspace))
 
         def _declarative_executors(
             project: ProjectConfig | None, bound: WorkdirBinding | None,
@@ -1840,21 +1860,24 @@ def build_daemon_from_config(
                 manifest = empty_manifest
                 projectless = True
 
-            system = SystemToolbox(reloads=daemon.reloads, allowed=lambda: True, status=ops_status)
-            repo_creator = RepoCreator(config=lambda: config.repo_tools, drive=_drive_sources)
-
-            def ops_for(workdir: str) -> DokployTools:
-                return DokployTools(
-                    script=config.ops_tools.dokploy_script, workdir=workdir,
-                    staging=config.ops_tools.staging_environments, timeout=config.ops_tools.timeout_seconds,
-                    allowed=lambda: True,
-                    proxy=DokployProxyClient(url=config.ops_tools.dokploy_proxy_url,
-                                             token_file=config.ops_tools.dokploy_proxy_token_file)
-                    if config.ops_tools.dokploy_proxy_url else None,
-                )
-
             built: dict[str, ExecutorPort] = {}
             for agent_id, meta in config.declarative_agents.items():
+                def system_allowed(aid: str = agent_id) -> bool:
+                    return targets.declarative_toolset(aid, "system_ops")
+
+                def repo_config(aid: str = agent_id) -> RepoToolsConfig | None:
+                    return targets.declarative_repo_tools(aid)
+
+                def ops_for(workdir: str, aid: str = agent_id) -> DokployTools:
+                    return DokployTools(
+                        script=config.ops_tools.dokploy_script, workdir=workdir,
+                        staging=config.ops_tools.staging_environments, timeout=config.ops_tools.timeout_seconds,
+                        allowed=lambda: targets.declarative_toolset(aid, "dokploy"),
+                        proxy=DokployProxyClient(url=config.ops_tools.dokploy_proxy_url,
+                                                 token_file=config.ops_tools.dokploy_proxy_token_file)
+                        if config.ops_tools.dokploy_proxy_url else None,
+                    )
+
                 services = DeclarativeServices(
                     checkouts=inbox_checkout_map,
                     sessions=daemon.sessions,
@@ -1862,9 +1885,9 @@ def build_daemon_from_config(
                     in_project=in_project,
                     manifest=manifest,
                     projectless=projectless,
-                    system=system,
+                    system=SystemToolbox(reloads=daemon.reloads, allowed=system_allowed, status=ops_status),
                     status=runtime_status,
-                    repo=repo_creator,
+                    repo=RepoCreator(config=repo_config, drive=_drive_sources),
                     ops_for=ops_for,
                     bound_workdir=bound.workdir if bound is not None else "",
                 )

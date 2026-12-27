@@ -295,14 +295,17 @@ class DeclarativeAgentExecutor:
         if decision.action == "block":
             return decision
         held: list[str] = []
+        held_tiers: list[str] = []
         for key in ("tools", "mcp_tools"):
             tiers = args.get(key, {})
             if isinstance(tiers, Mapping):
-                held += [str(name) for name, tier in cast(Mapping[object, object], tiers).items()
-                         if tier in _DEFERRED_TIERS]
+                for name, tier in cast(Mapping[object, object], tiers).items():
+                    if tier in _DEFERRED_TIERS:
+                        held.append(str(name))
+                        held_tiers.append(str(tier))
         if not held:
             return decision
-        asks = [decision.ask] if decision.action == "defer" else []
+        asks = ([decision.ask] if decision.action == "defer" else []) + held_tiers
         reason = (decision.reason + " " if decision.action == "defer" else "") + \
             f"Tools that wait for approval: {', '.join(held)}."
         return PermissionDecision(action="defer", reason=reason, request_id=decision.request_id,
@@ -347,6 +350,13 @@ class DeclarativeAgentExecutor:
             loaded = await asyncio.to_thread(self._load)
         except ValueError as exc:
             return self._emit(session_id, str(exc), "failed")
+        if loaded.workspace == "worktree":
+            return self._emit(
+                session_id,
+                "workspace = \"worktree\" is not available for declarative agents yet; refusing to run "
+                "writable in the shared checkout",
+                "refused",
+            )
         workdir = self._workdir(loaded, inbox_id)
         if workdir is None or not workdir.is_dir():
             found = f": {workdir} is not a directory" if workdir is not None else ""
@@ -491,25 +501,30 @@ class DeclarativeAgentExecutor:
         system = self._system_prompt(loaded)
         role_args = self._role_args(loaded, caps, builtin, mcp_allowed)
         schema_args = ["--json-schema", json.dumps(loaded.report)] if loaded.report is not None else []
-        async with tools.serve() as socket_path:
-            server: dict[str, Any] = {
-                "command": sys.executable,
-                "args": ["-I", str(Path(steward_mcp.__file__).resolve()), socket_path],
-            }
-            offered = [tool["name"] for tool in tools.offered() if tool["name"] in mcp_allowed]
-            if offered:
-                role_args = with_mcp_server(role_args, steward_mcp.SERVER_NAME, server, offered)
-            result = await run_claude_code(
+        offered = [tool["name"] for tool in tools.offered() if tool["name"] in mcp_allowed]
+
+        async def invoke(args: list[str]) -> dict[str, Any]:
+            return await run_claude_code(
                 p,
                 cwd=workdir,
                 prompt=prompt,
                 permission_mode="dontAsk",
-                role_args=("--no-session-persistence", *role_args, *schema_args,
+                role_args=("--no-session-persistence", *args, *schema_args,
                            "--append-system-prompt", system),
                 env=child_env(p, os.environ),
                 is_interrupted=caps.is_interrupted,
                 poll_interval=self._interrupt_poll_interval,
             )
+
+        if not offered:
+            result = await invoke(role_args)
+        else:
+            async with tools.serve() as socket_path:
+                server: dict[str, Any] = {
+                    "command": sys.executable,
+                    "args": ["-I", str(Path(steward_mcp.__file__).resolve()), socket_path],
+                }
+                result = await invoke(with_mcp_server(role_args, steward_mcp.SERVER_NAME, server, offered))
         native = result.get("session_id")
         return result, native if isinstance(native, str) else None
 

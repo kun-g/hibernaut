@@ -66,6 +66,7 @@ from agent_runtime.app.projects import (
     InboxRule,
     ProjectBinding,
     ProjectRouter,
+    SYSTEM_INBOX_PREFIX,
     WorkdirBinding,
     draft_experts,
     parse_inbox_bindings,
@@ -256,6 +257,7 @@ class DeclarativeAgentConfig:
     workdir: str = ""
     workspace: str = "readonly"
     default_allow_tools: tuple[str, ...] = ()
+    toolset_names: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -2206,7 +2208,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
             ))
             declarative_agents[agent_id] = DeclarativeAgentConfig(
                 source=source, inbox=inbox, workdir=loaded.workdir, workspace=loaded.workspace,
-                default_allow_tools=default_allow,
+                default_allow_tools=default_allow, toolset_names=loaded.toolset_names,
             )
             agents[agent_id] = AgentConfig(
                 name=agent_id, executor=driver, role=None, model=loaded.profile.model,
@@ -2354,11 +2356,34 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
             raise ValueError(
                 f"agents.{agent_id}.workdir is required for a no-project inbox when workspace != \"none\""
             )
+        names = set(meta.toolset_names)
+        system_tools = "system_ops" in names
+        ops_tools = "dokploy" in names
+        repo_tools = "github_repo" in names
+        if system_tools and ops_tools:
+            raise ValueError(
+                f"agents.{agent_id}.toolsets: system_ops and dokploy go to two inboxes of their own, not one"
+            )
+        if (system_tools or ops_tools) and "forward" in names:
+            raise ValueError(
+                f"agents.{agent_id}.toolsets: forward cannot be combined with "
+                f"{'system_ops' if system_tools else 'dokploy'}; that inbox passes no work on"
+            )
+        if (system_tools or ops_tools) and not inbox.startswith(SYSTEM_INBOX_PREFIX):
+            key = "system_ops" if system_tools else "dokploy"
+            raise ValueError(
+                f"agents.{agent_id}.inbox: {key} needs an inbox id that starts with {SYSTEM_INBOX_PREFIX}, got {inbox!r}"
+            )
+        if repo_tools and inbox.startswith(SYSTEM_INBOX_PREFIX):
+            raise ValueError(
+                f"agents.{agent_id}.inbox: github_repo belongs to a general inbox, not to a {SYSTEM_INBOX_PREFIX} one"
+            )
         workdir = meta.workdir or str((meta.source.directory or meta.source.config_dir).resolve())
         binding = InboxBinding(inbox=inbox, default_agent=agent_id, agents=(agent_id,), rules=())
         implicit_bindings.append(WorkdirBinding(
             rule=InboxRule.exact(inbox), binding=binding, workdir=workdir,
             readonly=meta.workspace in ("readonly", "none"),
+            system_tools=system_tools, ops_tools=ops_tools, repo_tools=repo_tools,
         ))
     runtime = dataclasses.replace(runtime, inbox_bindings=(*explicit_bindings, *implicit_bindings))
     agent_workdirs = {name: role.workdir for name, role in roles.items() if role.workdir}

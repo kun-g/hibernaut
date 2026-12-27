@@ -20,8 +20,9 @@ class ToolsetDefinition:
     builtin_tools: tuple[str, ...] = ()
     mcp_tools: tuple[str, ...] = ()
     permission_tools: tuple[str, ...] = ()
-    # Declarative agents take the toolsets' default permission tier unless a project table tightens it.
-    default_allow: bool = True
+    # Only a toolset that explicitly opts in gets its tools added to the declarative agent's default allow list;
+    # every other toolset leaves the AutoModePermissionAdapter defaults in force.
+    default_allow: bool = False
     allowed_workspaces: frozenset[str] = frozenset({"none", "readonly", "worktree"})
     validate: Callable[[ToolsetValidationContext], None] | None = None
 
@@ -95,6 +96,7 @@ register_toolset(ToolsetDefinition(
     name="read_files",
     description="Read, Grep and Glob within the workspace boundary",
     builtin_tools=("Read", "Grep", "Glob"),
+    default_allow=True,
     allowed_workspaces=frozenset({"readonly", "worktree"}),
 ))
 register_toolset(ToolsetDefinition(
