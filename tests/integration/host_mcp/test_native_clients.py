@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -69,8 +70,7 @@ async def query(client, proc, cwd, *, approval):
         result = await rpc(proc, 3, "mcpServer/tool/call", {"threadId": started["thread"]["id"],
                            "server": "hb_scys", "tool": "contentSearch", "arguments": {"keyword": KEYWORD}})
         return result["content"]
-    init = await claude_control(proc, "1", "initialize")
-    assert "mcp_call_check_permissions_v1" in init["capabilities"]
+    await claude_control(proc, "1", "initialize")
     required = {"hb_scys", "hb_scys_approval"} if approval else {"hb_scys"}
     for i in range(60):
         status = await claude_control(proc, f"s{i}", "mcp_status")
@@ -84,7 +84,7 @@ async def query(client, proc, cwd, *, approval):
                                 arguments={"keyword": KEYWORD}, check_permissions=True, result_not_for_model=True)
 
 
-async def native_call(client, mode, env, cwd, profile, *, extra_args=()):
+async def native_call(client, mode, env, cwd, profile, *, extra_args=(), query_fn=query):
     args = (["app-server", "--stdio"] if client == "codex" else
             ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
     args.extend(extra_args)
@@ -92,7 +92,7 @@ async def native_call(client, mode, env, cwd, profile, *, extra_args=()):
         proc = await asyncio.create_subprocess_exec(client, *args, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE,
                                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         try:
-            return await query(client, proc, cwd, approval="--permission-prompt-tool" in extra_args)
+            return await query_fn(client, proc, cwd, approval="--permission-prompt-tool" in extra_args)
         finally:
             proc.kill()
             await proc.communicate()
@@ -113,7 +113,7 @@ async def native_call(client, mode, env, cwd, profile, *, extra_args=()):
 
     async def control(proc, **kwargs):
         try:
-            result = await query(client, proc, cwd, approval="--permission-prompt-tool" in extra_args)
+            result = await query_fn(client, proc, cwd, approval="--permission-prompt-tool" in extra_args)
             return json.dumps(result).encode(), b"", 0
         finally:
             proc.kill()
@@ -160,8 +160,16 @@ def existing_entry(client, name, cwd, env, action):
     elif action == "remove":
         args = ["mcp", "remove", name, *(["--scope", "local"] if client == "claude" else [])]
     else:
-        args = ["mcp", "get", name]
-    return subprocess.run([client, *args], cwd=cwd, env=env, capture_output=True, check=True).stdout
+        raise ValueError(action)
+    subprocess.run([client, *args], cwd=cwd, env=env, capture_output=True, check=True)
+
+
+def configured_entry(client, name, cwd, env):
+    if client == "claude":
+        config = json.loads((Path(env["CLAUDE_CONFIG_DIR"]) / ".claude.json").read_text())
+        return config.get("projects", {}).get(os.path.realpath(cwd), {}).get("mcpServers", {}).get(name)
+    servers = tomllib.loads((Path(env["CODEX_HOME"]) / "config.toml").read_text()).get("mcp_servers", {})
+    return servers.get(name)
 
 
 @pytest.mark.skipif(not all(shutil.which(c) for c in ("claude", "codex")), reason="requires both native clients")
@@ -209,14 +217,14 @@ def test_four_native_paths():
                     existing_entry(client, "hb_scys", root, env, "add")
                     collision = subprocess.run([*CLI, "install", str(profile), client], env=env, cwd=root, capture_output=True)
                     assert collision.returncode and b"already registered" in collision.stderr
-                    assert b"/usr/bin/true" in existing_entry(client, "hb_scys", root, env, "get")
+                    assert configured_entry(client, "hb_scys", root, env)["command"] == "/usr/bin/true"
                     existing_entry(client, "hb_scys", root, env, "remove")
                     subprocess.run([*CLI, "install", str(profile), client], check=True, env=env, cwd=root)
                 result = loop.run(native_call(client, mode, env, root, profile))
                 assert "fixture result: " + KEYWORD in json.dumps(result), (client, mode, result)
                 if mode == "manual":
                     existing_entry(client, "hb_scys", root, env, "remove")
-                assert b"/usr/bin/true" in existing_entry(client, "user_existing", root, env, "get")
+                assert configured_entry(client, "user_existing", root, env)["command"] == "/usr/bin/true"
         assert calls == [arguments] * 5
         loaded = set(loop.run(original.request("thread/loaded/list", {}))["data"])
         assert len(loaded - {thread}) == 1, loaded

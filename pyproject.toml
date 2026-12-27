@@ -84,3 +84,5 @@ extend-immutable-calls = ["agent_runtime.adapters.executor_cli.project_guidance.
 "tests/unit/test_collaboration_flow.py" = ["F811"]
 "tests/unit/test_memory_hub_wiring.py" = ["F811"]
 "tests/unit/test_sde_memory.py" = ["F811"]
+# Fixed black-box acceptance script: its pytest.raises match pattern intentionally uses alternation.
+"scripts/acceptance/verify_declarative_agents.py" = ["RUF043"]

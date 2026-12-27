@@ -134,6 +134,15 @@ def _fields(node: Mapping[str, Any]) -> set[str]:
     return named
 
 
+def parse_report_schema(where: str, raw: object, base_dir: Path, *, check_reserved: bool = True) -> dict[str, Any]:
+    report = _report(where, raw, base_dir)
+    _check_schema(f"{where}.report", report)
+    if check_reserved:
+        if taken := [f for f in RESERVED_FIELDS if f in _fields(report)]:
+            raise ValueError(f"{where}.report: {', '.join(taken)} is reserved: the handoff sets it beside the report")
+    return report
+
+
 def parse_role_spec(name: str, raw: Mapping[str, Any], *, base_dir: Path, where: str, builtin: bool = False) -> RoleSpec:
     # Relative paths (instructions, report) resolve against base_dir: the role's directory or the deployment file's.
     if not _NAME.fullmatch(name):

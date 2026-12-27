@@ -10,8 +10,8 @@ from connectors.transport import ask, read_secret
 
 
 @pytest.mark.parametrize("scope_allowed", [True, False])
-def test_registered_service_uses_only_readonly_oauth(tmp_path, monkeypatch, capsys, scope_allowed):
-    profile = tmp_path / "p"
+def test_registered_service_uses_only_readonly_oauth(short_tmp_path, monkeypatch, capsys, scope_allowed):
+    profile = short_tmp_path / "p"
     main(["register", str(profile), "--service", "gmail"])
     main(["entry", str(profile)])
     assert json.loads(capsys.readouterr().out)["args"][-3:] == ["connect", str(profile), "gmail"]

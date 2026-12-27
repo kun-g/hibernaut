@@ -13,7 +13,7 @@ from agent_runtime.core.models import FORWARD_SOURCE, RETURN_SOURCE
 from tests.integration.test_system_steward_e2e import ServedCase, tool
 from tests.support.coder_reviewer import fake_command
 from tests.support.global_steward import forward, reply
-from tests.support.new_project import SOURCES, MemoryDrive, dokploy_calls, dokploy_script, environments, zipped
+from tests.support.new_project import SOURCES, MemoryDrive, zipped
 from tests.support.steward import arg
 
 ASH, OPS, INFRA = "user:main", "sys:ops", "sys:infra"
@@ -52,17 +52,11 @@ default_agent = "infra"
 agents = ["infra"]
 workdir = "{root}/workspace"
 checkout_access = "readonly"
-ops_tools = true
+system_tools = true
 
 [repo_tools]
 owner = "acme"
 allowed_owners = ["acme", "LambdaTheory"]
-
-[ops_tools]
-dokploy_script = "{root}/bin/dokploy-api.sh"
-# As on Linux, where there is no keychain; the fake script answers whatever address it is given.
-dokploy_proxy_url = "http://127.0.0.1:9200"
-dokploy_proxy_token_file = "{root}/dokploy-proxy.token"
 
 [gdrive]
 proxy_url = "{proxy}"
@@ -88,7 +82,7 @@ executor = "claude-code"
 [agents.infra]
 role = "steward"
 executor = "claude-code"
-description = "运维：Dokploy 上的预发布和生产"
+description = "检查系统配置"
 
 [agents.front]
 role = "steward"
@@ -144,14 +138,9 @@ if args[:2] == ["repo", "add"]:
     sys.exit(0)
 sys.exit(1)
 '''
-REQUEST = ("新建一个项目 aura-desk，从 gdrive 下载最新版本作为初始化提交，另外再把预发布环境和生产环境也配置好，"
-           "这两个目前都先放在 Dokploy 上")
+REQUEST = "新建一个项目 aura-desk，从 gdrive 下载最新版本作为初始化提交"
 CREATE = tool("create_repo", name="aura-desk", description="桌面助手")
 ONBOARD = tool("onboard_project", repo="acme/aura-desk", description="桌面助手")
-
-
-def dokploy(action: str, *args: str) -> dict[str, Any]:
-    return tool("dokploy", action=action, args=list(args))
 
 
 def failed(message: str) -> dict[str, Any]:
@@ -159,14 +148,11 @@ def failed(message: str) -> dict[str, Any]:
 
 
 class NewProjectTests(ServedCase):
-    # One sentence in the person's chat: the repository, onboarding and both environments, with GitHub, Drive and
-    # Dokploy faked and everything of Hibernaut real.
+    # One sentence in the person's chat: the repository and onboarding, with GitHub and Drive faked and everything of
+    # Hibernaut real.
     def setUp(self) -> None:
         super().setUp()
         (self.root / "bin" / "fake.py").write_text(COMMANDS)
-        dokploy_script(self.root / "bin" / "dokploy-api.sh", self.state)
-        (self.root / "dokploy-proxy.token").write_text("client-token\n")
-        environments(self.state, {"app-stg": "staging", "app-prod": "production"})
         self.drive = MemoryDrive()
         self.drive.folder(SOURCES, "版本", parent="my-drive")
         self.drive.folder("folder-aura", "aura-desk")
@@ -193,15 +179,6 @@ class NewProjectTests(ServedCase):
         return CONFIG.format(root=self.root, home=self.home, command=fake_command(self.root), port=self.port,
                              proxy=self.proxy_url)
 
-    def request_id(self) -> str:
-        found = self.rows(f"SELECT pending_request_id FROM sessions WHERE inbox_id = '{INFRA}' "
-                          "AND pending_request_id IS NOT NULL")
-        return found[0][0] if found else ""
-
-    def decide(self, approved: bool) -> None:
-        self.daemon.handler.ingest(inbox_id=INFRA, source="sb:feishu", external_id="decided", payload={
-            "event_type": "approval.decided", "approved": approved, "approval_request_id": self.request_id()})
-
     def pushed(self) -> dict[str, str]:
         repo = self.state / "github" / "acme" / "aura-desk.git"
         listed = subprocess.run(["git", "-C", str(repo), "ls-tree", "-r", "--name-only", "main"], check=True,
@@ -209,41 +186,19 @@ class NewProjectTests(ServedCase):
         return {path: subprocess.run(["git", "-C", str(repo), "show", f"main:{path}"], check=True, capture_output=True,
                                      text=True).stdout for path in listed}
 
-    def deploys(self) -> list[list[str]]:
-        return [c for c in dokploy_calls(self.state) if c[0] == "app-deploy"]
-
-    async def test_one_sentence_gives_the_repository_the_onboarding_and_both_environments(self) -> None:
+    async def test_one_sentence_gives_the_repository_and_onboards_it(self) -> None:
         await self.serve()
         self.set_plan([
             {"calls": [CREATE, forward(OPS, "「把 acme/aura-desk 接进来」项目是桌面助手", return_to=ASH)],
              **reply("① 仓库 acme/aura-desk 已建（私有）；② 已交给系统 Steward 接入")},
             {"calls": [ONBOARD], **reply("接好了：aura-desk，主入口 proj:aura-desk")},
-            {"calls": [forward(INFRA, "为 acme/aura-desk 在 Dokploy 上建预发布和生产；生产首次上线前等 Kun 批准",
-                               return_to=ASH)], **reply("② 已接入 hb；③ 已交给运维配环境")},
-            {"calls": [dokploy("projects"), dokploy("app-deploy", "app-stg"), dokploy("app-deploy", "app-prod")],
-             **reply("预发布已部署 https://stg.aura.example；生产已配置，等批准后上线 https://aura.example")},
-            {"calls": [dokploy("deployments", "app-prod")], **reply("预发布 https://stg.aura.example 运行中；"
-                                                                   "生产 https://aura.example 已上线")},
-            reply("汇总：仓库 acme/aura-desk；hb 已接入 proj:aura-desk；预发布 https://stg.aura.example 运行中；"
-                  "生产 https://aura.example 已上线"),
+            reply("汇总：仓库 acme/aura-desk；hb 已接入 proj:aura-desk"),
         ])
         await self.message(REQUEST)
-        await self.wait_for(self.request_id, "the approval of production")
-        # Staging went live on its own; production waits, and the person was told where things stand.
-        self.assertEqual(self.deploys(), [["app-deploy", "app-stg"]])
-        replies = self.replies()
-        self.assertTrue(any("① 仓库" in r for r in replies), replies)
-        self.assertTrue(any("② 已接入 hb" in r for r in replies), replies)
-        [card] = self.rows(f"SELECT content FROM outbox WHERE inbox_id = '{INFRA}' AND content LIKE '%asks to make%'")
-        self.assertIn("app-deploy app-prod (environment production)", card[0])
-        self.assertIn("等批准后上线", card[0])
-
-        self.decide(approved=True)
         await self.wait_for(lambda: any("汇总" in r for r in self.replies()), "the summary in the chat")
-        self.assertEqual(self.deploys(), [["app-deploy", "app-stg"], ["app-deploy", "app-prod"]])
         # The order the person heard it in.
         said = self.replies()
-        steps = [next(i for i, r in enumerate(said) if mark in r) for mark in ("① 仓库", "② 已接入 hb", "汇总")]
+        steps = [next(i for i, r in enumerate(said) if mark in r) for mark in ("① 仓库", "② 已交给系统 Steward", "汇总")]
         self.assertEqual(steps, sorted(steps))
 
         # The repository holds the newest version, unpacked, and Hibernaut serves it as a project.
@@ -253,38 +208,20 @@ class NewProjectTests(ServedCase):
         self.assertEqual((project.repo, project.inbox_id), ("acme/aura-desk", "proj:aura-desk"))
         created = json.loads(self.answers()[0][1])
         self.assertEqual((created["repo"], created["first_version"]["file"]), ("acme/aura-desk", "aura-desk-1.0.zip"))
-        self.assertEqual([e.inbox_id for e in self.events(FORWARD_SOURCE)], [OPS, INFRA])
-        self.assertEqual([e.payload["forwarded_from"] for e in self.events(RETURN_SOURCE)], [OPS, INFRA])
+        self.assertEqual([e.inbox_id for e in self.events(FORWARD_SOURCE)], [OPS])
+        self.assertEqual([e.payload["forwarded_from"] for e in self.events(RETURN_SOURCE)], [OPS])
 
         def launch(inbox: str) -> dict[str, Any]:
             return next(c for c in self.launches() if f"You work in `{inbox}`" in arg(c, "--append-system-prompt"))
 
-        ash, ops, infra = launch(ASH), launch(OPS), launch(INFRA)
+        ash, ops = launch(ASH), launch(OPS)
         self.assertIn("create_repo", arg(ash, "--allowedTools"))
-        self.assertIn("`sys:infra`: agent `infra`. Operations", arg(ash, "--append-system-prompt"))
-        for name in ("Bash", "dokploy", "onboard_project"):
+        self.assertIn("`sys:ops`: agent `hibernaut-ops`. Onboards projects", arg(ash, "--append-system-prompt"))
+        for name in ("Bash", "onboard_project"):
             self.assertNotIn(name, arg(ash, "--allowedTools"))
         self.assertIn("Bash", arg(ash, "--disallowedTools"))
         self.assertIn("onboard_project", arg(ops, "--allowedTools"))
-        self.assertIn("dokploy", arg(infra, "--allowedTools"))
-        self.assertNotIn("forward_to_inbox", arg(infra, "--allowedTools"))
-        self.assertIn("deployment in an environment that is not staging", arg(infra, "--append-system-prompt"))
-
-    async def test_declined_production_stays_configured_and_not_deployed(self) -> None:
-        await self.serve()
-        self.set_plan([
-            {"calls": [CREATE, forward(OPS, "把 acme/aura-desk 接进来", return_to=ASH)], **reply("① 仓库已建")},
-            {"calls": [ONBOARD], **reply("接好了")},
-            {"calls": [forward(INFRA, "建预发布和生产", return_to=ASH)], **reply("② 已接入")},
-            {"calls": [dokploy("app-deploy", "app-stg"), dokploy("app-deploy", "app-prod")], **reply("等批准")},
-            reply("生产未上线：被拒；预发布运行中"),
-            reply("汇总：生产已配置未上线"),
-        ])
-        await self.message(REQUEST)
-        await self.wait_for(self.request_id, "the approval of production")
-        self.decide(approved=False)
-        await self.wait_for(lambda: any("汇总" in r for r in self.replies()), "the summary")
-        self.assertEqual(self.deploys(), [["app-deploy", "app-stg"]])
+        self.assertNotIn("forward_to_inbox", arg(ops, "--allowedTools"))
 
     async def test_an_existing_repository_stops_it_at_the_first_step(self) -> None:
         await self.serve()
@@ -299,13 +236,13 @@ class NewProjectTests(ServedCase):
         self.assertEqual(self.drive.downloads, [])
         self.assertEqual(self.events(FORWARD_SOURCE), [])
 
-    async def test_a_failed_onboarding_stops_it_there_and_nothing_goes_on_to_the_environments(self) -> None:
+    async def test_a_failed_onboarding_stops_it_there_and_nothing_goes_on(self) -> None:
         await self.serve()
         self.set_plan([
             {"calls": [CREATE, forward(OPS, "把 acme/aura-desk 接进来", return_to=ASH)], **reply("① 仓库已建")},
             {"calls": [tool("onboard_project", repo="acme/elsewhere")], **failed("停在接入：acme/elsewhere 连不上")},
             # Whatever the chat's Steward then tries, the failed result carries no request on.
-            {"calls": [forward(INFRA, "建预发布和生产", return_to=ASH)], **reply("停在第 2 步：接入 hb 失败")},
+            {"calls": [forward(INFRA, "再转投另一个系统 Inbox", return_to=ASH)], **reply("停在第 2 步：接入 hb 失败")},
         ])
         await self.message(REQUEST)
         await self.wait_for(lambda: any("停在第 2 步" in r for r in self.replies()), "the answer")
@@ -315,27 +252,8 @@ class NewProjectTests(ServedCase):
         self.assertTrue(refused)
         self.assertIn("takes only what a person asks for", said)
         self.assertEqual([e.inbox_id for e in self.events(FORWARD_SOURCE)], [OPS])
-        self.assertEqual(dokploy_calls(self.state), [])
 
-    async def test_a_failed_staging_deployment_is_reported_as_the_step_it_stopped_at(self) -> None:
-        await self.serve()
-        environments(self.state, {"app-broken": "staging", "app-prod": "production"})
-        self.set_plan([
-            {"calls": [CREATE, forward(OPS, "把 acme/aura-desk 接进来", return_to=ASH)], **reply("① 仓库已建")},
-            {"calls": [ONBOARD], **reply("接好了")},
-            {"calls": [forward(INFRA, "建预发布和生产", return_to=ASH)], **reply("② 已接入")},
-            {"calls": [dokploy("app-deploy", "app-broken")], **failed("停在第 6 步：预发布部署失败 build error")},
-            reply("停在第 3 步（配环境）：预发布部署失败"),
-        ])
-        await self.message(REQUEST)
-        await self.wait_for(lambda: any("停在第 3 步" in r for r in self.replies()), "the answer")
-        refused, said = self.answers()[-1]
-        self.assertTrue(refused)
-        self.assertIn("build error", said)
-        self.assertEqual(self.request_id(), "")
-        self.assertEqual(self.events(RETURN_SOURCE)[-1].payload["status"], "failed")
-
-    async def test_the_operations_inbox_takes_nothing_but_a_person_s_work(self) -> None:
+    async def test_a_system_inbox_takes_nothing_but_a_person_s_work(self) -> None:
         await self.serve()
         self.set_plan([{"calls": [forward(INFRA, "deploy production")]}])
         for number, source in enumerate(("sb:github", "timer:daily")):
@@ -352,4 +270,3 @@ class NewProjectTests(ServedCase):
             return len(found) == 2 and all(status == "failed" for (status,) in found)
 
         await self.wait_for(turned_away, "the refusals")
-        self.assertEqual(dokploy_calls(self.state), [])

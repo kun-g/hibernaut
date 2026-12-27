@@ -139,7 +139,7 @@ class DockerKitTests(unittest.TestCase):
         self.assertIn("dockerfile: deploy/taskboard/Dockerfile", tb)
         self.assertNotIn("TASKBOARD_REF", sb)
         self.assertNotIn("SWITCHBOARD_REF", tb)
-        # Lists, not mappings: a mapping stops Dokploy from injecting its Traefik labels.
+        # Lists, not mappings: reverse proxies such as Traefik read labels in list form.
         self.assertIn('labels: ["switchboard.config-sha=${SWITCHBOARD_CONFIG_SHA', sb)
         self.assertIn('labels: ["taskboard.config-sha=${TASKBOARD_CONFIG_SHA', tb)
         self.assertNotIn("TASKBOARD_CONFIG_SHA", sb)
@@ -220,7 +220,7 @@ class RenderTests(unittest.TestCase):
         code, out, err = run_prepare("render", "--token-file", str(token_file), "--taskboard-ref", "abc123")
         self.assertEqual(code, 0, err)
         content = token_file.read_text(encoding="utf-8")
-        # A dotenv line: `set -a; . <file>` exports it for smoke, or paste it into .env / Dokploy.
+        # A dotenv line: `set -a; . <file>` exports it for smoke, or paste it into .env / compose environment.
         self.assertRegex(content, r"^TASKBOARD_MCP_TOKEN=[A-Za-z0-9_-]{43,}\n$")
         token = content.strip().split("=", 1)[1]
         self.assertEqual(stat.S_IMODE(token_file.stat().st_mode), 0o600)

@@ -62,10 +62,10 @@ def test_rate_limit_survives_restart(host, monkeypatch):
     assert upstream.call.await_count == 2
 
 
-def test_register_preserves_existing_profile(tmp_path):
-    with pytest.raises((FileExistsError, ValueError)):
-        register(tmp_path, tmp_path, "hb_scys")
-    assert list(tmp_path.iterdir()) == []
+def test_register_preserves_existing_profile(short_tmp_path):
+    with pytest.raises(FileExistsError):
+        register(short_tmp_path, short_tmp_path, "hb_scys")
+    assert list(short_tmp_path.iterdir()) == []
 
 
 def test_operator_decision_never_dispatches_a_search(host):

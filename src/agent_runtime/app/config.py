@@ -27,6 +27,18 @@ from agent_runtime.adapters.executor_cli.claude_code import (
     parse_launchers,
     parse_profile,
 )
+from agent_runtime.adapters.executor_cli.declarative import (
+    DIRECTORY_KEYS,
+    SOUL_FILE,
+    DeclarativeSource,
+    load_declarative,
+    validate_declarative_inline_keys,
+)
+from agent_runtime.adapters.executor_cli.role_skills import SKILL_FILE
+from agent_runtime.adapters.executor_cli.toolsets import (
+    ToolsetValidationContext,
+    validate_toolset_requirements,
+)
 from agent_runtime.adapters.executor_cli.executor import CLI_TERMINALS, DEFAULT_CLI_TEMPLATES, PROMPT_VIAS, CLITemplate
 from agent_runtime.adapters.executor_cli.orca import registered_checkout
 from agent_runtime.adapters.executor_cli.peer_handoff import PeerHandoffConfig
@@ -38,6 +50,7 @@ from agent_runtime.adapters.executor_cli.steward import STEWARD_ROLE
 from agent_runtime.adapters.executor_cli.reclaim_sweep import DEFAULT_SWEEP_INTERVAL_SECONDS
 from agent_runtime.adapters.executor_cli.worktree import WorktreeBackend
 from agent_runtime.adapters.memory_bridge import DEFAULT_GC_INTERVAL_SECONDS
+from agent_runtime.adapters.memory_fs import check_inbox_id
 from agent_runtime.adapters.permissions.security import (
     PERMISSION_TIERS,
     AutoModePermissionAdapter,
@@ -53,6 +66,7 @@ from agent_runtime.app.projects import (
     InboxRule,
     ProjectBinding,
     ProjectRouter,
+    SYSTEM_INBOX_PREFIX,
     WorkdirBinding,
     draft_experts,
     parse_inbox_bindings,
@@ -66,7 +80,7 @@ from agent_runtime.app.projects import (
 from agent_runtime.app.release_tools import ReleaseConfig, parse_release
 from agent_runtime.app.reload import ReloadStatus
 from agent_runtime.core.models import (
-    LOOK_AROUND, ConfiguredTimer, InboxRoute, NewEventPolicy, resolve_agent_id, to_utc_iso,
+    LOOK_AROUND, ConfiguredTimer, InboxBinding, InboxRoute, NewEventPolicy, resolve_agent_id, to_utc_iso,
 )
 from collaboration import ExpertPoolRegistry, ExpertProfile, MemoryMountPlan, default_expert_profiles
 from memory_hub import BaselineBudgetConfig, KnowledgeMountConfig, MemoryHubConfig
@@ -123,19 +137,6 @@ class RepoToolsConfig:
     allowed_owners: tuple[str, ...] = ()
     # Most bytes the unpacked first version may take on disk.
     max_bytes: int = 512 * 1024 * 1024
-
-
-@dataclass(frozen=True, slots=True)
-class OpsToolsConfig:
-    # The workspace's Dokploy script: on macOS it reads its token from the keychain; it redacts what it prints.
-    dokploy_script: str = ""
-    # Environments that count as staging; every other one, and one that cannot be told, counts as production.
-    staging_environments: tuple[str, ...] = ("staging",)
-    timeout_seconds: float = 120.0
-    # Linux: the Dokploy credential proxy on loopback (deploy/dokploy-proxy) and the file with its client token. Set
-    # both or neither; with neither the script uses the macOS keychain.
-    dokploy_proxy_url: str = ""
-    dokploy_proxy_token_file: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,6 +235,16 @@ class RoleConfig:
     workdir: str = ""
     branch: str = ""
     max_concurrency: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DeclarativeAgentConfig:
+    source: DeclarativeSource
+    inbox: str = ""
+    workdir: str = ""
+    workspace: str = "readonly"
+    default_allow_tools: tuple[str, ...] = ()
+    toolset_names: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -744,6 +755,8 @@ class HibernautConfig:
     role_specs: dict[str, RoleSpec] = field(default_factory=lambda: dict(BUILTIN_ROLE_SPECS))
     # Every agent an inbox can run: [agents], [bots], plus [executors] that carry a role or a command (the old form).
     agents: dict[str, AgentConfig] = field(default_factory=dict[str, AgentConfig])
+    # Directory-as-Agent / inline declarative agents, loaded fresh on each Run for hot reload.
+    declarative_agents: dict[str, DeclarativeAgentConfig] = field(default_factory=dict[str, DeclarativeAgentConfig])
     bots: dict[str, BotConfig] = field(default_factory=dict[str, BotConfig])
     # max_concurrency of the [executors.<id>] that are neither, and only run through agents.
     driver_limits: dict[str, int] = field(default_factory=dict[str, int])
@@ -756,7 +769,6 @@ class HibernautConfig:
     collaboration: CollaborationConfig = field(default_factory=CollaborationConfig)
     onboarding: OnboardingConfig = field(default_factory=OnboardingConfig)
     repo_tools: RepoToolsConfig = field(default_factory=RepoToolsConfig)
-    ops_tools: OpsToolsConfig = field(default_factory=OpsToolsConfig)
     availability: AvailabilityConfig = field(default_factory=AvailabilityConfig)
     # The directory relative paths were resolved against (the config file's); "" when parsed without one.
     config_dir: str = ""
@@ -786,7 +798,7 @@ def _parse_timers(raw: object, runtime: RuntimeConfig, projects: Mapping[str, Pr
         sanitize_segment(inbox, field_name=f"{where}.inbox_id")
         bound = runtime.workdir_binding(inbox)
         if bound and bound.person_only:
-            raise ValueError(f"{where}: {inbox} has {'system_tools' if bound.system_tools else 'ops_tools'}")
+            raise ValueError(f"{where}: {inbox} has system_tools")
         project = router.resolve(inbox)
         if not bound and (not project or (project.inbox_bindings and not project.route(inbox).binding)):
             raise ValueError(f"{where}.inbox_id {inbox!r} has no binding")
@@ -818,7 +830,7 @@ def _validate_pretest_inboxes(runtime: RuntimeConfig, projects: Mapping[str, Pro
         where = f"projects.{project.name}.release.pretest_inbox"
         bound = runtime.workdir_binding(inbox)
         if bound and bound.person_only:
-            raise ValueError(f"{where}: {inbox} has {'system_tools' if bound.system_tools else 'ops_tools'}")
+            raise ValueError(f"{where}: {inbox} has system_tools")
         owner = router.resolve(inbox)
         if not bound and (not owner or (owner.inbox_bindings and not owner.route(inbox).binding)):
             raise ValueError(f"{where} {inbox!r} has no binding")
@@ -1088,37 +1100,6 @@ def parse_repo_tools(raw: Any, runtime: RuntimeConfig, gdrive: GDriveConfig) -> 
         # The first version comes from Drive through the credential proxy only; no Google credential is held here.
         raise ValueError(f"repo_tools = true ({', '.join(used)}) needs [gdrive] proxy_url and proxy_token_file")
     return found
-
-
-_DOKPLOY_PROXY = re.compile(r"http://(127\.0\.0\.1|localhost|\[::1\]):\d{1,5}/?")
-
-
-def parse_ops_tools(raw: Any, runtime: RuntimeConfig, base_dir: Path | None) -> OpsToolsConfig:
-    section = _Table(raw if raw is not None else {}, "ops_tools",
-                     frozenset({"dokploy_script", "staging_environments", "timeout_seconds", "dokploy_proxy_url",
-                                "dokploy_proxy_token_file"}))
-    defaults = OpsToolsConfig()
-    script = section.path("dokploy_script", base_dir) if "dokploy_script" in section.raw else ""
-    staging = section.names("staging_environments", defaults.staging_environments)
-    if not staging:
-        raise ValueError("ops_tools.staging_environments must name at least one environment")
-    timeout = section.raw.get("timeout_seconds", defaults.timeout_seconds)
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout < math.inf:
-        raise ValueError("ops_tools.timeout_seconds must be a positive number")
-    used = [b.rule.text for b in runtime.inbox_bindings if b.ops_tools]
-    if used and not script:
-        raise ValueError(f"ops_tools = true ({', '.join(used)}) needs [ops_tools] dokploy_script")
-    proxy_url = section.text("dokploy_proxy_url") if "dokploy_proxy_url" in section.raw else ""
-    token_file = section.path("dokploy_proxy_token_file", base_dir) if "dokploy_proxy_token_file" in section.raw else ""
-    if bool(proxy_url) != bool(token_file):
-        missing = "dokploy_proxy_token_file" if proxy_url else "dokploy_proxy_url"
-        raise ValueError(f"ops_tools.{missing} is needed as well: the proxy takes both settings or neither")
-    if proxy_url and not _DOKPLOY_PROXY.fullmatch(proxy_url):
-        raise ValueError(f"ops_tools.dokploy_proxy_url must be http://127.0.0.1:<port> (the proxy is on loopback), "
-                         f"got {proxy_url!r}")
-    return OpsToolsConfig(dokploy_script=script, staging_environments=tuple(dict.fromkeys(staging)),
-                          timeout_seconds=float(timeout), dokploy_proxy_url=proxy_url,
-                          dokploy_proxy_token_file=token_file)
 
 
 def tool_hook_style(agent: AgentConfig, template: CLITemplate) -> ToolHookStyle | None:
@@ -1904,7 +1885,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     root = _Table(raw, "hibernaut", frozenset({
         "runtime", "channels", "credential_proxy", "launchers", "executors", "agents", "projects", "gdrive",
         "timers", "feishu_groups", "switchboard", "peer", "runner", "memory_hub", "collaboration", "experts",
-        "onboarding", "repo_tools", "ops_tools", "availability", "roles", "bots",
+        "onboarding", "repo_tools", "availability", "roles", "bots",
     }))
     rt = root.table("runtime", frozenset(f.name for f in dataclasses.fields(RuntimeConfig)) |
                     {"poll_mode", "poll_interval_seconds"})
@@ -2071,6 +2052,44 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     agents.update({name: AgentConfig(name=name, executor=name) for name in factories})
     legacy = frozenset(agents)
     templates = dict(executors)
+    declarative_agents: dict[str, DeclarativeAgentConfig] = {}
+
+    def _resolve_from(agent_id: str, raw_path: object) -> Path:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError(f"agents.{agent_id}.from must be a non-empty path")
+        path = Path(raw_path.strip()).expanduser()
+        if path.is_absolute():
+            return path.resolve()
+        root = (base_dir or Path.cwd()).resolve()
+        resolved = (root / path).resolve()
+        if not resolved.is_relative_to(root):
+            raise ValueError(f"agents.{agent_id}.from: path {raw_path!r} escapes the allowed directory {root}")
+        return resolved
+
+    def _executor_base(agent_id: str, raw_name: object, *, declarative: bool) -> tuple[str, dict[str, Any]]:
+        if raw_name is None:
+            name = "claude-code"
+        elif isinstance(raw_name, str) and raw_name.strip():
+            name = raw_name.strip()
+        else:
+            raise ValueError(f"agents.{agent_id}.executor must be a non-empty string")
+        if name in templates:
+            if declarative:
+                raise ValueError(f"agents.{agent_id}: declarative agents need a Claude Code driver, not CLI executor '{name}'")
+            return name, {}
+        if name in bases:
+            return name, bases[name]
+        if name == "claude-code":
+            return name, {}
+        if declarative:
+            raise ValueError(f"agents.{agent_id}: executor '{name}' is not a declared Claude Code driver")
+        raise ValueError(f"agents.{agent_id}: executor '{name}' is not declared")
+
+    workflow_sde_keys = frozenset({
+        "workflow", "executor", "description", "model", "effort", "skills", "interactive", "visible", "review",
+        "reviewer", "max_review_rounds", "max_concurrency", "env", "from",
+    })
+    declarative_markers = frozenset({"from", "inbox", "instructions", "toolsets", "report", "workspace"})
     for name, item in raw.get("agents", {}).items():
         agent_id = str(name)
         if not isinstance(item, dict):
@@ -2078,13 +2097,89 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
         entry = cast(dict[str, Any], item)
         if agent_id in legacy and entry.get("executor") != agent_id:
             raise ValueError(f"agents.{agent_id}: [executors.{agent_id}] already declares an agent of that name")
+        agent_limit = _max_concurrency(f"agents.{agent_id}", entry)
+        if "workflow" in entry:
+            if "role" in entry:
+                raise ValueError(f"agents.{agent_id}: workflow and role cannot both be set")
+            if entry.get("workflow") != "sde":
+                raise ValueError(f"agents.{agent_id}.workflow must be \"sde\", got {entry.get('workflow')!r}")
+            unknown = sorted(set(entry) - workflow_sde_keys)
+            if unknown:
+                raise ValueError(f"agents.{agent_id}: {', '.join(unknown)} not supported with workflow = \"sde\"")
+            driver, base_item = _executor_base(agent_id, entry.get("executor"), declarative=True)
+            own = {k: v for k, v in entry.items() if k not in ("workflow", "max_concurrency", "from")}
+            if "from" in entry:
+                directory = _resolve_from(agent_id, entry["from"])
+                if not directory.is_dir():
+                    raise ValueError(f"agents.{agent_id}.from: agent directory {directory} does not exist or is not a directory")
+                docs = [p for p in (directory / SOUL_FILE, directory / SKILL_FILE) if p.is_file()]
+                if not docs:
+                    raise ValueError(f"agents.{agent_id}.from: {directory} needs {SOUL_FILE} or {SKILL_FILE}")
+                existing = own.get("skills")
+                if existing is not None and (not isinstance(existing, list)
+                                             or not all(isinstance(x, str) for x in cast(list[object], existing))):
+                    raise ValueError(f"agents.{agent_id}.skills must be a list of paths")
+                own["skills"] = [*(cast(list[str], existing) if existing is not None else ()), *(str(p) for p in docs)]
+            role_item = {**base_item, **own, "role": "sde"}
+            try:
+                role_cfg = _parse_role(agent_id, role_item, specs=role_specs, launchers=launchers,
+                                       anthropic_url=anthropic_url, base_dir=base_dir)
+            except ValueError as exc:
+                raise _as_agent_error(agent_id, exc) from exc
+            description = str(entry.get("description", "")).strip()
+            roles[agent_id] = role_cfg
+            agents[agent_id] = AgentConfig(
+                name=agent_id, executor=driver, role=role_cfg.role, model=role_cfg.profile.model,
+                effort=role_cfg.profile.effort, checkout_access=role_cfg.checkout_access, description=description,
+                max_concurrency=agent_limit,
+            )
+            continue
+        is_declarative = "role" not in entry and any(k in entry for k in declarative_markers)
+        if is_declarative:
+            validate_declarative_inline_keys(agent_id, entry)
+            directory = _resolve_from(agent_id, entry["from"]) if "from" in entry else None
+            driver, base_item = _executor_base(agent_id, entry.get("executor"), declarative=True)
+            inbox_raw = entry.get("inbox")
+            if inbox_raw is not None and (not isinstance(inbox_raw, str) or not inbox_raw.strip()):
+                raise ValueError(f"agents.{agent_id}.inbox must be a non-empty string")
+            inbox = str(inbox_raw).strip() if isinstance(inbox_raw, str) else ""
+            inline = {k: entry[k] for k in DIRECTORY_KEYS if k in entry}
+            source = DeclarativeSource(
+                agent_id=agent_id,
+                directory=directory,
+                inline=inline,
+                instructions_raw=entry.get("instructions"),
+                config_dir=(base_dir or Path.cwd()).resolve(),
+                launchers=launchers,
+                credential_proxy_url=anthropic_url,
+                executor_base=base_item,
+                executor_name=driver,
+            )
+            loaded = load_declarative(source)
+            default_allow = tuple(dict.fromkeys(
+                tool
+                for definition in loaded.toolsets if definition.default_allow
+                for tool in definition.permission_tool_names
+            ))
+            declarative_agents[agent_id] = DeclarativeAgentConfig(
+                source=source, inbox=inbox, workdir=loaded.workdir, workspace=loaded.workspace,
+                default_allow_tools=default_allow, toolset_names=loaded.toolset_names,
+            )
+            agents[agent_id] = AgentConfig(
+                name=agent_id, executor=driver, role=None, model=loaded.profile.model,
+                effort=loaded.profile.effort,
+                checkout_access="readonly" if loaded.workspace in ("readonly", "none") else "",
+                description=loaded.description, max_concurrency=agent_limit,
+            )
+            if loaded.workspace != "worktree":
+                free.add(agent_id)
+            continue
         try:
             built = _parse_agent(agent_id, entry, bases=bases, templates=templates, specs=role_specs,
                                  launchers=launchers, anthropic_url=anthropic_url, base_dir=base_dir)
         except ValueError as exc:
             raise _as_agent_error(agent_id, exc) from exc
         description = str(entry.get("description", "")).strip()
-        agent_limit = _max_concurrency(f"agents.{agent_id}", entry)
         if isinstance(built, CLITemplate):
             executors[agent_id] = built
             agents[agent_id] = AgentConfig(name=agent_id, executor=str(entry["executor"]), description=description,
@@ -2186,13 +2281,64 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     }
     validate_project_rules(projects.values())
     validate_project_bindings(projects.values())
-    runtime = dataclasses.replace(runtime, inbox_bindings=parse_workdir_bindings(
+    explicit_bindings = parse_workdir_bindings(
         rt_raw.get("inbox_bindings"), declared=agents, resolve=lambda path: _resolve_path(path, base_dir),
         stewards={name: role.workdir for name, role in roles.items() if role.role == STEWARD_ROLE},
         main_inboxes={project.inbox_id: project.name for project in projects.values()},
-    ))
-    validate_workdir_bindings(runtime.inbox_bindings, projects.values(),
-                              {name: role.workdir for name, role in roles.items() if role.workdir})
+    )
+    implicit_bindings: list[WorkdirBinding] = []
+    seen_implicit: set[str] = set()
+    for agent_id, meta in declarative_agents.items():
+        if not meta.inbox:
+            continue
+        inbox = meta.inbox
+        check_inbox_id(inbox)
+        if inbox in seen_implicit:
+            raise ValueError(f"agents.{agent_id}.inbox {inbox!r} is declared by more than one agent")
+        seen_implicit.add(inbox)
+        for bound in explicit_bindings:
+            if bound.rule.matches(inbox):
+                raise ValueError(
+                    f"agents.{agent_id}.inbox {inbox!r} conflicts with runtime.inbox_bindings pattern {bound.rule.text!r}"
+                )
+        for project in projects.values():
+            for rule in project.inbox_rules:
+                if rule.matches(inbox):
+                    raise ValueError(
+                        f"agents.{agent_id}.inbox {inbox!r} conflicts with inbox_id of projects.{project.name}"
+                    )
+        if not meta.workdir and meta.workspace != "none":
+            raise ValueError(
+                f"agents.{agent_id}.workdir is required for a no-project inbox when workspace != \"none\""
+            )
+        names = set(meta.toolset_names)
+        system_tools = "system_ops" in names
+        repo_tools = "github_repo" in names
+        if system_tools and "forward" in names:
+            raise ValueError(
+                f"agents.{agent_id}.toolsets: forward cannot be combined with system_ops; that inbox passes no work on"
+            )
+        if system_tools and not inbox.startswith(SYSTEM_INBOX_PREFIX):
+            raise ValueError(
+                f"agents.{agent_id}.inbox: system_ops needs an inbox id that starts with {SYSTEM_INBOX_PREFIX}, got {inbox!r}"
+            )
+        if repo_tools and inbox.startswith(SYSTEM_INBOX_PREFIX):
+            raise ValueError(
+                f"agents.{agent_id}.inbox: github_repo belongs to a general inbox, not to a {SYSTEM_INBOX_PREFIX} one"
+            )
+        workdir = meta.workdir or str((meta.source.directory or meta.source.config_dir).resolve())
+        binding = InboxBinding(inbox=inbox, default_agent=agent_id, agents=(agent_id,), rules=())
+        implicit_bindings.append(WorkdirBinding(
+            rule=InboxRule.exact(inbox), binding=binding, workdir=workdir,
+            readonly=meta.workspace in ("readonly", "none"),
+            system_tools=system_tools, repo_tools=repo_tools,
+        ))
+    runtime = dataclasses.replace(runtime, inbox_bindings=(*explicit_bindings, *implicit_bindings))
+    agent_workdirs = {name: role.workdir for name, role in roles.items() if role.workdir}
+    for agent_id, meta in declarative_agents.items():
+        if meta.workdir:
+            agent_workdirs[agent_id] = meta.workdir
+    validate_workdir_bindings(runtime.inbox_bindings, projects.values(), agent_workdirs)
     _validate_pretest_inboxes(runtime, projects)
     _validate_bot_use(projects, runtime, bots)
 
@@ -2287,6 +2433,19 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
     memory_hub = parse_memory_hub(raw.get("memory_hub"), base_dir=base_dir)
     if memory_hub.tidy_model and memory_hub.gc_interval_seconds and not credential_proxy.url:
         raise ValueError("memory_hub.tidy_model needs credential_proxy.url")
+    repo_tools = parse_repo_tools(raw.get("repo_tools"), runtime, gdrive)
+    for agent_id, meta in declarative_agents.items():
+        loaded = load_declarative(meta.source)
+        context = ToolsetValidationContext(
+            workspace=meta.workspace,
+            repo_owner=repo_tools.owner,
+            gdrive_proxy_url=gdrive.proxy_url,
+            gdrive_proxy_token_file=gdrive.proxy_token_file,
+        )
+        try:
+            validate_toolset_requirements(loaded.toolsets, context)
+        except ValueError as exc:
+            raise ValueError(f"agents.{agent_id}: {exc}") from None
     config = HibernautConfig(
         timers=_parse_timers(raw.get("timers", []), runtime, projects),
         feishu_groups=_parse_feishu_groups(raw.get("feishu_groups", []), runtime, projects, agents),
@@ -2300,6 +2459,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
         roles=roles,
         role_specs=role_specs,
         agents=agents,
+        declarative_agents=declarative_agents,
         bots=bots,
         driver_limits=base_limits,
         projects=projects,
@@ -2310,8 +2470,7 @@ def parse_config(raw: dict[str, Any], *, base_dir: Path | None = None) -> Hibern
         memory_hub=memory_hub,
         collaboration=collaboration,
         onboarding=parse_onboarding(raw.get("onboarding")),
-        repo_tools=parse_repo_tools(raw.get("repo_tools"), runtime, gdrive),
-        ops_tools=parse_ops_tools(raw.get("ops_tools"), runtime, base_dir),
+        repo_tools=repo_tools,
         availability=parse_availability(raw.get("availability"), base_dir=base_dir),
         config_dir=str(base_dir) if base_dir is not None else "",
     )
