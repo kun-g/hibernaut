@@ -142,6 +142,13 @@ def parse_autonomous_node_config(raw: Mapping[str, Any], *, base_dir: Path) -> A
     except ValueError:
         parsed, port = None, None
     loopback = parsed is not None and (parsed.scheme, parsed.netloc) == ("ws", f"{_LOOPBACK}:{port}")
+    internal_mesh = (
+        parsed is not None
+        and parsed.scheme == "ws"
+        and bool(parsed.hostname)
+        and str(parsed.hostname).endswith(".k3s.internal")
+        and not (parsed.username or parsed.password)
+    )
     direct = (
         parsed is not None
         and parsed.scheme == "wss"
@@ -149,11 +156,11 @@ def parse_autonomous_node_config(raw: Mapping[str, Any], *, base_dir: Path) -> A
         and port is not None
         and not (parsed.username or parsed.password)
     )
-    if parsed is None or not (loopback or direct) or parsed.path != RELAY_PATH or parsed.query or parsed.fragment:
-        raise ValueError(f"relay.url must be ws://{_LOOPBACK}:<port>{RELAY_PATH} or wss://<host>:<port>{RELAY_PATH}")
+    if parsed is None or not (loopback or internal_mesh or direct) or parsed.path != RELAY_PATH or parsed.query or parsed.fragment:
+        raise ValueError(f"relay.url must be ws://{_LOOPBACK}:<port>{RELAY_PATH}, ws://<host>.k3s.internal{RELAY_PATH}, or wss://<host>:<port>{RELAY_PATH}")
     if direct and not ca_raw:
         raise ValueError("relay.ca_file is required with wss")
-    if loopback and ca_raw:
+    if (loopback or internal_mesh) and ca_raw:
         raise ValueError("relay.ca_file is for wss only")
     token_raw = str(relay.get("token_file", "")).strip()
     if not token_raw:

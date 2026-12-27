@@ -121,6 +121,16 @@ def controller(path: Path) -> dict[str, Any]:
         reachable = False
     runner = config.get("runner", {})
     links = _names(pid, f"-iTCP:{runner['listen_port']}", "-sTCP:ESTABLISHED") if pid and runner.get("listen_port") else None
+    live_nodes: list[dict[str, Any]] | None = None
+    if runner.get("mode") == "relay" and runner.get("listen_port") and not runner.get("tls_cert_file"):
+        try:
+            import urllib.request
+            with urllib.request.urlopen(f"http://127.0.0.1:{runner['listen_port']}/status", timeout=2) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+                if isinstance(payload.get("nodes"), list):
+                    live_nodes = payload["nodes"]
+        except Exception:
+            live_nodes = None
     try:
         reclaim = reclaim_summary(cfg.hb_db_path)
     except sqlite3.Error:
@@ -135,7 +145,7 @@ def controller(path: Path) -> dict[str, Any]:
             "health": health["status"], "business": health["degraded"], "checks": {
                 k: v["status"] for k, v in health["checks"].items()},
             "sb_relay": sb_relay, "reclaim": reclaim,
-            "registered": list(runner.get("nodes", {})), "links": links}
+            "registered": list(runner.get("nodes", {})), "links": links, "live_nodes": live_nodes}
 
 
 def _node_pid(path: Path, state: Path) -> int | None:

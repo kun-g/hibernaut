@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import ipaddress
+import json
 import logging
 import ssl
 from collections import OrderedDict
@@ -645,7 +646,28 @@ class RunnerRelayHub:
                     return
             if self._ssl is not None:
                 await writer.start_tls(self._ssl, ssl_handshake_timeout=self._auth_timeout)
-            await asyncio.wait_for(server_handshake(reader, writer, expected_path=self._path), timeout=self._auth_timeout)
+
+            def _loopback_http(req_path: str) -> str | None:
+                if req_path != "/status" or peer is None or not peer.is_loopback:
+                    return None
+                nodes = [
+                    {
+                        "id": rec.runner_id,
+                        "name": rec.runner_id,
+                        "online": rec.online,
+                        "used": max(rec.capabilities.slots.active_runs, rec.reserved_slots),
+                        "capacity": rec.capabilities.slots.max_concurrent,
+                    }
+                    for rec in self._registry.list_all()
+                ]
+                return json.dumps({"nodes": nodes})
+
+            upgraded = await asyncio.wait_for(
+                server_handshake(reader, writer, expected_path=self._path, http_handler=_loopback_http),
+                timeout=self._auth_timeout,
+            )
+            if upgraded is False:
+                return
             hello = await asyncio.wait_for(
                 recv_json(reader, writer, expect_masked=True, send_masked=False),
                 timeout=self._auth_timeout,
