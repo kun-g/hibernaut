@@ -1786,6 +1786,9 @@ def build_daemon_from_config(
         ) -> dict[str, ExecutorPort]:
             if not config.declarative_agents:
                 return {}
+            # Only a protected system inbox may run system tools, even when a project or user inbox selects an agent
+            # whose directory declares the toolset.
+            protected_system = bound is not None and bound.system_tools and bound.person_only
             if project is not None:
                 def project_in_project(inbox_id: str) -> bool:
                     try:
@@ -1848,7 +1851,7 @@ def build_daemon_from_config(
             built: dict[str, ExecutorPort] = {}
             for agent_id, meta in config.declarative_agents.items():
                 def system_allowed(aid: str = agent_id) -> bool:
-                    return targets.declarative_toolset(aid, "system_ops")
+                    return protected_system and targets.declarative_toolset(aid, "system_ops")
 
                 def repo_config(aid: str = agent_id) -> RepoToolsConfig | None:
                     return targets.declarative_repo_tools(aid)
@@ -1860,8 +1863,9 @@ def build_daemon_from_config(
                     in_project=in_project,
                     manifest=manifest,
                     projectless=projectless,
-                    system=SystemToolbox(reloads=daemon.reloads, allowed=system_allowed, status=ops_status),
-                    status=runtime_status,
+                    system=SystemToolbox(reloads=daemon.reloads, allowed=system_allowed, status=ops_status)
+                    if protected_system else None,
+                    status=runtime_status if protected_system else None,
                     repo=RepoCreator(config=repo_config, drive=_drive_sources),
                     bound_workdir=bound.workdir if bound is not None else "",
                 )

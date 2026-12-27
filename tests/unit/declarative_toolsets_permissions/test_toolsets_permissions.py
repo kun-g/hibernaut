@@ -5,8 +5,8 @@ from pathlib import Path
 import pytest
 
 from agent_runtime.adapters.executor_cli.toolsets import resolve_toolsets
-from agent_runtime.app.config import load_config
-from agent_runtime.app.main import ForwardTargets, permission_scope
+from agent_runtime.app.config import load_config, parse_config
+from agent_runtime.app.main import ForwardTargets, build_daemon_from_config, permission_scope
 
 
 def _agent(root: Path, name: str, body: str) -> Path:
@@ -80,3 +80,29 @@ def test_declarative_toolset_allowed_check_revokes_on_agent_toml_change(tmp_path
 def test_dokploy_toolset_is_not_registered() -> None:
     with pytest.raises(ValueError, match="unknown toolset"):
         resolve_toolsets(["dokploy"])
+
+
+def test_system_ops_toolset_needs_a_protected_system_binding(tmp_path: Path) -> None:
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    _agent(tmp_path, "sysops", f'workspace = "readonly"\nworkdir = "{workdir}"\ntoolsets = ["system_ops"]\n')
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    cfg = parse_config({
+        "runtime": {"db_path": ":memory:", "memory_root": str(tmp_path / "mem"), "default_agent": "sysops"},
+        "agents": {"sysops": {"from": "./agents/sysops"}},
+        "projects": {
+            "demo": {
+                "repo": "o/demo", "checkout": str(checkout), "inbox_id": "proj:demo",
+                "default_agent": "sysops", "terminal_backend": "none", "worktree_backend": "git",
+            },
+        },
+    }, base_dir=tmp_path)
+    daemon = build_daemon_from_config(cfg)
+    try:
+        worker = daemon.pool._worker_factory("proj:demo", "w")  # type: ignore[attr-defined]  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+        executor = worker._executors["sysops"]  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType, reportUnknownVariableType]
+        assert executor._services.system is None  # type: ignore[attr-defined]  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType, reportUnknownVariableType]
+        assert executor._services.status is None  # type: ignore[attr-defined]  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType, reportUnknownVariableType]
+    finally:
+        daemon.close()
