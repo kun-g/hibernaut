@@ -48,7 +48,7 @@ CLAUDE_CONFIG_DIR=/absolute/isolated/claude python -m agent_runtime.app.main hos
 CODEX_HOME=/absolute/isolated/codex python -m agent_runtime.app.main host-mcp install "$P" codex
 ```
 
-入口记录 Python 解释器、HB 模块、已登记的 profile 路径和服务 ID。安装命令遇到已有同名项会退出。Claude 的原生 `mcp get` 可能对已批准的同名项做连接健康检查。客户端继续按其本身的规则展示工具、检查权限和请求批准。
+入口记录 Python 解释器、HB 模块、已登记的 profile 路径和服务 ID。安装命令和托管启动前直接读取客户端自己的 MCP 配置（Claude 的 `.claude.json` 与项目 `.mcp.json`，Codex 的 `config.toml`）：已有同名项会退出，任何已识别配置中都没有这个名称时才安装，配置无法解析或结构未知时拒绝操作。客户端继续按其本身的规则展示工具、检查权限和请求批准。
 
 ## HB 托管客户端
 

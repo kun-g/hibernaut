@@ -7,24 +7,78 @@ import subprocess
 import tomllib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
+from agent_runtime.adapters.executor_cli.claude_gate import claude_config_file
 from agent_runtime.adapters.host_mcp import approval_entry, entry, name_for
+
+_INSPECT_ERROR = "could not inspect the client's existing MCP configuration"
+
+
+def _table(parent: dict[str, Any], key: str) -> dict[str, Any]:
+    value = parent.get(key, {})
+    if not isinstance(value, dict):
+        raise ValueError(_INSPECT_ERROR)
+    return cast(dict[str, Any], value)
+
+
+def _json_table(path: Path) -> dict[str, Any] | None:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(_INSPECT_ERROR) from exc
+    try:
+        raw: object = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(_INSPECT_ERROR) from exc
+    if not isinstance(raw, dict):
+        raise ValueError(_INSPECT_ERROR)
+    return cast(dict[str, Any], raw)
+
+
+def _claude_entry_exists(alias: str, cwd: Path, env: Mapping[str, str]) -> bool:
+    data = _json_table(claude_config_file(dict(env)))
+    if data is not None:
+        if alias in _table(data, "mcpServers"):
+            return True
+        projects = _table(data, "projects")
+        local = _table(projects, os.path.realpath(cwd))
+        if alias in _table(local, "mcpServers"):
+            return True
+    project_root = Path(os.path.realpath(cwd))
+    for folder in (project_root, *project_root.parents):
+        project = _json_table(folder / ".mcp.json")
+        if project is not None and alias in _table(project, "mcpServers"):
+            return True
+    return False
+
+
+def _codex_entry_exists(alias: str, env: Mapping[str, str]) -> bool:
+    home = env.get("HOME")
+    codex_home = env.get("CODEX_HOME") or str(Path(home or str(Path.home()), ".codex"))
+    path = Path(codex_home) / "config.toml"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(_INSPECT_ERROR) from exc
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(_INSPECT_ERROR) from exc
+    return alias in _table(data, "mcp_servers")
 
 
 def native_entry_exists(command: str, alias: str, cwd: Path, env: Mapping[str, str]) -> bool:
-    if Path(command).name not in {"claude", "codex"} or not re.fullmatch(r"[a-zA-Z0-9_-]+", alias):
+    client = Path(command).name
+    if client not in {"claude", "codex"} or not re.fullmatch(r"[a-zA-Z0-9_-]+", alias):
         raise ValueError("host MCP requires the claude or codex CLI and a valid server name")
-    result = subprocess.run([command, "mcp", "get", alias], cwd=cwd, env=env, timeout=20,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
-    if result.returncode == 0:
-        return True
-    # An invalid profile or policy refusal must never be taken as permission to replace an entry.
-    output = result.stdout.decode(errors="replace")
-    if (f"No MCP server named '{alias}' found." in output
-            or f'No MCP server named "{alias}".' in output):
-        return False
-    raise ValueError("could not inspect the client's existing MCP configuration")
+    # Read the clients' own configuration files instead of matching mcp get's version-dependent prose.
+    # A config that cannot be understood is refused, never treated as absent and overwritten.
+    return _claude_entry_exists(alias, cwd, env) if client == "claude" else _codex_entry_exists(alias, env)
 
 
 def install(profile: Path, client: str, alias: str, *, permission_prompt: bool = False) -> None:

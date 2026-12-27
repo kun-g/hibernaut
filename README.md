@@ -82,7 +82,7 @@ curl -s localhost:8080/events -H 'Content-Type: application/json' -d @docs/dispa
 
 在 Claude Code 等客户端里接入 MCP：`python3 -m agent_runtime.app.main --mcp-stdio --config <hibernaut.toml>`；远程接入设 `mcp_enabled = true`，用 `Authorization: Bearer <HIBERNAUT_MCP_TOKEN>` 访问 `POST /mcp`。
 
-本机还可把已授权的 SCYS 只读工具（搜索、详情、评论、航海手册与进度、课程等，写工具一律拒绝）共享给手动启动和 HB 托管的 Claude Code、Codex。入口为 `python -m agent_runtime.app.main host-mcp`（不装 HB 时用独立连接器 `python -m connectors`），Claude 打印模式可把逐次审批交给本机前台终端，安装与退出见[本机 SCYS MCP 试点](docs/host-mcp.md)。
+本机还可把已授权的 SCYS 只读工具（搜索、详情、评论、航海手册与进度、课程等，写工具一律拒绝）共享给手动启动和 HB 托管的 Claude Code、Codex。入口为 `python -m agent_runtime.app.main host-mcp`（不装 HB 时用独立连接器 `python -m connectors`），登记与托管启动直接读取客户端 MCP 配置，已有同名项或无法解析的配置一律不覆盖；Claude 打印模式可把逐次审批交给本机前台终端，安装与退出见[本机 SCYS MCP 试点](docs/host-mcp.md)。
 
 本机的 Claude Code 和 Codex 也可共享只读 Gmail 入口 `host_gmail`。搜索返回发件人、主题、日期、标签和邮件 ID。取正文前会再次读取发件人元数据，只有两次检查都命中指定行程与订单服务的域名才请求全文。登记和本机验收见[只读 Gmail](docs/host-mcp.md#只读-gmail)。
 
