@@ -60,9 +60,12 @@ def reclaim_summary(path: Path) -> dict[str, Any]:
 
 
 def _unit_pid(unit: str) -> int | None:
-    proc = subprocess.run(["systemctl", "--user", "show", unit, "-p", "MainPID", "--value"],
-                          env={**os.environ, "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"},
-                          capture_output=True, text=True, timeout=3, check=False)
+    try:
+        proc = subprocess.run(["systemctl", "--user", "show", unit, "-p", "MainPID", "--value"],
+                              env={**os.environ, "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"},
+                              capture_output=True, text=True, timeout=3, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
     return int(proc.stdout.strip()) if proc.returncode == 0 and proc.stdout.strip().isdigit() else None
 
 
@@ -95,14 +98,19 @@ def controller(path: Path) -> dict[str, Any]:
     _, health = HealthMonitor(cfg).check()
     sb = config.get("switchboard", {})
     supervisor = _unit_pid("hibernaut.service")
-    processes = subprocess.check_output(["ps", "-eo", "pid=,ppid=,args="], text=True, timeout=3)
-    pid = next((int(p[0]) for line in processes.splitlines()
-                if len(p := line.split()) >= 5 and p[1] == str(supervisor)
-                and p[3:5] == ["-m", "agent_runtime.app.main"]), 0) if supervisor is not None else None
+    pid: int | None = None
+    if supervisor is not None:
+        try:
+            processes = subprocess.check_output(["ps", "-eo", "pid=,ppid=,args="], text=True, timeout=3)
+            pid = next((int(p[0]) for line in processes.splitlines()
+                        if len(p := line.split()) >= 5 and p[1] == str(supervisor)
+                        and p[3:5] == ["-m", "agent_runtime.app.main"]), 0)
+        except (OSError, subprocess.SubprocessError):
+            pid = None
     port = config.get("channels", {}).get("port", 8080)
     listen = _names(pid, f"-iTCP:{port}", "-sTCP:LISTEN") if pid else None
     reachable = None
-    if listen:
+    if listen or (supervisor is None and pid is None):
         host = config.get("channels", {}).get("host", "127.0.0.1")
         try:
             with socket.create_connection((host, port), timeout=2):
@@ -117,11 +125,16 @@ def controller(path: Path) -> dict[str, Any]:
         reclaim = reclaim_summary(cfg.hb_db_path)
     except sqlite3.Error:
         reclaim = None
+    sb_relay = _upstream(pid, sb["relay_url"]) if pid and sb.get("mode") == "relay" and sb.get("relay_url") else None
+    if sb_relay is None:
+        relay_state = health["checks"].get("switchboard", {}).get("relay", {}).get("connected")
+        if isinstance(relay_state, bool):
+            sb_relay = relay_state
     return {"pid": pid, "supervisor": supervisor, "ccpeer": _unit_pid("hibernaut-ccpeer.service"),
             "reachable": reachable,
             "health": health["status"], "business": health["degraded"], "checks": {
                 k: v["status"] for k, v in health["checks"].items()},
-            "sb_relay": _upstream(pid, sb["relay_url"]) if pid and sb.get("mode") == "relay" and sb.get("relay_url") else None, "reclaim": reclaim,
+            "sb_relay": sb_relay, "reclaim": reclaim,
             "registered": list(runner.get("nodes", {})), "links": links}
 
 
