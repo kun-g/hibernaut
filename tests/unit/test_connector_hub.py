@@ -1,0 +1,160 @@
+from __future__ import annotations
+
+import json
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, cast
+
+from connector_hub.server import ConnectorHubConfig, ConnectorHubServer, UpstreamConfig
+
+
+def _start_fake_upstream(tools: list[dict[str, Any]], expected_token: str) -> tuple[ThreadingHTTPServer, int]:
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/healthz":
+                body = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            if self.headers.get("Authorization") != f"Bearer {expected_token}":
+                self.send_response(401)
+                self.end_headers()
+                return
+            length = int(self.headers.get("Content-Length") or "0")
+            req = cast(dict[str, Any], json.loads(self.rfile.read(length).decode("utf-8")))
+            method = req.get("method")
+            if method == "tools/list":
+                resp = {"jsonrpc": "2.0", "id": req.get("id"), "result": {"tools": tools}}
+            elif method == "tools/call":
+                params = cast(dict[str, Any], req.get("params") or {})
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req.get("id"),
+                    "result": {
+                        "content": [{"type": "text", "text": f"called:{params.get('name')}"}],
+                        "isError": False,
+                    },
+                }
+            else:
+                resp = {"jsonrpc": "2.0", "id": req.get("id"), "error": {"code": -32601, "message": "unknown"}}
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, int(srv.server_address[1])
+
+
+class ConnectorHubTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.up1, p1 = _start_fake_upstream(
+            [{"name": "tb_list_tasks", "description": "list"}, {"name": "shared_tool", "description": "from u1"}],
+            "tok-u1",
+        )
+        self.up2, p2 = _start_fake_upstream(
+            [{"name": "shared_tool", "description": "from u2"}],
+            "tok-u2",
+        )
+        cfg = ConnectorHubConfig(
+            default_group="core",
+            groups={
+                "core": (
+                    UpstreamConfig(
+                        name="tb",
+                        url=f"http://127.0.0.1:{p1}/mcp",
+                        health_url=f"http://127.0.0.1:{p1}/healthz",
+                        token_env="TOK_U1",
+                    ),
+                    UpstreamConfig(
+                        name="extra",
+                        url=f"http://127.0.0.1:{p2}/mcp",
+                        health_url=f"http://127.0.0.1:{p2}/healthz",
+                        token_env="TOK_U2",
+                    ),
+                )
+            },
+        )
+        self.hub = ConnectorHubServer(
+            cfg,
+            host="127.0.0.1",
+            port=0,
+            token="hub-secret",
+            environ={"TOK_U1": "tok-u1", "TOK_U2": "tok-u2"},
+        )
+        self.hub.start()
+        self.base = f"http://127.0.0.1:{self.hub.port}"
+
+    def tearDown(self) -> None:
+        self.hub.close()
+        self.up1.shutdown()
+        self.up1.server_close()
+        self.up2.shutdown()
+        self.up2.server_close()
+
+    def _post(self, path: str, body: dict[str, Any], *, token: str | None = "hub-secret") -> tuple[int, dict[str, Any]]:
+        headers = {"Content-Type": "application/json"}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(f"{self.base}{path}", data=json.dumps(body).encode("utf-8"), headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                raw = resp.read()
+                return resp.status, cast(dict[str, Any], json.loads(raw.decode("utf-8"))) if raw else {}
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            return exc.code, cast(dict[str, Any], json.loads(raw.decode("utf-8"))) if raw else {}
+
+    def test_healthz_and_auth_and_aggregation(self) -> None:
+        with urllib.request.urlopen(f"{self.base}/mcp/healthz", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            health = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(health["status"], "ok")
+
+        code, _ = self._post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, token=None)
+        self.assertEqual(code, 401)
+
+        code, init = self._post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        self.assertEqual(code, 200)
+        self.assertEqual(init["result"]["serverInfo"]["name"], "connector-hub-core")
+
+        code, listed = self._post("/mcp/core", {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        self.assertEqual(code, 200)
+        names = [t["name"] for t in listed["result"]["tools"]]
+        self.assertIn("tb_list_tasks", names)
+        self.assertIn("shared_tool", names)
+        self.assertIn("extra__shared_tool", names)
+
+        code, res = self._post(
+            "/mcp",
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "extra__shared_tool", "arguments": {}}},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(res["result"]["content"][0]["text"], "called:shared_tool")
+
+        code, missing = self._post(
+            "/mcp",
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "no_such_tool", "arguments": {}}},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(missing["error"]["code"], -32601)
+
+
+if __name__ == "__main__":
+    unittest.main()

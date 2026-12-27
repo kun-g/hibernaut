@@ -9,6 +9,7 @@
 #   - workspace-pull:      /usr/local/bin/workspace-pull
 #   - switchboard:         python3 -m switchboard.app --config /etc/switchboard/switchboard.toml
 #   - taskboard:           python3 -m taskboard.app --config /etc/taskboard/taskboard.toml
+#   - connector-hub:       python3 -m connector_hub --config /etc/connector-hub/connector-hub.json
 #
 # Never bake instance configs, tokens, keys, or SQLite state into this image.
 FROM python:3.13-slim
