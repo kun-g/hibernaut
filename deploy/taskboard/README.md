@@ -59,14 +59,14 @@ python3 scripts/prepare_taskboard_deploy.py render \
 ```
 
 - 生成高熵的 `TASKBOARD_MCP_TOKEN`，以 `TASKBOARD_MCP_TOKEN=<令牌>` 一行写入 `--token-file`（权限 0600）。目标文件已存在、或位于仓库里未被 git 忽略的路径时拒绝写入。输出里令牌默认打码，`--show-token` 才打印明文；不给 `--token-file` 也不给 `--show-token` 时直接报错，免得令牌生成了却没人拿到。只想重算哈希时用 `--no-token`。
-- 打印要填进 Dokploy Environment（或 `deploy/taskboard/.env`）的变量：`TASKBOARD_MCP_TOKEN`、`TASKBOARD_REF`、`TASKBOARD_CONFIG_SHA`、`SWITCHBOARD_REF`、`SWITCHBOARD_CONFIG_SHA`。配置哈希是 toml 文件 SHA-256 的前 12 位。
+- 打印要填进 compose 服务环境（或 `deploy/taskboard/.env`）的变量：`TASKBOARD_MCP_TOKEN`、`TASKBOARD_REF`、`TASKBOARD_CONFIG_SHA`、`SWITCHBOARD_REF`、`SWITCHBOARD_CONFIG_SHA`。配置哈希是 toml 文件 SHA-256 的前 12 位。
 - 检查项：`[ok]` 通过；`[fail]` 必须修（`base_path` 不对、Relay 未开启或单开了端口），此时退出码为 1；`[todo] switchboard routing ...` 表示还没切流，切流前属正常；`[warn]` 提示风险。
 
 之后每次改动某个 toml，重新 `render --no-token`，只更新那一个服务的 `*_CONFIG_SHA`。
 
-## 2a. Dokploy / Traefik 同域子路径部署
+## 2a. Traefik 等反向代理同域子路径部署
 
-1. 在现有 Switchboard 的 Dokploy Compose 服务里改 compose（沿用同一个服务，Switchboard 的数据卷和项目名不变），类型 raw compose：
+1. 在现有 Switchboard 的反向代理 compose 服务里改 compose（沿用同一个服务，Switchboard 的数据卷和项目名不变）：
 
    ```yaml
    services:
@@ -130,22 +130,22 @@ python3 scripts/prepare_taskboard_deploy.py render \
    ```
 
    - 两个服务各用自己的 `*_REF` 与 `*_CONFIG_SHA`。只改 `TASKBOARD_REF` 或 `TASKBOARD_CONFIG_SHA` 再部署时，Switchboard 的镜像命中构建缓存、label 不变，容器不会重建；反过来也一样。构建缓存被清理过时，同一 commit 重建出的镜像 ID 会变，Switchboard 也会跟着重建一次（数据在卷里，不丢）。
-   - `labels` 必须写成列表。写成映射时 Dokploy 不再注入它的 Traefik label，两个域名都会返回 404。
+   - `labels` 必须写成列表。写成映射时有些反向代理不会再按列表读取标签，两个域名都会失效。
    - `configs.content` 的变化 compose 察觉不到，所以靠 `*_CONFIG_SHA` label 触发重建。内容里的 `$` 要写成 `$$`。
    - 不写 `ports:`。
 
-2. Environment 里填 Switchboard 原有的变量（见 `deploy/switchboard/README.md`），再加 `render` 打印的 `TASKBOARD_MCP_TOKEN`（令牌文件里的明文）、`TASKBOARD_REF`、`TASKBOARD_CONFIG_SHA`、`SWITCHBOARD_REF`、`SWITCHBOARD_CONFIG_SHA`。
-3. Domains 里在同一个 Host 上加两条：
+2. 服务环境里填 Switchboard 原有的变量（见 `deploy/switchboard/README.md`），再加 `render` 打印的 `TASKBOARD_MCP_TOKEN`（令牌文件里的明文）、`TASKBOARD_REF`、`TASKBOARD_CONFIG_SHA`、`SWITCHBOARD_REF`、`SWITCHBOARD_CONFIG_SHA`。
+3. 反向代理里在同一个 Host 上加两条：
 
    | Service Name | Host | Path | Container Port | Strip Path |
    | :--- | :--- | :--- | :--- | :--- |
    | `switchboard` | `hub.example.com` | `/switchboard` | `8790` | 关 |
    | `taskboard` | `hub.example.com` | `/taskboard` | `8791` | 关 |
 
-   两条都打开 HTTPS，证书选 Let's Encrypt。Traefik 按前缀转发并保留前缀，由 `base_path` 处理，不需要手写 StripPrefix middleware。旧域名（如 `sb.example.com` → `switchboard:8790`）先保留，见第 5 节。
-4. Deploy，然后按第 3 节冒烟。
+   两条都打开 HTTPS，证书选 Let's Encrypt。按前缀转发并保留前缀，由 `base_path` 处理，不需要手写 StripPrefix middleware。旧域名（如 `sb.example.com` → `switchboard:8790`）先保留，见第 5 节。
+4. 重新部署，然后按第 3 节冒烟。
 
-**证书坑**：Traefik 只在路由首次加载时申请证书。DNS 晚于绑定域名才生效时，证书申请失败并一直用默认自签证书；DNS 生效后改一下域名配置（比如把 HTTPS 关掉再打开）并重新部署才会重新申请。所以先建 DNS，再在 Dokploy 绑域名。
+**证书坑**：Traefik 只在路由首次加载时申请证书。DNS 晚于绑定域名才生效时，证书申请失败并一直用默认自签证书；DNS 生效后改一下域名配置（比如把 HTTPS 关掉再打开）并重新部署才会重新申请。所以先建 DNS，再在反向代理绑域名。
 
 ## 2b. 标准 Compose（自带 Caddy）
 
@@ -241,19 +241,19 @@ consumer_id = "hibernaut"
 
 ## 5. 旧域名平滑下线
 
-1. 迁移期间保留旧域名绑定（Dokploy 里 `sb.example.com` → `switchboard:8790`，Path `/`；或 Caddy 里旧站点块）。设置 `base_path` 后裸路径仍然可用，新旧两个地址并行有效。
+1. 迁移期间保留旧域名绑定（反向代理里 `sb.example.com` → `switchboard:8790`，Path `/`；或 Caddy 里旧站点块）。设置 `base_path` 后裸路径仍然可用，新旧两个地址并行有效。
 2. 逐个把入口切到新地址，每切一个就验收一个：
    - GitHub App（或仓库）Webhook URL 改为 `https://hub.example.com/switchboard/webhooks/github`，在 Recent Deliveries 确认 2xx；
    - 飞书事件订阅与卡片回调地址改为 `https://hub.example.com/switchboard/webhooks/feishu`，通过飞书的 URL 校验，发一条测试消息确认入站；
    - 本机 `hibernaut.toml` 的 `relay_url` / `mcp_url` 改为第 3 节的新地址并重启，确认启动日志无报错、`delivery_log` 中 `hibernaut` 为 `acked`。
 3. 全部切完后观察一段时间（建议至少一天），在 Traefik / Caddy 的访问日志里确认旧域名已没有请求。
-4. 先在 Dokploy 删除旧域名绑定（或删掉 Caddy 旧站点块并重启 caddy），再删除旧域名的 DNS 记录。
+4. 先在反向代理删除旧域名绑定（或删掉 Caddy 旧站点块并重启 caddy），再删除旧域名的 DNS 记录。
 
 下线前任何一步出问题，把对应入口改回旧域名即可，旧绑定一直有效。
 
 ## 数据与停用
 
-- 升级前在 Compose 项目目录执行以下命令。脚本在运行中的容器内用 SQLite 在线备份 API 生成一致快照（容器临时目录需容得下一个数据库），再把压缩包写回宿主机。Dokploy 可将 `docker compose exec -T taskboard` 换成 `docker exec -i <运行中的容器名>`，并指定本机脚本路径。
+- 升级前在 Compose 项目目录执行以下命令。脚本在运行中的容器内用 SQLite 在线备份 API 生成一致快照（容器临时目录需容得下一个数据库），再把压缩包写回宿主机。也可以直接对运行中的容器执行：把 `docker compose exec -T taskboard` 换成 `docker exec -i <运行中的容器名>`，并指定本机脚本路径。
 
   ```bash
   script="$(git rev-parse --show-toplevel)/scripts/backup_sqlite.py"

@@ -63,13 +63,6 @@ class AutoModePermissionAdapter:
             # Offered only in the general Steward's inbox with repo_tools = true: a new private repository, never one
             # that exists.
             "create_repo",
-            # Offered only in an inbox with ops_tools = true. A deployment that is not staging is judged as
-            # deploy_production and deleting as delete_resource, both deferred below; dokploy.admin (housekeeping of
-            # the whole server) is on no list and so waits for a person too.
-            "dokploy",
-            "dokploy.read",
-            "dokploy.change",
-            "dokploy.deploy",
             # Offered only to the Steward of a project with [projects.<name>.release]: a staging tag deploys
             # pre-release; a production tag is judged release.production, deferred below.
             "release_tag",
@@ -86,10 +79,8 @@ class AutoModePermissionAdapter:
     DEFAULT_DEFER_TOOLS: frozenset[str] = frozenset(
         {
             "send_email",
-            "deploy_production",
             "release.production",
             "transfer_funds",
-            "delete_resource",
             # Puts a queued memory proposal into effect; an agent approving its own would undo the queue.
             "memory_approve_proposal",
             # Hands a task to a bot in Orca, which acts as the owner there, outside every gate of Hibernaut.
@@ -128,7 +119,6 @@ class AutoModePermissionAdapter:
             "complete_project",
             "runtime_status",
             "create_repo",
-            "dokploy",
             "release_tag",
         }
     )

@@ -2,7 +2,7 @@
 
 - **状态**：Accepted
 - **日期**：2026-12-01
-- **关联范围**：Hibernaut 接入的外部系统（GitHub、飞书、Google Drive、Dokploy、SCYS、GitLab）的凭据隔离、协议适配、原子工具暴露与调用授权；手动运行的 Claude Code / Codex 对同一批工具的直接使用
+- **关联范围**：Hibernaut 接入的外部系统（GitHub、飞书、Google Drive、SCYS、GitLab；Dokploy 已移除）的凭据隔离、协议适配、原子工具暴露与调用授权；手动运行的 Claude Code / Codex 对同一批工具的直接使用
 - **关联决策**：[ADR-0001](0001-cross-project-protocol-schema.md)（契约采用 JSON Schema Draft 2020-12）
 
 ## 1. 背景（Context）
@@ -12,9 +12,9 @@ Hibernaut 已接入 6 个外部系统，凭据代理、权限校验与工具暴�
 | 位置 | 内容 |
 | :--- | :--- |
 | `switchboard/github_app_broker.py` | GitHub App 安装令牌签发方 |
-| `agent_runtime/adapters/credential_proxy/` | Drive 队列代理、Dokploy 代理、GitLab 合并代理、Codex OAuth 所有方客户端 |
+| `agent_runtime/adapters/credential_proxy/` | Drive 队列代理、GitLab 合并代理、Codex OAuth 所有方客户端（Dokploy 代理已移除） |
 | `agent_runtime/adapters/host_mcp.py` | 本机 SCYS 只读 MCP 的 Broker、Unix socket 与审批终端 |
-| `agent_runtime/app/*_tools.py` | Steward 运维、建仓、`release_tag` 等组合工具 |
+| `agent_runtime/app/*_tools.py` | Steward 建仓、`release_tag` 等组合工具 |
 
 问题：
 
@@ -86,7 +86,7 @@ PDP 可以放宽或收紧业务许可，但永远放不宽 PEP 的硬白名单�
 
 1. **新接外部系统一律走 `src/connectors/`**：凭据隔离、协议适配与原子工具写在连接器里，HB 只在 `agent_runtime/adapters/` 写薄桥接；
 2. **旧代理按需迁移**：只有在改动它们时才评估迁移，迁移须保持现有 CLI、配置与测试不变；
-3. **首个样板（Q2-A）只抽离 `HostBroker` 与 SCYS**；生产在用的 GitHub App 签发方（`switchboard/github_app_broker.py`）、Dokploy 代理（`credential_proxy/dokploy.py`）、Drive 代理（`credential_proxy/gdrive_queue.py`）与 GitLab 合并代理（`credential_proxy/gitlab_merge.py`）**本次不动**；
+3. **首个样板（Q2-A）只抽离 `HostBroker` 与 SCYS**；生产在用的 GitHub App 签发方（`switchboard/github_app_broker.py`）、Drive 代理（`credential_proxy/gdrive_queue.py`）与 GitLab 合并代理（`credential_proxy/gitlab_merge.py`）**本次不动**（Dokploy 代理已随 Dokploy 能力移除）；
 4. 契约破坏性变更升级 `schemas/connectors/v2/`（ADR-0001 的演化规则）。
 
 ## 3. 首个样板的落地（HostBroker + SCYS）

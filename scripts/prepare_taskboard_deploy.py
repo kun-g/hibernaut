@@ -7,7 +7,7 @@
     python3 scripts/prepare_taskboard_deploy.py smoke --base-url https://hub.example.com
 
 render validates the configs, generates TASKBOARD_MCP_TOKEN, hashes each config for its config-sha label and prints
-the environment to paste into Dokploy (or deploy/taskboard/.env). smoke checks the live domain: both health checks,
+the environment to paste into your compose deployment (or deploy/taskboard/.env). smoke checks the live domain: both health checks,
 a fail-closed Taskboard /mcp, and every tb_* tool behind the token. Standard library only.
 """
 
@@ -184,7 +184,7 @@ def render(args: argparse.Namespace) -> int:
         write_token_file(token_path, token)
 
     tb_sha = config_sha(template)
-    out = ["# Environment: Dokploy compose service > Environment, or deploy/taskboard/.env for plain compose"]
+    out = ["# Environment: compose service environment, or deploy/taskboard/.env for plain compose"]
     if token is not None:
         where = f"full value in {token_path}" if token_path else "shown because of --show-token"
         out.append(f"# {TOKEN_ENV}: {where}; clients send it as Authorization: Bearer")

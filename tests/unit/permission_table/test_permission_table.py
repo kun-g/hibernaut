@@ -51,7 +51,7 @@ def tiers(cfg: HibernautConfig, inbox: str, agent: str | None, tools: Sequence[s
 def test_without_a_table_the_five_kinds_go_to_a_person_and_the_rest_runs() -> None:
     gate = permission_scope(config())("proj:demo", "sde")
     # Spending, outbound, deleting, irreversible, and a business judgment (a memory proposal taking effect).
-    for tool in ("transfer_funds", "send_email", "deploy_production", "release.production", "delete_resource",
+    for tool in ("transfer_funds", "send_email", "orca_bot.dispatch", "release.production",
                  "memory_approve_proposal"):
         assert decided(gate.check(tool, {})) == "person", tool
     for tool in sorted(AutoModePermissionAdapter.DEFAULT_ALLOW_TOOLS):
@@ -62,14 +62,14 @@ def test_without_a_table_the_five_kinds_go_to_a_person_and_the_rest_runs() -> No
 
 
 def test_a_project_table_puts_actions_in_each_of_the_three_tiers_over_the_defaults() -> None:
-    cfg = config({"allow": ["Bash"], "steward": ["Edit", "dokploy.admin"], "person": ["delivery.merge"]})
-    assert tiers(cfg, "proj:demo:sde", None, ["Bash", "Edit", "dokploy.admin", "delivery.merge", "delivery.open_pr",
-                                              "delete_resource"]) == {
-        "Bash": "allow", "Edit": "steward", "dokploy.admin": "steward",
+    cfg = config({"allow": ["Bash"], "steward": ["Edit", "send_email"], "person": ["delivery.merge"]})
+    assert tiers(cfg, "proj:demo:sde", None, ["Bash", "Edit", "send_email", "delivery.merge", "delivery.open_pr",
+                                              "orca_bot.dispatch"]) == {
+        "Bash": "allow", "Edit": "steward", "send_email": "steward",
         # delivery.merge is allowed by default; the project asks a person.
         "delivery.merge": "person",
         # Left out: the defaults.
-        "delivery.open_pr": "allow", "delete_resource": "person",
+        "delivery.open_pr": "allow", "orca_bot.dispatch": "person",
     }
     decision = permission_scope(cfg)("proj:demo", None).check("Edit", {})
     assert (decision.action, decision.ask) == ("defer", "steward")

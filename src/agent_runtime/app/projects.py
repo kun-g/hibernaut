@@ -145,19 +145,17 @@ class WorkdirBinding:
     binding: InboxBinding
     workdir: str
     readonly: bool = False
-    # What its agents may forward work to: main inboxes of projects, and inboxes with system_tools or ops_tools.
+    # What its agents may forward work to: main inboxes of projects, and inboxes with system_tools.
     forward_to: tuple[str, ...] = ()
     # Its Steward gets the system tools (onboarding, filling in project settings).
     system_tools: bool = False
-    # Its Steward gets the operations tools (Dokploy through the workspace's script).
-    ops_tools: bool = False
     # Its Steward may create a repository from a Drive folder ([repo_tools]).
     repo_tools: bool = False
 
     @property
     def person_only(self) -> bool:
         # It takes work from a person only and passes none on: what its tools do needs somebody's own request.
-        return self.system_tools or self.ops_tools
+        return self.system_tools
 
     def route(self) -> InboxRoute:
         # A scope of its own: work goes to no other binding's directory, and to a project only through forward_to.
@@ -166,7 +164,7 @@ class WorkdirBinding:
 
 
 _BINDING_KEYS = frozenset({"pattern", "default_agent", "agents", "rules"})
-_WORKDIR_KEYS = frozenset({"workdir", "checkout_access", "forward_to", "system_tools", "ops_tools", "repo_tools"})
+_WORKDIR_KEYS = frozenset({"workdir", "checkout_access", "forward_to", "system_tools", "repo_tools"})
 SYSTEM_INBOX_PREFIX = "sys:"
 CHECKOUT_ACCESS = ("readwrite", "readonly")
 _MATCH_KEYS = frozenset({"source", "event_type", "tags", "agent"})
@@ -316,16 +314,12 @@ def parse_workdir_bindings(
             own = stewards[agent]
             if own and directory_key(Path(own)) != directory_key(Path(workdir)):
                 raise ValueError(f"{where}: agents.{agent} has another workdir ({own}) than this binding ({workdir})")
-        system_tools, ops_tools, repo_tools = (_flag(where, item, key) for key in ("system_tools", "ops_tools",
-                                                                                     "repo_tools"))
-        if system_tools and ops_tools:
-            raise ValueError(f"{where}: system_tools and ops_tools go to two inboxes of their own, not one")
+        system_tools, repo_tools = (_flag(where, item, key) for key in ("system_tools", "repo_tools"))
         # An omitted list means any agent that can work here: every CLI agent, and the Stewards the binding names.
-        allowed = binding.agents or tuple(dict.fromkeys(named if system_tools or ops_tools else (*plain, *named)))
+        allowed = binding.agents or tuple(dict.fromkeys(named if system_tools else (*plain, *named)))
         bound = WorkdirBinding(
             rule=rule, workdir=workdir, readonly=access == "readonly", forward_to=_texts(where, item, "forward_to"),
-            binding=replace(binding, agents=allowed), system_tools=system_tools, ops_tools=ops_tools,
-            repo_tools=repo_tools,
+            binding=replace(binding, agents=allowed), system_tools=system_tools, repo_tools=repo_tools,
         )
         if bound.person_only:
             _check_system_binding(where, bound, stewards, bindings)
@@ -340,8 +334,7 @@ def parse_workdir_bindings(
                 continue
             if target not in systems:
                 raise ValueError(f"{where}: forward_to '{target}' is not the main inbox of a project (main inboxes: "
-                                 f"{', '.join(sorted(main_inboxes)) or 'none'}) or an inbox with system_tools or "
-                                 "ops_tools")
+                                 f"{', '.join(sorted(main_inboxes)) or 'none'}) or an inbox with system_tools")
             others = sorted(set(bound.binding.agents) - set(stewards))
             if bound.rule.literal is None or not bound.readonly or others:
                 raise ValueError(f"{where}: forward_to '{target}' needs one exact inbox id, checkout_access = "
@@ -360,7 +353,7 @@ def _flag(where: str, item: Mapping[str, Any], key: str) -> bool:
 def _check_system_binding(
     where: str, bound: WorkdirBinding, stewards: Collection[str], earlier: Sequence[WorkdirBinding]
 ) -> None:
-    key = "system_tools" if bound.system_tools else "ops_tools"
+    key = "system_tools"
     inbox = bound.rule.literal
     if inbox is None:
         raise ValueError(f"{where}: {key} needs a pattern that is one exact inbox id, got {bound.rule.text!r}")
@@ -569,8 +562,6 @@ def _rule_line(rule: InboxMatchRule) -> str:
     return f"{' and '.join(conditions)} -> `{rule.agent}`"
 
 
-_OPS_PURPOSE = ("Operations: sets up and deploys a project's environments on Dokploy (staging and production); the "
-                "first deployment of a production environment waits for a person's approval")
 _SYSTEM_PURPOSE = ("Onboards projects, checks and fills in how they are set up, and says how Hibernaut has been running "
                    "(failed and suspended tasks, deliveries, undelivered messages, its [[timers]]) and what could be "
                    "improved")
@@ -601,8 +592,7 @@ def build_global_manifest(
             agent = bound.binding.default_agent
             # What they do is fixed by their tools; a description only adds to it.
             said = f" {about[agent]}" if about.get(agent) else ""
-            purpose = _OPS_PURPOSE if bound.ops_tools else _SYSTEM_PURPOSE
-            parts.append(f"- `{bound.rule.literal}`: agent `{agent}`. {purpose}.{said}")
+            parts.append(f"- `{bound.rule.literal}`: agent `{agent}`. {_SYSTEM_PURPOSE}.{said}")
     if repo_owner:
         parts += ["", f"You may create a private repository under `{repo_owner}` by default with create_repo.",
                   "Allowed GitHub owners: " + ", ".join(repo_owners or (repo_owner,)) + "."]
@@ -610,10 +600,9 @@ def build_global_manifest(
 
 
 def build_system_manifest(
-    inbox_id: str, binding: InboxBinding, agents: Sequence[AgentConfig], *, ops: bool = False
+    inbox_id: str, binding: InboxBinding, agents: Sequence[AgentConfig]
 ) -> str:
-    kind = "an operations inbox" if ops else "a system inbox"
-    parts = [f"You work in `{inbox_id}`, {kind}. Its default agent is `{binding.default_agent}`.", "",
+    parts = [f"You work in `{inbox_id}`, a system inbox. Its default agent is `{binding.default_agent}`.", "",
              "Agents of this inbox:"]
     parts += [_agent_line(a) for a in agents if a.name in (*binding.agents, binding.default_agent)]
     return "\n".join([*parts, "", "You pass no work on to another inbox."])

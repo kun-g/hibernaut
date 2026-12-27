@@ -1,17 +1,14 @@
 from __future__ import annotations
 
 import io
-import json
 import subprocess
 import tarfile
 import zipfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 from agent_runtime.adapters.channels.gdrive_tasks import DriveDownload, DriveFileMeta
-from tests.support.jsonl import read_jsonl
 
 FOLDER = "application/vnd.google-apps.folder"
 SOURCES = "sources-root"
@@ -135,51 +132,3 @@ class FakeGitHub:
                 self.commits.append(args[-1])
             return done(args, out="0123456789abcdef0123456789abcdef01234567\n" if command == "rev-parse" else "")
         raise AssertionError(f"unexpected command {args}")
-
-
-def dokploy_script(path: Path, state: Path) -> Path:
-    # The workspace's Dokploy script as the operations tools run it: every call is logged, application.one and
-    # environment.one answer from state/dokploy.json, everything else succeeds.
-    path.write_text(f'''#!/bin/sh
-exec {_python()} -I - "$@" <<'PY'
-import json, sys
-from pathlib import Path
-state = Path({str(state)!r})
-args = sys.argv[1:]
-with open(state / "dokploy-calls.jsonl", "a") as log:
-    log.write(json.dumps(args) + "\\n")
-known = json.loads((state / "dokploy.json").read_text()) if (state / "dokploy.json").exists() else {{}}
-if args[:1] == ["get"]:
-    found = known.get(args[1] + args[2] if len(args) > 2 else args[1])
-    if found is None:
-        sys.exit(22)
-    print(json.dumps(found))
-    sys.exit(0)
-if args[:1] == ["fail"] or args[:2] in (["app-deploy", "app-broken"],):
-    print("deploy failed: build error", file=sys.stderr)
-    sys.exit(1)
-print(json.dumps({{"ok": True, "args": args, "token": "<redacted>"}}))
-PY
-''')
-    path.chmod(0o700)
-    return path
-
-
-def _python() -> str:
-    import sys
-
-    return sys.executable
-
-
-def dokploy_calls(state: Path) -> list[list[str]]:
-    log = state / "dokploy-calls.jsonl"
-    return read_jsonl(log)
-
-
-def environments(state: Path, apps: dict[str, str]) -> None:
-    # application id -> environment name, as Dokploy's application.one and environment.one tell them.
-    known: dict[str, Any] = {}
-    for app, environment in apps.items():
-        known[f"application.one?applicationId={app}"] = {"applicationId": app, "environmentId": f"env-{environment}"}
-        known[f"environment.one?environmentId=env-{environment}"] = {"name": environment}
-    (state / "dokploy.json").write_text(json.dumps(known))
