@@ -330,21 +330,13 @@ def test_r3_toolsets_composition_and_permission_enforcement(tmp_path: Path, monk
 
 
 # ---------------------------------------------------------------------------
-# R4: Steward variants expressible via toolsets (system_ops / dokploy / github_repo)
+# R4: Steward variants expressible via toolsets (system_ops / github_repo)
 # ---------------------------------------------------------------------------
 def test_r4_steward_variants_via_toolsets(tmp_path: Path) -> None:
     fake_claude = _write_fake_claude(tmp_path)
     workdir = _init_git_repo(tmp_path / "workspace")
-    dokploy_script = tmp_path / "dokploy-api.sh"
-    dokploy_script.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
-
-    ops_dir = tmp_path / "agents" / "ops"
-    ops_dir.mkdir(parents=True)
-    (ops_dir / "SOUL.md").write_text("You are Ops.\n", encoding="utf-8")
-    (ops_dir / "agent.toml").write_text(
-        f'workspace = "readonly"\nworkdir = "{workdir}"\ntoolsets = ["dokploy"]\n',
-        encoding="utf-8",
-    )
+    token = tmp_path / "gdrive.token"
+    token.write_text("placeholder-token\n", encoding="utf-8")
 
     sys_dir = tmp_path / "agents" / "sysops"
     sys_dir.mkdir(parents=True)
@@ -354,42 +346,90 @@ def test_r4_steward_variants_via_toolsets(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    # Valid config: dokploy toolset paired with [ops_tools], no legacy ops_tools/system_tools flags needed on inbox_bindings.
+    repo_dir = tmp_path / "agents" / "ash"
+    repo_dir.mkdir(parents=True)
+    (repo_dir / "SOUL.md").write_text("You are Ash.\n", encoding="utf-8")
+    (repo_dir / "agent.toml").write_text(
+        f'workspace = "readonly"\nworkdir = "{workdir}"\ntoolsets = ["github_repo"]\n',
+        encoding="utf-8",
+    )
+
+    # Valid config: system_ops and github_repo toolsets pass --check without legacy inbox binding flags.
     cfg_ok = tmp_path / "hibernaut_ok.toml"
     cfg_ok.write_text(
         f'[runtime]\n'
         f'db_path = "{tmp_path / "hb.db"}"\n'
         f'memory_root = "{tmp_path / "mem"}"\n'
-        f'default_agent = "ops"\n\n'
+        f'default_agent = "ash"\n\n'
         f'[launchers.claude]\n'
         f'command = "{fake_claude}"\n\n'
-        f'[ops_tools]\n'
-        f'dokploy_script = "{dokploy_script}"\n\n'
-        f'[agents.ops]\n'
-        f'from = "./agents/ops"\n'
-        f'inbox = "sys:infra"\n\n'
+        f'[repo_tools]\n'
+        f'owner = "kun-g"\n\n'
+        f'[gdrive]\n'
+        f'proxy_url = "http://127.0.0.1:18080"\n'
+        f'proxy_token_file = "{token}"\n\n'
+        f'[agents.ash]\n'
+        f'from = "./agents/ash"\n'
+        f'inbox = "user:ash"\n\n'
         f'[agents.sysops]\n'
         f'from = "./agents/sysops"\n'
         f'inbox = "sys:ops"\n',
         encoding="utf-8",
     )
     check = _cli_check(cfg_ok)
-    assert check.returncode == 0, f"expected toolsets dokploy/system_ops config to pass --check: {check.stderr}"
+    assert check.returncode == 0, (
+        f"expected toolsets system_ops/github_repo config to pass --check: {check.stderr}"
+    )
 
-    # Missing [ops_tools] dokploy_script must fail fast when toolsets includes "dokploy".
-    cfg_missing = tmp_path / "hibernaut_missing_ops.toml"
-    cfg_missing.write_text(
+    # github_repo keeps its [repo_tools] owner precondition.
+    cfg_no_owner = tmp_path / "hibernaut_no_owner.toml"
+    cfg_no_owner.write_text(
         f'[runtime]\n'
         f'db_path = "{tmp_path / "hb.db"}"\n'
         f'memory_root = "{tmp_path / "mem"}"\n'
-        f'default_agent = "ops"\n\n'
-        f'[agents.ops]\n'
-        f'from = "./agents/ops"\n'
-        f'inbox = "sys:infra"\n',
+        f'default_agent = "ash"\n\n'
+        f'[gdrive]\n'
+        f'proxy_url = "http://127.0.0.1:18080"\n'
+        f'proxy_token_file = "{token}"\n\n'
+        f'[agents.ash]\n'
+        f'from = "./agents/ash"\n'
+        f'inbox = "user:ash"\n',
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="dokploy_script"):
-        load_config(cfg_missing)
+    with pytest.raises(ValueError, match=r"repo_tools.*owner"):
+        load_config(cfg_no_owner)
+
+    # github_repo keeps its [gdrive] proxy_url and proxy_token_file precondition.
+    cfg_no_gdrive = tmp_path / "hibernaut_no_gdrive.toml"
+    cfg_no_gdrive.write_text(
+        f'[runtime]\n'
+        f'db_path = "{tmp_path / "hb.db"}"\n'
+        f'memory_root = "{tmp_path / "mem"}"\n'
+        f'default_agent = "ash"\n\n'
+        f'[repo_tools]\n'
+        f'owner = "kun-g"\n\n'
+        f'[agents.ash]\n'
+        f'from = "./agents/ash"\n'
+        f'inbox = "user:ash"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"gdrive.*proxy_url"):
+        load_config(cfg_no_gdrive)
+
+    # system_ops keeps its protected sys:<name> inbox boundary.
+    cfg_bad_sys = tmp_path / "hibernaut_bad_sys.toml"
+    cfg_bad_sys.write_text(
+        f'[runtime]\n'
+        f'db_path = "{tmp_path / "hb.db"}"\n'
+        f'memory_root = "{tmp_path / "mem"}"\n'
+        f'default_agent = "sysops"\n\n'
+        f'[agents.sysops]\n'
+        f'from = "./agents/sysops"\n'
+        f'inbox = "user:ops"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="sys:"):
+        load_config(cfg_bad_sys)
 
 
 # ---------------------------------------------------------------------------
