@@ -165,10 +165,27 @@ async def send_close(
         pass
 
 
-async def server_handshake(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, expected_path: str) -> None:
+async def server_handshake(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    *,
+    expected_path: str,
+    http_handler: Any = None,
+) -> bool:
     raw = await reader.readuntil(b"\r\n\r\n")
     lines = raw.decode("latin-1").split("\r\n")
     req_line = lines[0].split(" ")
+    if len(req_line) >= 2 and req_line[0] == "GET" and http_handler is not None:
+        handled = http_handler(req_line[1])
+        if handled is not None:
+            body = handled.encode("utf-8") if isinstance(handled, str) else bytes(handled)
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + body
+            )
+            await writer.drain()
+            return False
     if len(req_line) < 2 or req_line[0] != "GET" or req_line[1] != expected_path:
         writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
         await writer.drain()
@@ -192,6 +209,7 @@ async def server_handshake(reader: asyncio.StreamReader, writer: asyncio.StreamW
     )
     writer.write(resp.encode("ascii"))
     await writer.drain()
+    return True
 
 
 async def client_handshake(

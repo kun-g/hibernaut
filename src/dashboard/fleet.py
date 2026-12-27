@@ -70,9 +70,16 @@ class FleetMonitor:
                                        "local": {i: future.result() for i, future in futures.items()}}
                     self._collected = time.monotonic()
                 hub = dict(self._cache["hub"])
+                live_nodes = hub.pop("live_nodes", None)
                 nodes = [read_node(Path(t["observation_file"]), t["id"], t["name"]) if "observation_file" in t
                          else dict(self._cache["local"][i]) for i, t in enumerate(self._cache["targets"])]
                 correlate(hub, nodes)
+                if isinstance(live_nodes, list):
+                    seen_ids = {n.get("id") for n in nodes if n.get("id")}
+                    now_iso = datetime.now(UTC).isoformat(timespec="seconds")
+                    for ln in live_nodes:
+                        if isinstance(ln, dict) and ln.get("id") and ln["id"] not in seen_ids:
+                            nodes.append({**ln, "observed_at": hub.get("observed_at") or now_iso})
                 return {"hub": hub, "nodes": nodes, "served_at": datetime.now(UTC).isoformat()}
             except (OSError, KeyError, ValueError, TypeError):
                 return {"error": "观测配置不可读", "nodes": [], "hub": {}}

@@ -639,6 +639,8 @@ class RunnerLinkConfig:
     # relay beyond loopback: the hub speaks TLS with this certificate and answers only these node addresses.
     tls_cert_file: str = ""
     tls_key_file: str = ""
+    # Allow plaintext ws:// beyond loopback when fronted by a trusted internal proxy/mesh (e.g. Cilium Gateway + NetBird).
+    allow_plaintext_proxy: bool = False
     allowed_peers: tuple[str, ...] = ()
     # relay: one token per node instead of the shared token_env / token_file.
     nodes: tuple[RunnerNodeConfig, ...] = ()
@@ -1225,6 +1227,9 @@ def parse_runner_link(
     tls_cert_file, tls_key_file = path("tls_cert_file"), path("tls_key_file")
     if bool(tls_cert_file) != bool(tls_key_file):
         raise ValueError("runner.tls_cert_file and runner.tls_key_file go together")
+    allow_plaintext_proxy = item.get("allow_plaintext_proxy", False)
+    if not isinstance(allow_plaintext_proxy, bool):
+        raise ValueError("runner.allow_plaintext_proxy must be a boolean")
     allowed_peers = names("allowed_peers")
     for peer in allowed_peers:
         _ip_address(peer, "runner.allowed_peers")
@@ -1234,10 +1239,10 @@ def parse_runner_link(
     if nodes:
         if "allowed_peers" in item:
             raise ValueError("runner.nodes: write each node's address instead of runner.allowed_peers")
-        if any(not n.address for n in nodes) and listen_host not in _LOOPBACK_HOSTS:
+        if any(not n.address for n in nodes) and listen_host not in _LOOPBACK_HOSTS and not allow_plaintext_proxy:
             raise ValueError("runner.nodes: beyond loopback every node needs an address")
         allowed_peers = tuple(dict.fromkeys(n.address for n in nodes if n.address))
-    if mode == "relay" and listen_host not in _LOOPBACK_HOSTS and not (tls_cert_file and allowed_peers):
+    if mode == "relay" and listen_host not in _LOOPBACK_HOSTS and not allow_plaintext_proxy and not (tls_cert_file and allowed_peers):
         raise ValueError(
             "runner.listen_host beyond loopback needs tls_cert_file, tls_key_file and allowed_peers (or runner.nodes with "
             "an address each): the token would "
@@ -1314,6 +1319,7 @@ def parse_runner_link(
         affinity_db_path=path("affinity_db_path"),
         tls_cert_file=tls_cert_file,
         tls_key_file=tls_key_file,
+        allow_plaintext_proxy=allow_plaintext_proxy,
         allowed_peers=allowed_peers,
         nodes=nodes,
         fallback_command=fallback_command,
