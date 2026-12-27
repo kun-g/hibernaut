@@ -99,6 +99,10 @@ def _url_password(value: str) -> bool:
         return False
 
 
+def looks_like_real_secret(value: str) -> bool:
+    return value.startswith(_REAL_SECRET_PREFIXES)
+
+
 def _check_placeholders(section: str, env: Mapping[str, str]) -> None:
     # Errors name the key and its section only: the value may be the very secret being refused.
     for key, value in env.items():

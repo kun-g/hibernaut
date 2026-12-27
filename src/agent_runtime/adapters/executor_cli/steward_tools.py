@@ -340,6 +340,11 @@ class StewardTools:
     release: ReleaseTools | None = None
     advisory: bool = False
     look_around: bool = False
+    # Declarative agents compose toolsets across the Steward toolbox: the specialized system/ops branches stay
+    # available beside memory, forward and repo instead of replacing them.
+    composable: bool = False
+    # When set, only these MCP tool names are offered and served.
+    only: frozenset[str] | None = None
     calls: int = 0
     # Forwards this Run took; they go out once it ends in anything but a failure.
     forwarded: int = 0
@@ -349,7 +354,7 @@ class StewardTools:
 
     @staticmethod
     def definitions(*, projectless: bool = False, system: bool = False, status: bool = False, repo: bool = False,
-                    ops: bool = False, release: bool = False) -> list[dict[str, Any]]:
+                    ops: bool = False, release: bool = False, composable: bool = False) -> list[dict[str, Any]]:
         where = "your own inbox or a project in the routing manifest" if projectless else "this project"
         memory = "your inbox's memory" if projectless else "the project memory"
         whose = "your inbox's" if projectless else "the project's"
@@ -418,6 +423,19 @@ class StewardTools:
                             "to be readable to you; --stat and --name-only need none.",
              "inputSchema": _schema(("args",), args={**_TEXTS, "description": 'e.g. ["log", "--oneline", "-10"]'})},
         ]
+        if composable:
+            extra: list[dict[str, Any]] = []
+            if system:
+                extra.extend(_system_definitions())
+            if system or status:
+                extra.append(_status_definition())
+            if ops:
+                extra.append(_ops_definition())
+            if repo:
+                extra.append(_repo_definition())
+            if release:
+                extra.append(_release_definition())
+            return [*extra, *tools]
         if system:
             # It passes no work on.
             return [*_system_definitions(), _status_definition(),
@@ -434,8 +452,10 @@ class StewardTools:
     def offered(self) -> list[dict[str, Any]]:
         tools = self.definitions(projectless=self.projectless, system=self.system is not None,
                                 status=self.status is not None, repo=self.repo is not None, ops=self.ops is not None,
-                                release=self.release is not None and self.system is None and self.ops is None)
-
+                                release=self.release is not None and self.system is None and self.ops is None,
+                                composable=self.composable)
+        if self.only is not None:
+            tools = [tool for tool in tools if tool["name"] in self.only]
         return [tool for tool in tools if self._permits(tool["name"])]
 
     def _permits(self, name: object) -> bool:
@@ -461,11 +481,13 @@ class StewardTools:
             "git": self._run_git,
         }
         if self.system is not None:
-            del handlers["forward_to_inbox"]
+            if not self.composable:
+                del handlers["forward_to_inbox"]
             handlers |= {"check_projects": self._check_projects, "onboard_project": self._onboard_project,
                          "complete_project": self._complete_project}
-        elif self.ops is not None:
-            del handlers["forward_to_inbox"]
+        if self.ops is not None:
+            if not self.composable:
+                del handlers["forward_to_inbox"]
             handlers["dokploy"] = self._dokploy
         if self.reads_status():
             handlers["runtime_status"] = self._runtime_status
@@ -474,7 +496,8 @@ class StewardTools:
         if self.release is not None and self.system is None and self.ops is None:
             handlers["release_tag"] = self._release_tag
         handler = handlers.get(name) if isinstance(name, str) else None
-        if handler is None or not self._permits(name):
+        if (handler is None or not self._permits(name)
+                or (self.only is not None and name not in self.only)):
             return f"unknown tool {name}", True
         if not isinstance(arguments, dict):
             return "arguments must be an object", True
