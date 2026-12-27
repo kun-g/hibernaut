@@ -113,6 +113,7 @@ from agent_runtime.adapters.memory_bridge import (
 from agent_runtime.adapters.memory_fs import ExpertMount, GovernedMemoryHub, WorkspacePartitionRegistry, check_inbox_id
 from agent_runtime.adapters.memory_fs.tidy import MemoryTidy
 from agent_runtime.adapters.permissions import AutoModePermissionAdapter, CredentialProxyClient, read_private_token
+from agent_runtime.adapters.permissions.security import PermissionTable, PermissionTier
 from agent_runtime.adapters.storage_sqlite.terminals import SQLiteTerminalBindingStore
 from agent_runtime.adapters.storage_sqlite.open_runs import SQLiteOpenRunStore
 from agent_runtime.adapters.storage_sqlite import (
@@ -194,6 +195,15 @@ from agent_runtime.engine.intake import INTAKE_KEYS, admit, for_triage, open_tas
 from agent_runtime.engine.worker import ExecutorFailed, dispatcher_question
 from agent_runtime.adapters.executor_cli.sde import SDE_ROLE, approval_question, stoppable_approval
 from agent_runtime.adapters.executor_cli.role_executor import RoleExecutor
+from agent_runtime.adapters.executor_cli.declarative import LoadedDeclarative, load_declarative
+from agent_runtime.adapters.executor_cli.declarative_executor import (
+    DeclarativeAgentExecutor,
+    DeclarativeServices,
+)
+from agent_runtime.adapters.executor_cli.toolsets import (
+    ToolsetValidationContext,
+    validate_toolset_requirements,
+)
 from agent_runtime.adapters.ledger_bridge import RunLedger
 from agent_runtime.adapters.storage_sqlite.ops_status import RunSummary, SQLiteOpsStatus
 from agent_runtime.app.node_update import (
@@ -522,6 +532,33 @@ class ForwardTargets:
         bound = config.runtime.workdir_binding(inbox_id)
         return config.repo_tools if bound is not None and bound.repo_tools else None
 
+    def declarative_toolset(self, agent_id: str, toolset: str) -> bool:
+        # Agent directories are read fresh, so editing agent.toml to drop a toolset revokes its tools even in a
+        # Run that is already in progress.
+        meta = self._in_force.declarative_agents.get(agent_id)
+        if meta is None:
+            return False
+        try:
+            loaded = load_declarative(meta.source)
+        except ValueError:
+            return False
+        return toolset in loaded.toolset_names
+
+    def declarative_repo_tools(self, agent_id: str) -> RepoToolsConfig | None:
+        if not self.declarative_toolset(agent_id, "github_repo"):
+            return None
+        return self._in_force.repo_tools
+
+    def toolset_validation_context(self, workspace: str) -> ToolsetValidationContext:
+        config = self._in_force
+        return ToolsetValidationContext(
+            workspace=workspace,
+            ops_dokploy_script=config.ops_tools.dokploy_script,
+            repo_owner=config.repo_tools.owner,
+            gdrive_proxy_url=config.gdrive.proxy_url,
+            gdrive_proxy_token_file=config.gdrive.proxy_token_file,
+        )
+
 
 @dataclass
 class AlwaysOnDaemon:
@@ -644,6 +681,9 @@ class AlwaysOnDaemon:
             try:
                 await stopper.wait()
             finally:
+                # A wake that arrived before the stop has already queued its inbox: let it be admitted so it counts
+                # as a Run in progress and finishes, rather than being dropped in the drain race.
+                await asyncio.sleep(0)
                 # Ingress and services keep running until the Runs in progress finish.
                 await drain_pools([self.pool], runs, force_stop_event)
                 workers_stop.set()
@@ -1225,20 +1265,43 @@ def failed_runs(ledger: RunLedger | None, inbox: SQLiteInboxAdapter, since: str)
 def permission_scope(config: HibernautConfig) -> Callable[[str, str | None], AutoModePermissionAdapter]:
     # (inbox_id, agent_id) -> the gate of that Run: the defaults with [runner]'s lists, then the project's table, then
     # the table of the agent's role in it. An inbox of no project, or a project without a table, gets the defaults.
-    base = _permissions(config.runner)
+    declarative_launches = frozenset(f"{name}.launch" for name in config.declarative_agents)
+    if declarative_launches:
+        if config.runner.enabled:
+            base = AutoModePermissionAdapter(
+                allow_tools=AutoModePermissionAdapter.DEFAULT_ALLOW_TOOLS | config.runner.allow_tools | declarative_launches,
+                block_tools=AutoModePermissionAdapter.DEFAULT_BLOCK_TOOLS | config.runner.block_tools,
+            )
+        else:
+            base = AutoModePermissionAdapter(
+                allow_tools=AutoModePermissionAdapter.DEFAULT_ALLOW_TOOLS | declarative_launches,
+            )
+    else:
+        base = _permissions(config.runner)
     router = ProjectRouter(config.projects.values())
-    built: dict[tuple[str, str], AutoModePermissionAdapter] = {}
+    built: dict[tuple[str | None, str], AutoModePermissionAdapter] = {}
+
+    def agent_base(agent_id: str | None) -> AutoModePermissionAdapter:
+        meta = config.declarative_agents.get(agent_id) if agent_id else None
+        if meta is None or not meta.default_allow_tools:
+            return base
+        key = (None, meta.source.agent_id)
+        if key not in built:
+            tiers: dict[str, PermissionTier] = {tool: "allow" for tool in meta.default_allow_tools}
+            built[key] = base.with_tables(PermissionTable(tiers=tiers))
+        return built[key]
 
     def scoped(inbox_id: str, agent_id: str | None = None) -> AutoModePermissionAdapter:
         project = router.resolve(inbox_id)
         table = project.permissions if project is not None else None
+        scoped_base = agent_base(agent_id)
         if project is None or table is None:
-            return base
+            return scoped_base
         agent = config.agents.get(agent_id) if agent_id else None
         role = agent.role if agent is not None and agent.role and agent.role in table.roles else ""
-        key = (project.name, role)
+        key = (project.name, f"{agent_id or ''}:{role}")
         if key not in built:
-            built[key] = base.with_tables(table, *((table.roles[role],) if role else ()))
+            built[key] = scoped_base.with_tables(table, *((table.roles[role],) if role else ()))
         return built[key]
 
     return scoped
@@ -1290,6 +1353,7 @@ def build_daemon_from_config(
     has_configured_executor = (
         config.runtime.default_executor in config.executors
         or config.runtime.default_executor in config.roles
+        or config.runtime.default_executor in config.declarative_agents
         or config.runtime.default_executor in config.runner.autonomous.selected
     )
     ingest_only = (not demo) and (not has_configured_executor)
@@ -1728,6 +1792,110 @@ def build_daemon_from_config(
                 ),
             )
 
+        def _declarative_validate(loaded: LoadedDeclarative) -> None:
+            validate_toolset_requirements(loaded.toolsets, targets.toolset_validation_context(loaded.workspace))
+
+        def _declarative_executors(
+            project: ProjectConfig | None, bound: WorkdirBinding | None,
+        ) -> dict[str, ExecutorPort]:
+            if not config.declarative_agents:
+                return {}
+            if project is not None:
+                def project_in_project(inbox_id: str) -> bool:
+                    try:
+                        return router.resolve(inbox_id) is project
+                    except AmbiguousProjectMatch:
+                        return False
+
+                def project_manifest(_inbox_id: str) -> str:
+                    return build_routing_manifest(project)
+
+                in_project: Callable[[str], bool] = project_in_project
+                manifest: Callable[[str], str] = project_manifest
+                projectless = False
+            elif bound is not None:
+                inbox = bound.rule.literal or ""
+
+                def bound_listed(inbox_id: str) -> tuple[ProjectConfig, ...]:
+                    route = _route(inbox_id)
+                    allowed = route.forward_to if route is not None else ()
+                    return tuple(p for target in allowed for p in config.projects.values() if p.inbox_id == target)
+
+                def bound_systems(inbox_id: str) -> tuple[WorkdirBinding, ...]:
+                    route = _route(inbox_id)
+                    return tuple(b for b in config.runtime.inbox_bindings
+                                 if b.person_only and route is not None and b.rule.literal in route.forward_to)
+
+                def bound_in_project(asked: str) -> bool:
+                    if asked == inbox or any(b.rule.literal == asked for b in bound_systems(inbox)):
+                        return True
+                    try:
+                        found = router.resolve(asked)
+                    except AmbiguousProjectMatch:
+                        return False
+                    return found is not None and found in bound_listed(inbox)
+
+                def bound_manifest(inbox_id: str) -> str:
+                    if bound.person_only:
+                        return build_system_manifest(inbox_id, bound.binding, tuple(config.agents.values()),
+                                                     ops=bound.ops_tools)
+                    return build_global_manifest(
+                        inbox_id, bound.binding, tuple(config.agents.values()), bound_listed(inbox_id),
+                        config.runtime.default_agent, bound_systems(inbox_id),
+                        repo_owner=config.repo_tools.owner if bound.repo_tools else "",
+                        repo_owners=config.repo_tools.allowed_owners,
+                    )
+
+                in_project = bound_in_project
+                manifest = bound_manifest
+                projectless = True
+            else:
+                def empty_in_project(_inbox_id: str) -> bool:
+                    return False
+
+                def empty_manifest(_inbox_id: str) -> str:
+                    return ""
+
+                in_project = empty_in_project
+                manifest = empty_manifest
+                projectless = True
+
+            built: dict[str, ExecutorPort] = {}
+            for agent_id, meta in config.declarative_agents.items():
+                def system_allowed(aid: str = agent_id) -> bool:
+                    return targets.declarative_toolset(aid, "system_ops")
+
+                def repo_config(aid: str = agent_id) -> RepoToolsConfig | None:
+                    return targets.declarative_repo_tools(aid)
+
+                def ops_for(workdir: str, aid: str = agent_id) -> DokployTools:
+                    return DokployTools(
+                        script=config.ops_tools.dokploy_script, workdir=workdir,
+                        staging=config.ops_tools.staging_environments, timeout=config.ops_tools.timeout_seconds,
+                        allowed=lambda: targets.declarative_toolset(aid, "dokploy"),
+                        proxy=DokployProxyClient(url=config.ops_tools.dokploy_proxy_url,
+                                                 token_file=config.ops_tools.dokploy_proxy_token_file)
+                        if config.ops_tools.dokploy_proxy_url else None,
+                    )
+
+                services = DeclarativeServices(
+                    checkouts=inbox_checkout_map,
+                    sessions=daemon.sessions,
+                    events=daemon.inbox,
+                    in_project=in_project,
+                    manifest=manifest,
+                    projectless=projectless,
+                    system=SystemToolbox(reloads=daemon.reloads, allowed=system_allowed, status=ops_status),
+                    status=runtime_status,
+                    repo=RepoCreator(config=repo_config, drive=_drive_sources),
+                    ops_for=ops_for,
+                    bound_workdir=bound.workdir if bound is not None else "",
+                )
+                built[agent_id] = DeclarativeAgentExecutor(
+                    source=meta.source, services=services, validate_loaded=_declarative_validate,
+                )
+            return built
+
         def _role_executors(
             wt_mgr: OrcaWorktreeManager, no_terminal: str | None, project: ProjectConfig | None = None,
         ) -> dict[str, ExecutorPort]:
@@ -1799,6 +1967,7 @@ def build_daemon_from_config(
                             if daemon.runner is not None and project is not None and name in config.runner.sde.roles
                             else None),
                 )
+            built.update(_declarative_executors(project, None))
             return built
 
         executors_by_project: dict[str, dict[str, ExecutorPort]] = {}
@@ -1932,6 +2101,7 @@ def build_daemon_from_config(
             for name in bound.binding.agents:
                 if name in config.roles:
                     bound_executors[bound.rule.pattern][name] = _bound_steward(config.roles[name], bound)
+            bound_executors[bound.rule.pattern].update(_declarative_executors(None, bound))
             if not bound.readonly and bound.rule.literal is not None:
                 daemon.partitions.register(bound.rule.literal, bound.workdir)
 
