@@ -36,17 +36,18 @@ class Mailbox:
 
 
 @pytest.fixture
-def mailbox(tmp_path):
+def mailbox(short_tmp_path):
     from connectors import gmail
 
     client = Mailbox()
     receipts = []
-    host.register(tmp_path / "p", tmp_path, "host_gmail", service="gmail")
-    broker = host.HostBroker(tmp_path / "p", {"gmail": gmail.GmailClient(client.get)},
+    profile = short_tmp_path / "p"
+    host.register(profile, short_tmp_path, "host_gmail", service="gmail")
+    broker = host.HostBroker(profile, {"gmail": gmail.GmailClient(client.get)},
                              Allowlist(frozenset(["gmail.gmail_search", "gmail.gmail_get"])), audit=receipts.append)
 
     def call(tool, **args):
-        msg = {"grant": (tmp_path / "p/grant").read_text(), "service": "gmail", "tool": tool, "arguments": args}
+        msg = {"grant": (profile / "grant").read_text(), "service": "gmail", "tool": tool, "arguments": args}
         return asyncio.run(broker.answer(json.dumps(msg).encode()))
 
     return client, receipts, call

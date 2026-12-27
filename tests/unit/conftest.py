@@ -1,8 +1,13 @@
+import os
 import sys
+import tempfile
+from collections.abc import Iterator
 from multiprocessing.process import BaseProcess
 from pathlib import Path
 
 import pytest
+
+from connectors.transport import MAX_SOCKET_PATH
 
 
 _PROCESS_EVENTS = {
@@ -60,3 +65,28 @@ def pytest_runtest_makereport(item, call):
             report.longrepr = _violations[0]
         _violations.clear()
     return report
+
+
+def _host_socket_fits(root: Path) -> bool:
+    return len(os.fsencode(root.resolve() / "p" / "host.sock")) <= MAX_SOCKET_PATH
+
+
+@pytest.fixture
+def short_tmp_path(tmp_path: Path) -> Iterator[Path]:
+    # Pytest's default temp root is too deep for an AF_UNIX socket on macOS; only then move to a short root.
+    if _host_socket_fits(tmp_path):
+        yield tmp_path
+        return
+    for base in ("/tmp", "/var/tmp"):
+        if not Path(base).is_dir():
+            continue
+        try:
+            temporary = tempfile.TemporaryDirectory(prefix="hb-", dir=base)
+        except OSError:
+            continue
+        with temporary:
+            root = Path(temporary.name).resolve()
+            if _host_socket_fits(root):
+                yield root
+                return
+    pytest.fail("no short temporary directory can hold a host MCP Unix socket")
