@@ -155,6 +155,40 @@ class ConnectorHubTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(missing["error"]["code"], -32601)
 
+    def test_tree_mode_browse_describe_and_call(self) -> None:
+        code, listed = self._post("/mcp/tree", {"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}})
+        self.assertEqual(code, 200)
+        self.assertEqual([t["name"] for t in listed["result"]["tools"]], ["hub_ls", "hub_describe", "hub_call"])
+
+        code, root_ls = self._post(
+            "/mcp/tree",
+            {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "hub_ls", "arguments": {}}},
+        )
+        self.assertEqual(code, 200)
+        root_data = json.loads(root_ls["result"]["content"][0]["text"])
+        self.assertEqual([f["path"] for f in root_data["folders"]], ["core"])
+
+        code, core_ls = self._post(
+            "/mcp/tree",
+            {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "hub_ls", "arguments": {"path": "core"}}},
+        )
+        core_data = json.loads(core_ls["result"]["content"][0]["text"])
+        self.assertEqual([f["path"] for f in core_data["folders"]], ["core/extra", "core/tb"])
+
+        code, desc = self._post(
+            "/mcp/tree",
+            {"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "hub_describe", "arguments": {"tool": "core/tb/tb_list_tasks"}}},
+        )
+        desc_data = json.loads(desc["result"]["content"][0]["text"])
+        self.assertEqual(desc_data["name"], "tb_list_tasks")
+
+        code, called = self._post(
+            "/mcp/tree",
+            {"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "hub_call", "arguments": {"tool": "core/extra/shared_tool", "arguments": {}}}},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(called["result"]["content"][0]["text"], "called:shared_tool")
+
 
 class ConnectorHubStreamableSessionTests(unittest.TestCase):
     def test_stateful_sse_upstream_and_session_recovery(self) -> None:

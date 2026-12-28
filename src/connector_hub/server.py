@@ -24,6 +24,8 @@ class UpstreamConfig:
     token_env: str = ""
     timeout_seconds: float = 15.0
     headers: tuple[tuple[str, str], ...] = ()
+    folder: str = ""
+    subfolders: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +62,14 @@ def load_config(path: Path | str) -> ConnectorHubConfig:
             if isinstance(headers_raw, dict):
                 for hk, hv in cast(dict[str, Any], headers_raw).items():
                     extra_headers.append((str(hk), str(hv)))
+            subfolders_raw = e.get("subfolders")
+            subfolders_parsed: list[tuple[str, tuple[str, ...]]] = []
+            if isinstance(subfolders_raw, dict):
+                for sf_name, kw_list in cast(dict[str, Any], subfolders_raw).items():
+                    if isinstance(kw_list, list):
+                        kws = tuple(str(k).strip().lower() for k in cast(list[object], kw_list) if str(k).strip())
+                        if kws:
+                            subfolders_parsed.append((str(sf_name).strip("/"), kws))
             parsed.append(
                 UpstreamConfig(
                     name=name,
@@ -68,6 +78,8 @@ def load_config(path: Path | str) -> ConnectorHubConfig:
                     token_env=str(e.get("token_env", "")).strip(),
                     timeout_seconds=float(e.get("timeout_seconds", 15.0)),
                     headers=tuple(extra_headers),
+                    folder=str(e.get("folder", "")).strip().strip("/"),
+                    subfolders=tuple(subfolders_parsed),
                 )
             )
         groups[str(group_name)] = tuple(parsed)
@@ -247,6 +259,82 @@ def _rpc_post(
         return body
 
 
+_TREE_GROUP = "__tree__"
+
+_TREE_META_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "hub_ls",
+        "description": (
+            "Browse ConnectorHub tools like folders or search by keyword. "
+            "Call with empty path to list top-level folders, pass a folder path (e.g. 'google' or 'google/gmail') "
+            "to expand subfolders/tools, or pass 'query' to search across all folders."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Folder path to inspect, e.g. '', 'core', 'google/gmail'."},
+                "query": {"type": "string", "description": "Optional keyword to search tool names and descriptions."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "hub_describe",
+        "description": "Return the full description and JSON inputSchema for a tool by its full path (e.g. 'google/gmail/search_gmail_messages') or unique tool name.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tool": {"type": "string", "description": "Full tool path or unique tool name."},
+            },
+            "required": ["tool"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "hub_call",
+        "description": "Invoke a tool by its full path (e.g. 'github/get_me') or unique tool name with JSON arguments.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tool": {"type": "string", "description": "Full tool path or unique tool name."},
+                "arguments": {"type": "object", "description": "Arguments object matching the tool's inputSchema."},
+            },
+            "required": ["tool"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+@dataclass(slots=True)
+class _TreeEntry:
+    full_path: str
+    folder: str
+    upstream: UpstreamConfig
+    orig_name: str
+    tool_def: dict[str, Any]
+    summary: str
+
+
+def _first_line(text: str) -> str:
+    for line in text.splitlines():
+        s = line.strip()
+        if s:
+            return s[:160]
+    return ""
+
+
+def _resolve_tool_folder(group: str, upstream: UpstreamConfig, group_size: int, orig_name: str) -> str:
+    base = upstream.folder or (group if group_size == 1 else f"{group}/{upstream.name}")
+    if not upstream.subfolders:
+        return base
+    lower = orig_name.lower()
+    for sf_name, keywords in upstream.subfolders:
+        if any(kw in lower for kw in keywords):
+            return f"{base}/{sf_name}"
+    return f"{base}/other"
+
+
 class _HubHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -348,6 +436,164 @@ class _HubHTTPServer(ThreadingHTTPServer):
             results[grp] = grp_res
         return ok_all, results
 
+    def build_tree_entries(self, *, force: bool = False) -> list[_TreeEntry]:
+        entries: list[_TreeEntry] = []
+        group_names = list(self.hub_config.groups.keys())
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(group_names))) as pool:
+            futs = {grp: pool.submit(self.refresh_group, grp, force=force) for grp in group_names}
+            for grp, fut in futs.items():
+                tools, routing = fut.result()
+                group_size = len(self.hub_config.groups[grp])
+                for tool in tools:
+                    exposed = str(tool.get("name", "")).strip()
+                    target = routing.get(exposed)
+                    if target is None:
+                        continue
+                    upstream, orig_name = target
+                    folder = _resolve_tool_folder(grp, upstream, group_size, orig_name)
+                    full_path = f"{folder}/{orig_name}"
+                    summary = _first_line(str(tool.get("description", "")))
+                    entries.append(
+                        _TreeEntry(
+                            full_path=full_path,
+                            folder=folder,
+                            upstream=upstream,
+                            orig_name=orig_name,
+                            tool_def=tool,
+                            summary=summary,
+                        )
+                    )
+        return entries
+
+    def _resolve_tree_entry(self, tool_ref: str) -> tuple[_TreeEntry | None, str | None]:
+        ref = tool_ref.strip().strip("/")
+        if not ref:
+            return None, "tool parameter is required"
+        for force in (False, True):
+            entries = self.build_tree_entries(force=force)
+            by_full = {e.full_path: e for e in entries}
+            if ref in by_full:
+                return by_full[ref], None
+            matches = [e for e in entries if e.orig_name == ref]
+            if len(matches) == 1:
+                return matches[0], None
+            if len(matches) > 1:
+                paths = ", ".join(m.full_path for m in matches[:10])
+                return None, f"ambiguous tool name {ref!r}; use full path: {paths}"
+        return None, f"unknown tool: {ref}"
+
+    def handle_tree_tool_call(self, req_id: Any, tool_name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        if tool_name == "hub_ls":
+            req_path = str(arguments.get("path", "") or "").strip().strip("/")
+            query = str(arguments.get("query", "") or "").strip().lower()
+            entries = self.build_tree_entries(force=False)
+            if query:
+                hits = [
+                    {"path": e.full_path, "summary": e.summary}
+                    for e in entries
+                    if query in e.full_path.lower() or query in e.summary.lower()
+                ]
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps({"query": query, "count": len(hits), "matches": hits}, ensure_ascii=False, indent=2)}],
+                        "isError": False,
+                    },
+                }
+
+            child_counts: dict[str, int] = {}
+            direct_tools: list[dict[str, str]] = []
+            prefix = f"{req_path}/" if req_path else ""
+            for e in entries:
+                if e.folder == req_path:
+                    direct_tools.append({"path": e.full_path, "name": e.orig_name, "summary": e.summary})
+                elif not req_path or e.folder.startswith(prefix):
+                    rest = e.folder[len(prefix) :]
+                    child = rest.split("/", 1)[0]
+                    child_full = f"{prefix}{child}"
+                    child_counts[child_full] = child_counts.get(child_full, 0) + 1
+
+            payload: dict[str, Any] = {
+                "path": req_path or "/",
+                "folders": [{"path": k, "tool_count": v} for k, v in sorted(child_counts.items())],
+                "tools": sorted(direct_tools, key=lambda x: x["name"]),
+            }
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
+                    "isError": False,
+                },
+            }
+
+        if tool_name == "hub_describe":
+            entry, err = self._resolve_tree_entry(str(arguments.get("tool", "")))
+            if entry is None:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"content": [{"type": "text", "text": err or "not found"}], "isError": True},
+                }
+            desc_payload = {
+                "path": entry.full_path,
+                "name": entry.orig_name,
+                "description": entry.tool_def.get("description", ""),
+                "inputSchema": entry.tool_def.get("inputSchema", {}),
+            }
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(desc_payload, ensure_ascii=False, indent=2)}],
+                    "isError": False,
+                },
+            }
+
+        if tool_name == "hub_call":
+            entry, err = self._resolve_tree_entry(str(arguments.get("tool", "")))
+            if entry is None:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"content": [{"type": "text", "text": err or "not found"}], "isError": True},
+                }
+            raw_args = arguments.get("arguments")
+            fwd_args = cast(dict[str, Any], raw_args) if isinstance(raw_args, dict) else {}
+            try:
+                up_resp = _rpc_post(
+                    entry.upstream,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "tools/call",
+                        "params": {"name": entry.orig_name, "arguments": fwd_args},
+                    },
+                    self.hub_env,
+                    self.upstream_sessions,
+                )
+                if up_resp is not None:
+                    up_resp["id"] = req_id
+                    return up_resp
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32603, "message": "empty upstream response"},
+                }
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32603, "message": f"upstream {entry.upstream.name} error: {exc}"},
+                }
+
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"unknown tree meta-tool: {tool_name}"},
+        }
+
 
 class _HubHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -383,6 +629,8 @@ class _HubHandler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0].rstrip("/")
         if path in ("", "/mcp"):
             return cfg.default_group
+        if path == "/mcp/tree":
+            return _TREE_GROUP
         if path.startswith("/mcp/"):
             grp = path[5:]
             if grp in cfg.groups:
@@ -407,17 +655,21 @@ class _HubHandler(BaseHTTPRequestHandler):
         srv = self._srv()
         group = self._resolve_group()
         if group is None:
+            self.close_connection = True
             self._send_json(404, {"error": "unknown mcp group"})
             return
         if not self._authorized():
+            self.close_connection = True
             self._send_json(401, {"error": "unauthorized"})
             return
         try:
             length = int(self.headers.get("Content-Length") or "0")
         except ValueError:
+            self.close_connection = True
             self._send_json(400, {"error": "invalid Content-Length"})
             return
         if length <= 0 or length > srv.hub_config.max_body_bytes:
+            self.close_connection = True
             self._send_json(413 if length > srv.hub_config.max_body_bytes else 400, {"error": "invalid body size"})
             return
         raw = self.rfile.read(length)
@@ -460,12 +712,20 @@ class _HubHandler(BaseHTTPRequestHandler):
             return
 
         if method == "tools/list":
+            if group == _TREE_GROUP:
+                self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": {"tools": _TREE_META_TOOLS}})
+                return
             tools, _ = srv.refresh_group(group, force=False)
             self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}})
             return
 
         if method == "tools/call":
             tool_name = str(params.get("name", ""))
+            if group == _TREE_GROUP:
+                args_raw = params.get("arguments")
+                args_map = cast(dict[str, Any], args_raw) if isinstance(args_raw, dict) else {}
+                self._send_json(200, srv.handle_tree_tool_call(req_id, tool_name, args_map))
+                return
             _, routing = srv.refresh_group(group, force=False)
             target = routing.get(tool_name)
             if target is None:
