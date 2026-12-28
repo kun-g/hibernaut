@@ -7,12 +7,13 @@ import os
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
-from collections.abc import Mapping
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,6 +23,7 @@ class UpstreamConfig:
     health_url: str = ""
     token_env: str = ""
     timeout_seconds: float = 15.0
+    headers: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +55,11 @@ def load_config(path: Path | str) -> ConnectorHubConfig:
             url = str(e.get("url", "")).strip()
             if not name or not url:
                 raise ValueError(f"upstream in {group_name!r} requires 'name' and 'url'")
+            headers_raw = e.get("headers")
+            extra_headers: list[tuple[str, str]] = []
+            if isinstance(headers_raw, dict):
+                for hk, hv in cast(dict[str, Any], headers_raw).items():
+                    extra_headers.append((str(hk), str(hv)))
             parsed.append(
                 UpstreamConfig(
                     name=name,
@@ -60,6 +67,7 @@ def load_config(path: Path | str) -> ConnectorHubConfig:
                     health_url=str(e.get("health_url", "")).strip(),
                     token_env=str(e.get("token_env", "")).strip(),
                     timeout_seconds=float(e.get("timeout_seconds", 15.0)),
+                    headers=tuple(extra_headers),
                 )
             )
         groups[str(group_name)] = tuple(parsed)
@@ -74,14 +82,82 @@ def load_config(path: Path | str) -> ConnectorHubConfig:
     )
 
 
-def _rpc_post(upstream: UpstreamConfig, payload: Mapping[str, Any], environ: Mapping[str, str]) -> dict[str, Any] | None:
+def _parse_rpc_body(raw: bytes, content_type: str) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text:
+        return None
+    if "text/event-stream" in content_type.lower() or text.startswith("event:") or text.startswith("data:"):
+        last_obj: dict[str, Any] | None = None
+        data_lines: list[str] = []
+        for line in text.splitlines() + [""]:
+            if line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+            elif not line.strip() and data_lines:
+                chunk = "\n".join(data_lines).strip()
+                data_lines = []
+                if not chunk or chunk == "[DONE]":
+                    continue
+                try:
+                    parsed = json.loads(chunk)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(parsed, dict):
+                    obj = cast(dict[str, Any], parsed)
+                    if "result" in obj or "error" in obj:
+                        last_obj = obj
+                    elif last_obj is None:
+                        last_obj = obj
+        return last_obj
+    parsed = json.loads(text)
+    return cast(dict[str, Any], parsed) if isinstance(parsed, dict) else None
+
+
+class _UpstreamSessionManager:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sessions: dict[str, str] = {}
+
+    def get(self, key: str) -> str | None:
+        with self._lock:
+            return self._sessions.get(key)
+
+    def set(self, key: str, session_id: str) -> None:
+        with self._lock:
+            self._sessions[key] = session_id
+
+    def clear(self, key: str) -> None:
+        with self._lock:
+            self._sessions.pop(key, None)
+
+
+def _build_upstream_headers(
+    upstream: UpstreamConfig,
+    environ: Mapping[str, str],
+    session_id: str | None = None,
+) -> dict[str, str]:
     token = environ.get(upstream.token_env, "").strip() if upstream.token_env else ""
     headers = {
         "Content-Type": "application/json",
-        "Accept": "application/json",
+        "Accept": "application/json, text/event-stream",
     }
+    for hk, hv in upstream.headers:
+        headers[hk] = hv
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if session_id:
+        headers["Mcp-Session-Id"] = session_id
+    return headers
+
+
+def _raw_rpc_post(
+    upstream: UpstreamConfig,
+    payload: Mapping[str, Any],
+    environ: Mapping[str, str],
+    session_id: str | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    headers = _build_upstream_headers(upstream, environ, session_id=session_id)
     req = urllib.request.Request(
         upstream.url,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -89,11 +165,86 @@ def _rpc_post(upstream: UpstreamConfig, payload: Mapping[str, Any], environ: Map
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=upstream.timeout_seconds) as resp:
+        new_sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
+        ctype = resp.headers.get("Content-Type", "")
         raw = resp.read()
-        if not raw:
-            return None
-        parsed = json.loads(raw.decode("utf-8"))
-        return cast(dict[str, Any], parsed) if isinstance(parsed, dict) else None
+        return _parse_rpc_body(raw, ctype), (new_sid.strip() if new_sid else None)
+
+
+def _initialize_upstream_session(
+    upstream: UpstreamConfig,
+    environ: Mapping[str, str],
+    sessions: _UpstreamSessionManager,
+) -> str | None:
+    _, sid = _raw_rpc_post(
+        upstream,
+        {
+            "jsonrpc": "2.0",
+            "id": "hub-init",
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "connector-hub", "version": "1.0.0"},
+            },
+        },
+        environ,
+        session_id=None,
+    )
+    if sid:
+        sessions.set(upstream.url, sid)
+        try:
+            _raw_rpc_post(
+                upstream,
+                {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+                environ,
+                session_id=sid,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    return sid
+
+
+def _looks_like_session_error(body: Mapping[str, Any] | None) -> bool:
+    if not body or "result" in body:
+        return False
+    err = body.get("error")
+    if not isinstance(err, dict):
+        return False
+    msg = str(cast(dict[str, Any], err).get("message", "")).lower()
+    return "session" in msg or "initializ" in msg
+
+
+def _rpc_post(
+    upstream: UpstreamConfig,
+    payload: Mapping[str, Any],
+    environ: Mapping[str, str],
+    sessions: _UpstreamSessionManager | None = None,
+) -> dict[str, Any] | None:
+    sid = sessions.get(upstream.url) if sessions is not None else None
+    try:
+        body, new_sid = _raw_rpc_post(upstream, payload, environ, session_id=sid)
+        if sessions is not None and new_sid:
+            sessions.set(upstream.url, new_sid)
+        if sessions is not None and _looks_like_session_error(body):
+            sessions.clear(upstream.url)
+            init_sid = _initialize_upstream_session(upstream, environ, sessions)
+            if init_sid:
+                body, updated_sid = _raw_rpc_post(upstream, payload, environ, session_id=init_sid)
+                if updated_sid:
+                    sessions.set(upstream.url, updated_sid)
+        return body
+    except urllib.error.HTTPError as exc:
+        if sessions is None or exc.code not in (400, 404):
+            raise
+        sessions.clear(upstream.url)
+        new_sid = _initialize_upstream_session(upstream, environ, sessions)
+        if not new_sid:
+            raise
+        body, updated_sid = _raw_rpc_post(upstream, payload, environ, session_id=new_sid)
+        if updated_sid:
+            sessions.set(upstream.url, updated_sid)
+        return body
 
 
 class _HubHTTPServer(ThreadingHTTPServer):
@@ -109,6 +260,7 @@ class _HubHTTPServer(ThreadingHTTPServer):
         self.hub_config = config
         self.hub_token = token
         self.hub_env = environ
+        self.upstream_sessions = _UpstreamSessionManager()
         self._route_lock = threading.Lock()
         self._route_cache: dict[
             str, tuple[float, list[dict[str, Any]], dict[str, tuple[UpstreamConfig, str]]]
@@ -130,7 +282,12 @@ class _HubHTTPServer(ThreadingHTTPServer):
         seen_names: set[str] = set()
 
         def _fetch(u: UpstreamConfig) -> tuple[UpstreamConfig, list[dict[str, Any]]]:
-            resp = _rpc_post(u, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}, self.hub_env)
+            resp = _rpc_post(
+                u,
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                self.hub_env,
+                self.upstream_sessions,
+            )
             if resp is None or not isinstance(resp.get("result"), dict):
                 raise RuntimeError(f"unexpected tools/list response from {u.name}")
             tools_raw = cast(dict[str, Any], resp["result"]).get("tools", [])
@@ -337,6 +494,7 @@ class _HubHandler(BaseHTTPRequestHandler):
                         "params": fwd_params,
                     },
                     srv.hub_env,
+                    srv.upstream_sessions,
                 )
                 if up_resp is not None:
                     up_resp["id"] = req_id
