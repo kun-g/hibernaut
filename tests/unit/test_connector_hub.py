@@ -156,5 +156,104 @@ class ConnectorHubTests(unittest.TestCase):
         self.assertEqual(missing["error"]["code"], -32601)
 
 
+class ConnectorHubStreamableSessionTests(unittest.TestCase):
+    def test_stateful_sse_upstream_and_session_recovery(self) -> None:
+        state: dict[str, Any] = {"sid": "", "init_count": 0, "notified": False, "seen_header": ""}
+
+        class _StatefulSSEHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:
+                accept = self.headers.get("Accept", "")
+                if "text/event-stream" not in accept:
+                    self.send_response(406)
+                    self.end_headers()
+                    return
+                state["seen_header"] = self.headers.get("X-Custom-Header", "")
+                length = int(self.headers.get("Content-Length") or "0")
+                req = cast(dict[str, Any], json.loads(self.rfile.read(length).decode("utf-8")))
+                method = req.get("method")
+                if method == "initialize":
+                    state["init_count"] += 1
+                    state["sid"] = f"sid-{state['init_count']}"
+                    body = f"event: message\ndata: {json.dumps({'jsonrpc': '2.0', 'id': req.get('id'), 'result': {'protocolVersion': '2025-03-26'}})}\n\n".encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Mcp-Session-Id", state["sid"])
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if method == "notifications/initialized":
+                    state["notified"] = True
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.headers.get("Mcp-Session-Id") != state["sid"] or not state["sid"]:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if method == "tools/list":
+                    resp = {"jsonrpc": "2.0", "id": req.get("id"), "result": {"tools": [{"name": "gh_list_repos"}]}}
+                else:
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": req.get("id"),
+                        "result": {"content": [{"type": "text", "text": f"ok:{state['sid']}"}], "isError": False},
+                    }
+                body = f"event: message\ndata: {json.dumps(resp)}\n\n".encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _StatefulSSEHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        port = int(srv.server_address[1])
+        cfg = ConnectorHubConfig(
+            default_group="github",
+            groups={
+                "github": (
+                    UpstreamConfig(
+                        name="github",
+                        url=f"http://127.0.0.1:{port}/mcp",
+                        headers=(("X-Custom-Header", "enabled"),),
+                    ),
+                )
+            },
+        )
+        hub = ConnectorHubServer(cfg, host="127.0.0.1", port=0, token="hub-secret", environ={})
+        hub.start()
+        try:
+            def _call(payload: dict[str, Any]) -> dict[str, Any]:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{hub.port}/mcp/github",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Authorization": "Bearer hub-secret"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return cast(dict[str, Any], json.loads(resp.read().decode("utf-8")))
+
+            listed = _call({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+            self.assertEqual([t["name"] for t in listed["result"]["tools"]], ["gh_list_repos"])
+            self.assertEqual(state["init_count"], 1)
+            self.assertTrue(state["notified"])
+            self.assertEqual(state["seen_header"], "enabled")
+
+            # Simulate upstream session expiry
+            state["sid"] = "expired"
+            called = _call({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "gh_list_repos"}})
+            self.assertEqual(called["result"]["content"][0]["text"], "ok:sid-2")
+            self.assertEqual(state["init_count"], 2)
+        finally:
+            hub.close()
+            srv.shutdown()
+            srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()
