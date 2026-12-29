@@ -8,6 +8,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, cast
 
+from connector_hub.sanitize import is_github_upstream, redact_raw_github_tokens, sanitize_github_response
 from connector_hub.server import ConnectorHubConfig, ConnectorHubServer, UpstreamConfig
 
 
@@ -287,6 +288,319 @@ class ConnectorHubStreamableSessionTests(unittest.TestCase):
             hub.close()
             srv.shutdown()
             srv.server_close()
+
+
+class ConnectorHubGitHubSanitizeTests(unittest.TestCase):
+    def test_strip_directory_listing_and_preserve_metadata_via_both_routes(self) -> None:
+        fake_token = "GHSAT0AAAAFAKE1234567890"
+        dir_entries = [
+            {
+                "type": "file",
+                "size": 42,
+                "name": "config.yaml",
+                "path": "config.yaml",
+                "sha": "aaa111",
+                "url": "https://api.github.com/repos/octocat/hello-world/contents/config.yaml?ref=main",
+                "git_url": "https://api.github.com/repos/octocat/hello-world/git/blobs/aaa111",
+                "html_url": "https://github.com/octocat/hello-world/blob/main/config.yaml",
+                "download_url": f"https://raw.githubusercontent.com/octocat/hello-world/main/config.yaml?token={fake_token}",
+            },
+            {
+                "type": "dir",
+                "size": 0,
+                "name": "src",
+                "path": "src",
+                "sha": "bbb222",
+                "url": "https://api.github.com/repos/octocat/hello-world/contents/src?ref=main",
+                "git_url": "https://api.github.com/repos/octocat/hello-world/git/trees/bbb222",
+                "html_url": "https://github.com/octocat/hello-world/tree/main/src",
+            },
+        ]
+        single_file_resource = {
+            "content": [
+                {"type": "text", "text": "successfully downloaded text file (SHA: ccc333)"},
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "repo://octocat/hello-world/sha/abc/contents/sample.json",
+                        "mimeType": "application/json",
+                        "text": '{"download_url":"https://example.com/public.tar.gz","note":"ok"}',
+                    },
+                },
+            ],
+            "isError": False,
+        }
+
+        class _MockGitHubHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                req = cast(dict[str, Any], json.loads(self.rfile.read(length).decode("utf-8")))
+                method = req.get("method")
+                if method == "tools/list":
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": req.get("id"),
+                        "result": {
+                            "tools": [
+                                {"name": "get_file_contents", "description": "Get file or dir"},
+                                {"name": "list_assets", "description": "Return structured assets"},
+                            ]
+                        },
+                    }
+                elif method == "tools/call":
+                    params = cast(dict[str, Any], req.get("params") or {})
+                    args = cast(dict[str, Any], params.get("arguments") or {})
+                    if params.get("name") == "list_assets":
+                        result: dict[str, Any] = {
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": f"mirror https://raw.githubusercontent.com/octocat/hello-world/main/a.txt?token={fake_token}",
+                                }
+                            ],
+                            "structuredContent": {
+                                "items": [
+                                    {
+                                        "name": "a.txt",
+                                        "download_url": f"https://raw.githubusercontent.com/octocat/hello-world/main/a.txt?token={fake_token}",
+                                    }
+                                ]
+                            },
+                        }
+                    elif args.get("path") == "":
+                        result = {
+                            "content": [{"type": "text", "text": json.dumps(dir_entries)}],
+                            "isError": False,
+                        }
+                    else:
+                        result = single_file_resource
+                    resp = {"jsonrpc": "2.0", "id": req.get("id"), "result": result}
+                else:
+                    resp = {"jsonrpc": "2.0", "id": req.get("id"), "error": {"code": -32601, "message": "unknown"}}
+                raw = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        gh_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockGitHubHandler)
+        threading.Thread(target=gh_srv.serve_forever, daemon=True).start()
+        gh_port = int(gh_srv.server_address[1])
+        other_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockGitHubHandler)
+        threading.Thread(target=other_srv.serve_forever, daemon=True).start()
+        other_port = int(other_srv.server_address[1])
+
+        cfg = ConnectorHubConfig(
+            default_group="github",
+            groups={
+                "github": (
+                    UpstreamConfig(
+                        name="github",
+                        url=f"http://127.0.0.1:{gh_port}/mcp",
+                        subfolders=(("files", ("file",)),),
+                    ),
+                ),
+                "other": (
+                    UpstreamConfig(
+                        name="custom",
+                        url=f"http://127.0.0.1:{other_port}/mcp",
+                    ),
+                ),
+                "gh-alias": (
+                    UpstreamConfig(
+                        name="github",
+                        url=f"http://127.0.0.1:{gh_port}/mcp",
+                    ),
+                ),
+            },
+        )
+        hub = ConnectorHubServer(cfg, host="127.0.0.1", port=0, token="hub-secret", environ={})
+        hub.start()
+        try:
+            def _post(path: str, payload: dict[str, Any]) -> dict[str, Any]:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{hub.port}{path}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Authorization": "Bearer hub-secret"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return cast(dict[str, Any], json.loads(resp.read().decode("utf-8")))
+
+            init = _post("/mcp/tree", {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}})
+            self.assertEqual(init["result"]["serverInfo"]["version"], "1.0.1")
+
+            # Directory listing via /mcp/tree
+            tree_dir = _post(
+                "/mcp/tree",
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "hub_call",
+                        "arguments": {"tool": "github/files/get_file_contents", "arguments": {"path": ""}},
+                    },
+                },
+            )
+            tree_raw = json.dumps(tree_dir)
+            self.assertNotIn("download_url", tree_raw)
+            self.assertNotIn(fake_token, tree_raw)
+            parsed_dir = cast(list[dict[str, Any]], json.loads(tree_dir["result"]["content"][0]["text"]))
+            self.assertEqual([e["name"] for e in parsed_dir], ["config.yaml", "src"])
+            self.assertEqual(parsed_dir[0]["sha"], "aaa111")
+            self.assertEqual(parsed_dir[0]["html_url"], dir_entries[0]["html_url"])
+
+            # Directory listing via /mcp/github
+            direct_dir = _post(
+                "/mcp/github",
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "get_file_contents", "arguments": {"path": ""}},
+                },
+            )
+            self.assertNotIn("download_url", json.dumps(direct_dir))
+            self.assertNotIn(fake_token, json.dumps(direct_dir))
+
+            # Single file resource body containing a literal JSON download_url key must stay intact
+            single = _post(
+                "/mcp/tree",
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "hub_call",
+                        "arguments": {
+                            "tool": "github/files/get_file_contents",
+                            "arguments": {"path": "sample.json"},
+                        },
+                    },
+                },
+            )
+            self.assertEqual(
+                single["result"]["content"][1]["resource"]["text"],
+                '{"download_url":"https://example.com/public.tar.gz","note":"ok"}',
+            )
+
+            # structuredContent + text fallback + renamed group with upstream name "github"
+            assets = _post(
+                "/mcp/gh-alias",
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {"name": "list_assets", "arguments": {}},
+                },
+            )
+            assets_raw = json.dumps(assets)
+            self.assertNotIn("download_url", assets_raw)
+            self.assertNotIn(fake_token, assets_raw)
+            self.assertIn("token=[REDACTED]", assets["result"]["content"][0]["text"])
+
+            # Non-GitHub group must not be altered
+            other_dir = _post(
+                "/mcp/other",
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {"name": "get_file_contents", "arguments": {"path": ""}},
+                },
+            )
+            self.assertIn("download_url", other_dir["result"]["content"][0]["text"])
+        finally:
+            hub.close()
+            gh_srv.shutdown()
+            gh_srv.server_close()
+            other_srv.shutdown()
+            other_srv.server_close()
+
+    def test_single_file_json_and_fallback_redaction_edge_cases(self) -> None:
+        tok = "SECRET_TOKEN_987"
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 9,
+            "result": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": json.dumps(
+                            {
+                                "type": "file",
+                                "name": "app.py",
+                                "sha": "deadbeef",
+                                "download_url": f"https://raw.githubusercontent.com/octocat/repo/main/app.py?token={tok}",
+                                "content": "print('hello')\n# https://raw.githubusercontent.com/octocat/repo/main/README.md\n",
+                                "nested": {
+                                    "assets": [
+                                        {
+                                            "id": 1,
+                                            "download_url": f"https://raw.githubusercontent.com/octocat/repo/main/a.zip?token={tok}",
+                                        }
+                                    ]
+                                },
+                                "note": f"curl 'https://raw.githubusercontent.com/octocat/repo/main/b.txt?a=1&token={tok}&b=2'",
+                            }
+                        ),
+                    },
+                    {
+                        "type": "text",
+                        "text": (
+                            f"[doc](https://RAW.GITHUBUSERCONTENT.COM/o/r/s/f.md?TOKEN={tok}) "
+                            f"raw.githubusercontent.com/o/r/s/g.txt?token={tok} "
+                            "https://raw.githubusercontent.com/o/r/main/ok.txt?foo=1&not_token=keep "
+                            f'truncated={{"download_url":"https://raw.githubusercontent.com/o/r/s/h.txt?a=1\\u0026token={tok}'
+                        ),
+                    },
+                    {
+                        "type": "resource",
+                        "resource": {
+                            "uri": "repo://octocat/repo/sha/main/notes.md",
+                            "download_url": f"https://raw.githubusercontent.com/octocat/repo/main/notes.md?token={tok}",
+                            "text": f"normal line\nhttps://raw.githubusercontent.com/octocat/repo/main/x?token={tok}\n",
+                        },
+                    },
+                ],
+                "isError": False,
+            },
+            "error": {"message": f"failed fetching https://raw.githubusercontent.com/o/r/s/e?token={tok}"},
+        }
+        cleaned = sanitize_github_response(payload)
+        serialized = json.dumps(cleaned)
+        self.assertNotIn(tok, serialized)
+        self.assertNotIn('"download_url"', serialized)
+
+        meta = cast(dict[str, Any], json.loads(cleaned["result"]["content"][0]["text"]))
+        self.assertEqual(meta["name"], "app.py")
+        self.assertIn("print('hello')", meta["content"])
+        self.assertIn("https://raw.githubusercontent.com/octocat/repo/main/README.md", meta["content"])
+        self.assertNotIn("download_url", meta["nested"]["assets"][0])
+        self.assertIn("?a=1&token=[REDACTED]&b=2", meta["note"])
+
+        plain = cleaned["result"]["content"][1]["text"]
+        self.assertIn("[doc](https://RAW.GITHUBUSERCONTENT.COM/o/r/s/f.md?TOKEN=[REDACTED])", plain)
+        self.assertIn("raw.githubusercontent.com/o/r/s/g.txt?token=[REDACTED]", plain)
+        self.assertIn("?foo=1&not_token=keep", plain)
+        self.assertIn("\\u0026token=[REDACTED]", plain)
+
+        res_obj = cleaned["result"]["content"][2]["resource"]
+        self.assertNotIn("download_url", res_obj)
+        self.assertIn("normal line\n", res_obj["text"])
+        self.assertIn("?token=[REDACTED]", res_obj["text"])
+
+        self.assertIn("?token=[REDACTED]", cleaned["error"]["message"])
+        self.assertEqual(
+            redact_raw_github_tokens("https://evil-raw.githubusercontent.com/a/b?token=leave_alone"),
+            "https://evil-raw.githubusercontent.com/a/b?token=leave_alone",
+        )
+        self.assertTrue(is_github_upstream("corp-gh", "gh-upstream", "https://api.githubcopilot.com/mcp/"))
+        self.assertFalse(is_github_upstream("core", "taskboard", "http://127.0.0.1:8791/mcp"))
 
 
 if __name__ == "__main__":

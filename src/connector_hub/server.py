@@ -15,6 +15,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
 
+from connector_hub.sanitize import (
+    is_github_upstream,
+    redact_raw_github_tokens,
+    sanitize_github_response,
+)
+
+_HUB_VERSION = "1.0.1"
+
 
 @dataclass(frozen=True, slots=True)
 class UpstreamConfig:
@@ -197,7 +205,7 @@ def _initialize_upstream_session(
             "params": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": {"name": "connector-hub", "version": "1.0.0"},
+                "clientInfo": {"name": "connector-hub", "version": _HUB_VERSION},
             },
         },
         environ,
@@ -310,6 +318,7 @@ _TREE_META_TOOLS: list[dict[str, Any]] = [
 class _TreeEntry:
     full_path: str
     folder: str
+    group: str
     upstream: UpstreamConfig
     orig_name: str
     tool_def: dict[str, Any]
@@ -457,6 +466,7 @@ class _HubHTTPServer(ThreadingHTTPServer):
                         _TreeEntry(
                             full_path=full_path,
                             folder=folder,
+                            group=grp,
                             upstream=upstream,
                             orig_name=orig_name,
                             tool_def=tool,
@@ -481,6 +491,42 @@ class _HubHTTPServer(ThreadingHTTPServer):
                 paths = ", ".join(m.full_path for m in matches[:10])
                 return None, f"ambiguous tool name {ref!r}; use full path: {paths}"
         return None, f"unknown tool: {ref}"
+
+    def call_upstream_tool(
+        self,
+        req_id: Any,
+        group_name: str,
+        upstream: UpstreamConfig,
+        params: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        is_github = is_github_upstream(group_name, upstream.name, upstream.url)
+        try:
+            up_resp = _rpc_post(
+                upstream,
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": dict(params),
+                },
+                self.hub_env,
+                self.upstream_sessions,
+            )
+            if up_resp is not None:
+                up_resp["id"] = req_id
+                return sanitize_github_response(up_resp) if is_github else up_resp
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32603, "message": "empty upstream response"},
+            }
+        except Exception as exc:  # noqa: BLE001
+            detail = redact_raw_github_tokens(str(exc)) if is_github else str(exc)
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32603, "message": f"upstream {upstream.name} error: {detail}"},
+            }
 
     def handle_tree_tool_call(self, req_id: Any, tool_name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
         if tool_name == "hub_ls":
@@ -561,32 +607,12 @@ class _HubHTTPServer(ThreadingHTTPServer):
                 }
             raw_args = arguments.get("arguments")
             fwd_args = cast(dict[str, Any], raw_args) if isinstance(raw_args, dict) else {}
-            try:
-                up_resp = _rpc_post(
-                    entry.upstream,
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "method": "tools/call",
-                        "params": {"name": entry.orig_name, "arguments": fwd_args},
-                    },
-                    self.hub_env,
-                    self.upstream_sessions,
-                )
-                if up_resp is not None:
-                    up_resp["id"] = req_id
-                    return up_resp
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32603, "message": "empty upstream response"},
-                }
-            except Exception as exc:  # noqa: BLE001
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32603, "message": f"upstream {entry.upstream.name} error: {exc}"},
-                }
+            return self.call_upstream_tool(
+                req_id,
+                entry.group,
+                entry.upstream,
+                {"name": entry.orig_name, "arguments": fwd_args},
+            )
 
         return {
             "jsonrpc": "2.0",
@@ -701,7 +727,7 @@ class _HubHandler(BaseHTTPRequestHandler):
                     "result": {
                         "protocolVersion": proto,
                         "capabilities": {"tools": {"listChanged": False}},
-                        "serverInfo": {"name": f"connector-hub-{group}", "version": "1.0.0"},
+                        "serverInfo": {"name": f"connector-hub-{group}", "version": _HUB_VERSION},
                     },
                 },
             )
@@ -744,39 +770,7 @@ class _HubHandler(BaseHTTPRequestHandler):
             upstream, orig_name = target
             fwd_params = dict(params)
             fwd_params["name"] = orig_name
-            try:
-                up_resp = _rpc_post(
-                    upstream,
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "method": "tools/call",
-                        "params": fwd_params,
-                    },
-                    srv.hub_env,
-                    srv.upstream_sessions,
-                )
-                if up_resp is not None:
-                    up_resp["id"] = req_id
-                    self._send_json(200, up_resp)
-                else:
-                    self._send_json(
-                        200,
-                        {
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "error": {"code": -32603, "message": "empty upstream response"},
-                        },
-                    )
-            except Exception as exc:  # noqa: BLE001
-                self._send_json(
-                    200,
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {"code": -32603, "message": f"upstream {upstream.name} error: {exc}"},
-                    },
-                )
+            self._send_json(200, srv.call_upstream_tool(req_id, group, upstream, fwd_params))
             return
 
         self._send_json(
