@@ -344,6 +344,79 @@ def _resolve_tool_folder(group: str, upstream: UpstreamConfig, group_size: int, 
     return f"{base}/other"
 
 
+def _escape_prom_label(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+
+
+class _HubMetrics:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._requests: dict[tuple[str, str, str], int] = {}
+        self._http_requests: dict[tuple[str, str, str], int] = {}
+        self._http_duration_sum: dict[str, float] = {}
+        self._http_duration_count: dict[str, int] = {}
+
+    def record_request(self, group: str, tool: str, status: str) -> None:
+        key = (group, tool, status)
+        with self._lock:
+            self._requests[key] = self._requests.get(key, 0) + 1
+
+    def record_http(self, endpoint: str, method: str, status: int, duration_seconds: float) -> None:
+        key = (endpoint, method, str(status))
+        with self._lock:
+            self._http_requests[key] = self._http_requests.get(key, 0) + 1
+            self._http_duration_sum[endpoint] = self._http_duration_sum.get(endpoint, 0.0) + max(0.0, duration_seconds)
+            self._http_duration_count[endpoint] = self._http_duration_count.get(endpoint, 0) + 1
+
+    def render_prometheus(self) -> str:
+        with self._lock:
+            requests = sorted(self._requests.items())
+            http_requests = sorted(self._http_requests.items())
+            endpoints = sorted(self._http_duration_count)
+            duration_sum = dict(self._http_duration_sum)
+            duration_count = dict(self._http_duration_count)
+        lines = [
+            "# HELP connector_hub_requests_total Total MCP requests handled by connector-hub.",
+            "# TYPE connector_hub_requests_total counter",
+        ]
+        for (group, tool, status), count in requests:
+            lines.append(
+                f'connector_hub_requests_total{{group="{_escape_prom_label(group)}",'
+                f'tool="{_escape_prom_label(tool)}",status="{_escape_prom_label(status)}"}} {count}'
+            )
+        lines.extend([
+            "# HELP connector_hub_http_requests_total Total HTTP requests handled by connector-hub.",
+            "# TYPE connector_hub_http_requests_total counter",
+        ])
+        for (endpoint, method, status), count in http_requests:
+            lines.append(
+                f'connector_hub_http_requests_total{{endpoint="{_escape_prom_label(endpoint)}",'
+                f'method="{_escape_prom_label(method)}",status="{_escape_prom_label(status)}"}} {count}'
+            )
+        lines.extend([
+            "# HELP connector_hub_http_request_duration_seconds Duration of HTTP requests handled by connector-hub in seconds.",
+            "# TYPE connector_hub_http_request_duration_seconds summary",
+        ])
+        for endpoint in endpoints:
+            esc = _escape_prom_label(endpoint)
+            lines.append(
+                f'connector_hub_http_request_duration_seconds_sum{{endpoint="{esc}"}} {duration_sum[endpoint]:.6f}'
+            )
+            lines.append(
+                f'connector_hub_http_request_duration_seconds_count{{endpoint="{esc}"}} {duration_count[endpoint]}'
+            )
+        return "\n".join(lines) + "\n"
+
+
+def _rpc_status(resp: Mapping[str, Any]) -> str:
+    if "error" in resp:
+        return "error"
+    result = resp.get("result")
+    if isinstance(result, dict) and cast(dict[str, Any], result).get("isError"):
+        return "error"
+    return "ok"
+
+
 class _HubHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -358,6 +431,7 @@ class _HubHTTPServer(ThreadingHTTPServer):
         self.hub_token = token
         self.hub_env = environ
         self.upstream_sessions = _UpstreamSessionManager()
+        self.metrics = _HubMetrics()
         self._route_lock = threading.Lock()
         self._route_cache: dict[
             str, tuple[float, list[dict[str, Any]], dict[str, tuple[UpstreamConfig, str]]]
@@ -500,6 +574,7 @@ class _HubHTTPServer(ThreadingHTTPServer):
         params: Mapping[str, Any],
     ) -> dict[str, Any]:
         is_github = is_github_upstream(group_name, upstream.name, upstream.url)
+        tool_label = str(params.get("name", "")).strip() or "__unknown__"
         try:
             up_resp = _rpc_post(
                 upstream,
@@ -514,13 +589,17 @@ class _HubHTTPServer(ThreadingHTTPServer):
             )
             if up_resp is not None:
                 up_resp["id"] = req_id
-                return sanitize_github_response(up_resp) if is_github else up_resp
+                resp = sanitize_github_response(up_resp) if is_github else up_resp
+                self.metrics.record_request(group_name, tool_label, _rpc_status(resp))
+                return resp
+            self.metrics.record_request(group_name, tool_label, "error")
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "error": {"code": -32603, "message": "empty upstream response"},
             }
         except Exception as exc:  # noqa: BLE001
+            self.metrics.record_request(group_name, tool_label, "error")
             detail = redact_raw_github_tokens(str(exc)) if is_github else str(exc)
             return {
                 "jsonrpc": "2.0",
@@ -539,6 +618,7 @@ class _HubHTTPServer(ThreadingHTTPServer):
                     for e in entries
                     if query in e.full_path.lower() or query in e.summary.lower()
                 ]
+                self.metrics.record_request("tree", "hub_ls", "ok")
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -565,6 +645,7 @@ class _HubHTTPServer(ThreadingHTTPServer):
                 "folders": [{"path": k, "tool_count": v} for k, v in sorted(child_counts.items())],
                 "tools": sorted(direct_tools, key=lambda x: x["name"]),
             }
+            self.metrics.record_request("tree", "hub_ls", "ok")
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -577,6 +658,7 @@ class _HubHTTPServer(ThreadingHTTPServer):
         if tool_name == "hub_describe":
             entry, err = self._resolve_tree_entry(str(arguments.get("tool", "")))
             if entry is None:
+                self.metrics.record_request("tree", "hub_describe", "not_found")
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -588,6 +670,7 @@ class _HubHTTPServer(ThreadingHTTPServer):
                 "description": entry.tool_def.get("description", ""),
                 "inputSchema": entry.tool_def.get("inputSchema", {}),
             }
+            self.metrics.record_request("tree", "hub_describe", "ok")
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -600,6 +683,7 @@ class _HubHTTPServer(ThreadingHTTPServer):
         if tool_name == "hub_call":
             entry, err = self._resolve_tree_entry(str(arguments.get("tool", "")))
             if entry is None:
+                self.metrics.record_request("tree", "hub_call", "not_found")
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -614,6 +698,7 @@ class _HubHTTPServer(ThreadingHTTPServer):
                 {"name": entry.orig_name, "arguments": fwd_args},
             )
 
+        self.metrics.record_request("tree", "__unknown__", "not_found")
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -623,12 +708,25 @@ class _HubHTTPServer(ThreadingHTTPServer):
 
 class _HubHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    _status_code: int = 500
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
+    def send_response(self, code: int, message: str | None = None) -> None:
+        self._status_code = int(code)
+        super().send_response(code, message)
+
     def _srv(self) -> _HubHTTPServer:
         return cast(_HubHTTPServer, self.server)
+
+    def _send_bytes(self, status: int, data: bytes, content_type: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if data:
+            self.wfile.write(data)
 
     def _send_json(self, status: int, body: Mapping[str, Any] | None) -> None:
         data = b"" if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -663,124 +761,169 @@ class _HubHandler(BaseHTTPRequestHandler):
                 return grp
         return None
 
+    def _normalize_http_endpoint(self, method: str) -> str:
+        path = self.path.split("?", 1)[0].rstrip("/") or "/"
+        if method == "GET":
+            if path in ("/healthz", "/mcp/healthz"):
+                return "/healthz"
+            if path == "/metrics":
+                return "/metrics"
+            return "/other"
+        if path in ("/", "/mcp"):
+            return "/mcp"
+        if path == "/mcp/tree":
+            return "/mcp/tree"
+        if path.startswith("/mcp/") and path[5:] in self._srv().hub_config.groups:
+            return f"/mcp/{path[5:]}"
+        return "/other"
+
     def do_GET(self) -> None:
-        path = self.path.split("?", 1)[0].rstrip("/")
-        if path in ("/healthz", "/mcp/healthz"):
-            ok_all, details = self._srv().check_health()
-            self._send_json(200 if ok_all else 503, {"status": "ok" if ok_all else "degraded", "groups": details})
+        t0 = time.monotonic()
+        self._status_code = 500
+        path = self.path.split("?", 1)[0].rstrip("/") or "/"
+        if path == "/metrics":
+            body = self._srv().metrics.render_prometheus().encode("utf-8")
+            self._send_bytes(200, body, "text/plain; version=0.0.4; charset=utf-8")
             return
-        self._send_json(404, {"error": "not found"})
+        endpoint = self._normalize_http_endpoint("GET")
+        try:
+            if path in ("/healthz", "/mcp/healthz"):
+                ok_all, details = self._srv().check_health()
+                self._send_json(200 if ok_all else 503, {"status": "ok" if ok_all else "degraded", "groups": details})
+                return
+            self._send_json(404, {"error": "not found"})
+        finally:
+            self._srv().metrics.record_http(endpoint, "GET", self._status_code, time.monotonic() - t0)
 
     def do_DELETE(self) -> None:
-        if not self._authorized():
-            self._send_json(401, {"error": "unauthorized"})
-            return
-        self._send_json(204, None)
+        t0 = time.monotonic()
+        self._status_code = 500
+        endpoint = self._normalize_http_endpoint("DELETE")
+        try:
+            if not self._authorized():
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            self._send_json(204, None)
+        finally:
+            self._srv().metrics.record_http(endpoint, "DELETE", self._status_code, time.monotonic() - t0)
 
     def do_POST(self) -> None:
+        t0 = time.monotonic()
+        self._status_code = 500
         srv = self._srv()
-        group = self._resolve_group()
-        if group is None:
-            self.close_connection = True
-            self._send_json(404, {"error": "unknown mcp group"})
-            return
-        if not self._authorized():
-            self.close_connection = True
-            self._send_json(401, {"error": "unauthorized"})
-            return
+        endpoint = self._normalize_http_endpoint("POST")
         try:
-            length = int(self.headers.get("Content-Length") or "0")
-        except ValueError:
-            self.close_connection = True
-            self._send_json(400, {"error": "invalid Content-Length"})
-            return
-        if length <= 0 or length > srv.hub_config.max_body_bytes:
-            self.close_connection = True
-            self._send_json(413 if length > srv.hub_config.max_body_bytes else 400, {"error": "invalid body size"})
-            return
-        raw = self.rfile.read(length)
-        try:
-            req = json.loads(raw.decode("utf-8"))
-        except Exception:  # noqa: BLE001
-            self._send_json(400, {"error": "invalid json"})
-            return
-        if not isinstance(req, dict):
-            self._send_json(400, {"error": "json-rpc object expected"})
-            return
-        req_map = cast(dict[str, Any], req)
-        req_id = req_map.get("id")
-        method = str(req_map.get("method", ""))
-        params_raw = req_map.get("params")
-        params = cast(dict[str, Any], params_raw) if isinstance(params_raw, dict) else {}
-
-        if "id" not in req_map or method.startswith("notifications/"):
-            self._send_json(202, None)
-            return
-
-        if method == "initialize":
-            proto = str(params.get("protocolVersion") or "2025-03-26")
-            self._send_json(
-                200,
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "protocolVersion": proto,
-                        "capabilities": {"tools": {"listChanged": False}},
-                        "serverInfo": {"name": f"connector-hub-{group}", "version": _HUB_VERSION},
-                    },
-                },
-            )
-            return
-
-        if method == "ping":
-            self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": {}})
-            return
-
-        if method == "tools/list":
-            if group == _TREE_GROUP:
-                self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": {"tools": _TREE_META_TOOLS}})
+            group = self._resolve_group()
+            if group is None:
+                self.close_connection = True
+                self._send_json(404, {"error": "unknown mcp group"})
                 return
-            tools, _ = srv.refresh_group(group, force=False)
-            self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}})
-            return
-
-        if method == "tools/call":
-            tool_name = str(params.get("name", ""))
-            if group == _TREE_GROUP:
-                args_raw = params.get("arguments")
-                args_map = cast(dict[str, Any], args_raw) if isinstance(args_raw, dict) else {}
-                self._send_json(200, srv.handle_tree_tool_call(req_id, tool_name, args_map))
+            if not self._authorized():
+                self.close_connection = True
+                self._send_json(401, {"error": "unauthorized"})
                 return
-            _, routing = srv.refresh_group(group, force=False)
-            target = routing.get(tool_name)
-            if target is None:
-                _, routing = srv.refresh_group(group, force=True)
-                target = routing.get(tool_name)
-            if target is None:
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self.close_connection = True
+                self._send_json(400, {"error": "invalid Content-Length"})
+                return
+            if length <= 0 or length > srv.hub_config.max_body_bytes:
+                self.close_connection = True
+                self._send_json(413 if length > srv.hub_config.max_body_bytes else 400, {"error": "invalid body size"})
+                return
+            raw = self.rfile.read(length)
+            try:
+                req = json.loads(raw.decode("utf-8"))
+            except Exception:  # noqa: BLE001
+                self._send_json(400, {"error": "invalid json"})
+                return
+            if not isinstance(req, dict):
+                self._send_json(400, {"error": "json-rpc object expected"})
+                return
+            req_map = cast(dict[str, Any], req)
+            req_id = req_map.get("id")
+            method = str(req_map.get("method", ""))
+            params_raw = req_map.get("params")
+            params = cast(dict[str, Any], params_raw) if isinstance(params_raw, dict) else {}
+            metric_group = "tree" if group == _TREE_GROUP else group
+
+            if "id" not in req_map or method.startswith("notifications/"):
+                self._send_json(202, None)
+                return
+
+            if method == "initialize":
+                proto = str(params.get("protocolVersion") or "2025-03-26")
+                srv.metrics.record_request(metric_group, "__initialize__", "ok")
                 self._send_json(
                     200,
                     {
                         "jsonrpc": "2.0",
                         "id": req_id,
-                        "error": {"code": -32601, "message": f"unknown tool: {tool_name}"},
+                        "result": {
+                            "protocolVersion": proto,
+                            "capabilities": {"tools": {"listChanged": False}},
+                            "serverInfo": {"name": f"connector-hub-{group}", "version": _HUB_VERSION},
+                        },
                     },
                 )
                 return
-            upstream, orig_name = target
-            fwd_params = dict(params)
-            fwd_params["name"] = orig_name
-            self._send_json(200, srv.call_upstream_tool(req_id, group, upstream, fwd_params))
-            return
 
-        self._send_json(
-            200,
-            {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32601, "message": f"method not supported: {method}"},
-            },
-        )
+            if method == "ping":
+                srv.metrics.record_request(metric_group, "__ping__", "ok")
+                self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": {}})
+                return
+
+            if method == "tools/list":
+                if group == _TREE_GROUP:
+                    srv.metrics.record_request("tree", "__tools_list__", "ok")
+                    self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": {"tools": _TREE_META_TOOLS}})
+                    return
+                tools, _ = srv.refresh_group(group, force=False)
+                srv.metrics.record_request(metric_group, "__tools_list__", "ok")
+                self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}})
+                return
+
+            if method == "tools/call":
+                tool_name = str(params.get("name", ""))
+                if group == _TREE_GROUP:
+                    args_raw = params.get("arguments")
+                    args_map = cast(dict[str, Any], args_raw) if isinstance(args_raw, dict) else {}
+                    self._send_json(200, srv.handle_tree_tool_call(req_id, tool_name, args_map))
+                    return
+                _, routing = srv.refresh_group(group, force=False)
+                target = routing.get(tool_name)
+                if target is None:
+                    _, routing = srv.refresh_group(group, force=True)
+                    target = routing.get(tool_name)
+                if target is None:
+                    srv.metrics.record_request(metric_group, "__unknown__", "not_found")
+                    self._send_json(
+                        200,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"code": -32601, "message": f"unknown tool: {tool_name}"},
+                        },
+                    )
+                    return
+                upstream, orig_name = target
+                fwd_params = dict(params)
+                fwd_params["name"] = orig_name
+                self._send_json(200, srv.call_upstream_tool(req_id, group, upstream, fwd_params))
+                return
+
+            srv.metrics.record_request(metric_group, "__unsupported__", "error")
+            self._send_json(
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": f"method not supported: {method}"},
+                },
+            )
+        finally:
+            srv.metrics.record_http(endpoint, "POST", self._status_code, time.monotonic() - t0)
 
 
 class ConnectorHubServer:
