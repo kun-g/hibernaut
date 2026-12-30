@@ -190,6 +190,51 @@ class ConnectorHubTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(called["result"]["content"][0]["text"], "called:shared_tool")
 
+    def test_metrics_endpoint_tracks_mcp_and_http_counters(self) -> None:
+        with urllib.request.urlopen(f"{self.base}/healthz", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+
+        code, _ = self._post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, token=None)
+        self.assertEqual(code, 401)
+
+        code, _ = self._post("/mcp/does-not-exist", {"jsonrpc": "2.0", "id": 2, "method": "ping"})
+        self.assertEqual(code, 404)
+
+        code, _ = self._post(
+            "/mcp",
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "extra__shared_tool", "arguments": {}}},
+        )
+        self.assertEqual(code, 200)
+
+        code, _ = self._post(
+            "/mcp",
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "high_card_bogus_999", "arguments": {}}},
+        )
+        self.assertEqual(code, 200)
+
+        code, _ = self._post(
+            "/mcp/tree",
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "hub_call", "arguments": {"tool": "core/tb/tb_list_tasks", "arguments": {}}}},
+        )
+        self.assertEqual(code, 200)
+
+        with urllib.request.urlopen(f"{self.base}/metrics", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertIn("text/plain", resp.headers.get("Content-Type", ""))
+            body = resp.read().decode("utf-8")
+
+        self.assertIn('connector_hub_requests_total{group="core",tool="shared_tool",status="ok"} 1', body)
+        self.assertIn('connector_hub_requests_total{group="core",tool="tb_list_tasks",status="ok"} 1', body)
+        self.assertIn('connector_hub_requests_total{group="core",tool="__unknown__",status="not_found"} 1', body)
+        self.assertNotIn("high_card_bogus_999", body)
+        self.assertIn('connector_hub_http_requests_total{endpoint="/healthz",method="GET",status="200"} 1', body)
+        self.assertIn('connector_hub_http_requests_total{endpoint="/mcp",method="POST",status="401"} 1', body)
+        self.assertIn('connector_hub_http_requests_total{endpoint="/other",method="POST",status="404"} 1', body)
+        self.assertNotIn("does-not-exist", body)
+        self.assertIn('connector_hub_http_requests_total{endpoint="/mcp/tree",method="POST",status="200"} 1', body)
+        self.assertIn('connector_hub_http_request_duration_seconds_count{endpoint="/mcp"} 3', body)
+        self.assertNotIn('endpoint="/metrics"', body)
+
 
 class ConnectorHubStreamableSessionTests(unittest.TestCase):
     def test_stateful_sse_upstream_and_session_recovery(self) -> None:
